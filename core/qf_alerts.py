@@ -68,16 +68,16 @@ def _clock(ms: int) -> tuple[str, str]:
     return f"{u:%H:%M}", f"{k:%H:%M}"
 
 
-def at_label(ms: int) -> str:
-    """'14:00 UTC (19:00 PKT)'"""
-    u, k = _clock(ms)
-    return f"{u} UTC ({k} PKT)"
+def at_label(ms: int, include_date: bool = False) -> str:
+    """Return a timestamp in Pakistan Standard Time."""
+    pkt = datetime.fromtimestamp(ms / 1000 + 5 * 3600, timezone.utc)
+    return f"{pkt:%a %d · %H:%M} PKT" if include_date else f"{pkt:%H:%M} PKT"
 
 
 def window_label(start_ms: int, end_ms: int) -> str:
-    """'00:00–06:00 UTC (05:00–11:00 PKT)'"""
-    (us, ks), (ue, ke) = _clock(start_ms), _clock(end_ms)
-    return f"{us}–{ue} UTC ({ks}–{ke} PKT)"
+    """Return a time range in Pakistan Standard Time."""
+    (_, start), (_, end) = _clock(start_ms), _clock(end_ms)
+    return f"{start}–{end} PKT"
 
 
 def _against(regime: str) -> int:
@@ -269,8 +269,8 @@ def directive_sentence(plan: dict) -> str:
 
 
 def range_line(plan: dict) -> str:
-    """'Expected range $79,600–$80,800 until 00:00 UTC (05:00 PKT), low near 03:00 UTC (08:00 PKT), high
-    near 14:00 UTC (19:00 PKT). Plan is off below $79,000.' The times only when they are an hour or more
+    """'Expected range $79,600–$80,800 until 05:00 PKT, low near 08:00 PKT, high
+    near 19:00 PKT. Plan is off below $79,000.' The times only when they are an hour or more
     apart (5 Nov: 'Low at 13:00 → High at 13:00')."""
     pl, ph = plan["projected_low"], plan["projected_high"]
     line = f"Expected range {_money(pl['price'])}–{_money(ph['price'])} until {at_label(plan['end_ms'])}"
@@ -281,14 +281,13 @@ def range_line(plan: dict) -> str:
 
 
 def busiest_line(plan: dict) -> str:
-    """'Busiest hours today: 08:00–09:00 and 12:00–16:00 UTC (13:00–14:00 and 17:00–21:00 PKT).' - the
+    """'Busiest hours today: 13:00–14:00 and 17:00–21:00 PKT.' - the
     expansion windows, at most two; '' without any."""
     ws = sorted((w for w in plan.get("windows") or [] if w["phase"] == "expansion"), key=lambda w: w["start_ms"])[:2]
     if not ws:
         return ""
-    utc = " and ".join(f"{_clock(w['start_ms'])[0]}–{_clock(w['end_ms'])[0]}" for w in ws)
     pkt = " and ".join(f"{_clock(w['start_ms'])[1]}–{_clock(w['end_ms'])[1]}" for w in ws)
-    return f"Busiest hours today: {utc} UTC ({pkt} PKT)."
+    return f"Busiest hours today: {pkt} PKT."
 
 
 def trade_line(plan: dict) -> str:
@@ -296,9 +295,9 @@ def trade_line(plan: dict) -> str:
 
 
 def _span(n: dict) -> str:
-    """'16:00–00:00 UTC, 21:00–05:00 PKT'"""
-    (us, ks), (ue, ke) = _clock(n["start_ms"]), _clock(n["end_ms"])
-    return f"{us}–{ue} UTC, {ks}–{ke} PKT"
+    """Return a window in Pakistan Standard Time."""
+    (_, start), (_, end) = _clock(n["start_ms"]), _clock(n["end_ms"])
+    return f"{start}–{end} PKT"
 
 
 def _nodes(plan: dict, now_ms: int | None) -> tuple[dict | None, dict | None]:
@@ -314,7 +313,7 @@ def now_line(plan: dict, now_ms: int) -> str:
 
 
 def now_next_line(plan: dict, now_ms: int | None = None) -> str:
-    """'Now (00:00–05:00 UTC, 05:00–10:00 PKT): normal, $79,370–$81,579. Next (…): chop, $…–$….'"""
+    """'Now (05:00–10:00 PKT): normal, $79,370–$81,579. Next (…): chop, $…–$….'"""
     active, nxt = _nodes(plan, now_ms)
     bits = [f"{word} ({_span(n)}): {n['phase']}, {_money(n['low'])}–{_money(n['high'])}."
             for word, n in (("Now", active), ("Next", nxt)) if n]
@@ -322,7 +321,7 @@ def now_next_line(plan: dict, now_ms: int | None = None) -> str:
 
 
 def _window_clause(plan: dict, t_ms: int) -> str:
-    """' in the chop window (16:00–00:00 UTC, 21:00–05:00 PKT)' or ''."""
+    """' in the chop window (21:00–05:00 PKT)' or ''."""
     active, nxt = _nodes(plan, t_ms)
     n = active or nxt
     return f" in the {n['phase']} window ({_span(n)})" if n else ""
@@ -345,7 +344,7 @@ def regime_line(plan: dict, trap: str | None = None, live: dict | None = None) -
 
 
 def windows_line(plan: dict) -> str:
-    """'Chop 00:00–06:00 UTC (05:00–11:00 PKT) · Expansion 13:00–16:00 UTC (…)' or ''."""
+    """'Chop 05:00–11:00 PKT · Expansion 18:00–21:00 PKT' or ''."""
     parts = []
     for phase, word in (("chop", "Chop"), ("expansion", "Expansion")):
         ws = [window_label(w["start_ms"], w["end_ms"]) for w in plan.get("windows") or [] if w["phase"] == phase]
@@ -365,8 +364,7 @@ def _node_label(n: dict) -> str:
 
 
 def timeline_line(plan: dict, now_ms: int | None = None) -> str:
-    """The compact timeline tree for a message (Hammad, message 6): 'Now ⚡ 12:00–16:00 UTC (…) expansion
-    $80,200–$81,000 · Next 🎯 16:00–20:00 UTC (…) normal $80,400–$81,200', or '' on a locked plan."""
+    """The compact timeline tree for a message, using PKT-only windows."""
     from core.qf_tree import current_and_next, timeline_tree
     nodes = timeline_tree(plan, plan["created_ms"] if now_ms is None else now_ms)
     active, nxt = current_and_next(nodes)
@@ -382,7 +380,7 @@ def timeline_line(plan: dict, now_ms: int | None = None) -> str:
 
 
 def window_state(plan: dict, now_ms: int) -> str:
-    """'12:00–16:00 UTC (17:00–21:00 PKT) expansion window' - the active window for a tier message's tag."""
+    """Return the active window for a tier message's tag in PKT."""
     from core.qf_tree import current_and_next, timeline_tree
     active, nxt = current_and_next(timeline_tree(plan, now_ms))
     n = active or nxt
@@ -533,10 +531,9 @@ def _legacy_scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | N
     def in_window(target: int, tolerance_ms: int = 10 * 60_000) -> bool:
         return target <= now_ms < target + tolerance_ms
 
-    def fmt_time(ms: int) -> str:
-        u = datetime.fromtimestamp(ms / 1000, timezone.utc)
-        k = datetime.fromtimestamp(ms / 1000 + 5 * 3600, timezone.utc)
-        return f"{u:%H:%M} UTC ({k:%H:%M} PKT)"
+    def fmt_time(ms: int, include_date: bool = False) -> str:
+        pkt = datetime.fromtimestamp(ms / 1000 + 5 * 3600, timezone.utc)
+        return f"{pkt:%a %d · %H:%M} PKT" if include_date else f"{pkt:%H:%M} PKT"
 
     def structure(payload: dict) -> str:
         market_structure = str(payload.get("market_structure") or "")
@@ -551,8 +548,9 @@ def _legacy_scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | N
         close = (payload.get("projected_close") or {}).get("price", sequence.get("final_close"))
         detail = ""
         if first and second:
-            first_time = first.get("time_utc_pkt") or fmt_time(int(first["t_ms"]))
-            second_time = second.get("time_utc_pkt") or fmt_time(int(second["t_ms"]))
+            include_date = horizon in ("1w", "1M")
+            first_time = first.get("time_pkt") or fmt_time(int(first["t_ms"]), include_date)
+            second_time = second.get("time_pkt") or fmt_time(int(second["t_ms"]), include_date)
             detail = (f" First hit ${float(first['price']):,.0f} at {first_time} -> then "
                       f"${float(second['price']):,.0f} at {second_time} -> close ~${float(close):,.0f}.")
         zones = payload.get("trade_zones") or {}
@@ -586,7 +584,7 @@ def _legacy_scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | N
         if not sim.get("available"):
             continue
         if horizon == "4h":
-            open_ms = now_ms - now_ms % (4 * HOUR_MS)
+            open_ms = qf_horizons.candle_open_ms("4h", now_ms)
             close_ms = open_ms + 4 * HOUR_MS
             if in_window(open_ms):
                 schedule = sim.get("volatility_schedule") or {}
@@ -627,7 +625,7 @@ def _legacy_scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | N
             if in_window(sunday):
                 key = f"qf-horizon:1w:{monday}:review"
                 events.append(Event("qf_horizon_1w_review", key,
-                                    f"1-WEEK REVIEW · Week closes at {fmt_time(sunday)}", m.spot.last))
+                                    f"1-WEEK REVIEW · Week closes at {fmt_time(sunday, True)}", m.spot.last))
 
         elif horizon == "1M":
             d = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
@@ -649,13 +647,13 @@ def _legacy_scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | N
             if in_window(month_last):
                 key = f"qf-horizon:1M:{month_open}:review"
                 events.append(Event("qf_horizon_1M_review", key,
-                                    f"1-MONTH REVIEW · Month closes at {fmt_time(month_last)}", m.spot.last))
+                                    f"1-MONTH REVIEW · Month closes at {fmt_time(month_last, True)}", m.spot.last))
     return events
 
 
 def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = None) -> list[Event]:
     """Emit only horizon-open, invalidation, and horizon-close messages."""
-    from core import qf_selfaudit
+    from core import qf_horizons, qf_selfaudit
     from datetime import datetime, timezone
 
     if datetime.fromtimestamp(now_ms / 1000, timezone.utc).year < 2000:
@@ -664,10 +662,9 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
     def in_window(target: int) -> bool:
         return target <= now_ms < target + 10 * 60_000
 
-    def fmt_time(ms: int) -> str:
-        utc = datetime.fromtimestamp(ms / 1000, timezone.utc)
+    def fmt_time(ms: int, include_date: bool = False) -> str:
         pkt = datetime.fromtimestamp(ms / 1000 + 5 * 3600, timezone.utc)
-        return f"{utc:%H:%M} UTC ({pkt:%H:%M} PKT)"
+        return f"{pkt:%a %d · %H:%M} PKT" if include_date else f"{pkt:%H:%M} PKT"
 
     def price(value) -> str:
         return f"${float(value):,.0f}" if value is not None else "—"
@@ -685,14 +682,17 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
         inv = payload.get("invalidation") or {}
         inv_text = " / ".join(f"{side} {price(value)}" for side, value in inv.items()) or "—"
         tier = payload.get("volatility_tier") or payload.get("plain_volatility") or "Moderate"
-        prime = ((payload.get("volatility_schedule") or {}).get("prime_window") or {}).get("text")
+        prime_window = (payload.get("volatility_schedule") or {}).get("prime_window") or {}
+        prime = (fmt_time(int(prime_window["ms"])) if prime_window.get("ms") is not None
+                 else str(prime_window.get("text") or "").split(" UTC (", 1)[0])
         prime_text = f" · Prime: {prime}" if prime else ""
         sequence = payload.get("path_sequence") or {}
         first, second = sequence.get("first_target") or {}, sequence.get("second_target") or {}
         path_text = ""
         if first and second:
-            first_time = first.get("time_utc_pkt") or fmt_time(int(first["t_ms"]))
-            second_time = second.get("time_utc_pkt") or fmt_time(int(second["t_ms"]))
+            include_date = horizon in ("1w", "1M")
+            first_time = first.get("time_pkt") or fmt_time(int(first["t_ms"]), include_date)
+            second_time = second.get("time_pkt") or fmt_time(int(second["t_ms"]), include_date)
             close = (payload.get("projected_close") or {}).get("price", sequence.get("final_close"))
             path_text = (f" · First hit {price(first.get('price'))} at {first_time} -> then "
                          f"{price(second.get('price'))} at {second_time} -> close ~{price(close)}")
@@ -702,8 +702,10 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
         if short and long:
             zone_text = (f" · Short ${float(short['low']):,.0f}-${float(short['high']):,.0f} · "
                          f"Long ${float(long['low']):,.0f}-${float(long['high']):,.0f}")
+        directive = payload.get("three_line_directive") or qf_horizons.three_line_directive(payload)
         return (f"{horizon} outlook · {direction(payload)} · High {price(hi)} · Low {price(lo)} · "
-                f"Invalidation {inv_text} · Volatility: {tier}{prime_text}{path_text}{zone_text}")
+                f"Invalidation {inv_text} · Volatility: {tier}{prime_text}{path_text}{zone_text}\n"
+                + "\n".join(directive))
 
     events: list[Event] = []
     for horizon in ("4h", "1d", "1w", "1M"):
@@ -756,7 +758,8 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
         if close_alert_at >= 0 and in_window(close_alert_at):
             review_sim = review_row.get("payload") or {}
             close_price = getattr(getattr(m, "spot", None), "last", None)
-            headline = (f"{horizon} review · Close {price(close_price)} at {fmt_time(close_alert_at)}\n"
+            headline = (f"{horizon} review · Close {price(close_price)} at "
+                        f"{fmt_time(close_alert_at, horizon in ('1w', '1M'))}\n"
                         f"Forecast: {outlook(horizon, review_sim)}")
             events.append(Event(f"qf_horizon_{horizon}_review",
                                 f"qf-horizon:{horizon}:{review_open}:close", headline, close_price))

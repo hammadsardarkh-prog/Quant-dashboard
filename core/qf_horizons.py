@@ -351,7 +351,8 @@ def _regime(iv_ann: float | None, rv_ann: float | None, skew: float | None) -> s
     return "NORMAL"
 
 
-def _daily_simulation(plan: dict, daily_plan: dict | None) -> dict:
+def _daily_simulation(plan: dict, daily_plan: dict | None,
+                      higher_tf_context: dict[str, dict] | None = None) -> dict:
     origin = float(daily_plan["origin"]) if daily_plan else float(plan.get("origin") or 0)
     ph = (daily_plan or {}).get("projected_high") or {}
     pl = (daily_plan or {}).get("projected_low") or {}
@@ -495,12 +496,10 @@ def volatility_schedule(horizon: str, m, sim: dict, now_ms: int) -> dict:
         prime_t = int(prime_events[0].get("time_ms") or prime_t)
 
     def utc_pkt(ms: int) -> dict:
-        utc = datetime.fromtimestamp(ms / 1000, timezone.utc)
-        pkt = utc + timedelta(hours=5)
+        pkt = datetime.fromtimestamp(ms / 1000 + 5 * 60 * 60, timezone.utc)
         return {
-            "utc": utc.strftime("%H:%M"),
             "pkt": pkt.strftime("%H:%M"),
-            "text": f"{utc.strftime('%H:%M')} UTC ({pkt.strftime('%H:%M')} PKT)",
+            "text": f"{pkt.strftime('%H:%M')} PKT",
             "ms": int(ms),
         }
     return {
@@ -521,10 +520,11 @@ def _raise_volatility_tier(tier: str) -> str:
         return "Moderate"
 
 
-def _utc_pkt(ms: int) -> str:
-    utc = datetime.fromtimestamp(ms / 1000, timezone.utc)
+def _pkt_time(ms: int, include_date: bool = False) -> str:
     pkt = datetime.fromtimestamp(ms / 1000 + 5 * 60 * 60, timezone.utc)
-    return f"{utc:%H:%M} UTC ({pkt:%H:%M} PKT)"
+    if include_date:
+        return f"{pkt:%a %d · %H:%M} PKT"
+    return f"{pkt:%H:%M} PKT"
 
 
 def _market_structure(origin: float, close: float, range68: list[float] | tuple[float, float]) -> str:
@@ -535,17 +535,19 @@ def _market_structure(origin: float, close: float, range68: list[float] | tuple[
     return "TRENDING (BULLISH)" if drift > 0 else "TRENDING (BEARISH)"
 
 
-def _path_sequence(projected_high: dict, projected_low: dict, close: float) -> dict:
+def _path_sequence(projected_high: dict, projected_low: dict, close: float,
+                   horizon: str = "4h") -> dict:
     high = {"name": "projected_high", **projected_high}
     low = {"name": "projected_low", **projected_low}
     first, second = sorted((high, low), key=lambda target: int(target["t_ms"]))
-    first["time_utc_pkt"] = _utc_pkt(int(first["t_ms"]))
-    second["time_utc_pkt"] = _utc_pkt(int(second["t_ms"]))
+    include_date = horizon in ("1w", "1M")
+    first["time_pkt"] = _pkt_time(int(first["t_ms"]), include_date)
+    second["time_pkt"] = _pkt_time(int(second["t_ms"]), include_date)
     sequence_text = (
         f"First {'rallies' if first['name'] == 'projected_high' else 'dips'} to "
-        f"${float(first['price']):,.0f} at {first['time_utc_pkt']}, then "
+        f"${float(first['price']):,.0f} at {first['time_pkt']}, then "
         f"{'reverses down' if second['name'] == 'projected_low' else 'reverses up'} toward "
-        f"${float(second['price']):,.0f} by {second['time_utc_pkt']}."
+        f"${float(second['price']):,.0f} by {second['time_pkt']}."
     )
     return {
         "first_target": first,
@@ -601,14 +603,11 @@ def _structural_zones(m, horizon: str, spot: float, range_width: float) -> dict:
     return zones
 
 
-def _candle_formation(open_price: float, high: float, low: float, close: float,
-                      allow_doji: bool) -> str:
+def _candle_formation(open_price: float, high: float, low: float, close: float) -> str:
     body = abs(close - open_price)
     total = max(high - low, 0.01)
     upper_wick = high - max(open_price, close)
     lower_wick = min(open_price, close) - low
-    if body / total < 0.30 and allow_doji:
-        return "Choppy Doji"
     if close >= open_price and lower_wick > max(body * 1.5, total * 0.25):
         return "Hammer Reversal"
     if close < open_price and upper_wick > max(body * 1.5, total * 0.25):
@@ -649,30 +648,76 @@ def _projected_candle_close(
     return current * math.exp(direction * magnitude)
 
 
-def _realistic_ohlc(open_price: float, close_price: float, high: float, low: float,
-                    allow_doji: bool) -> tuple[float, float, float, float, str]:
+def _three_line_directive(sim: dict) -> list[str]:
+    sequence = sim.get("path_sequence") or {}
+    first = sequence.get("first_target") or {}
+    second = sequence.get("second_target") or {}
+    close = (sim.get("projected_close") or {}).get("price", sequence.get("final_close"))
+    horizon = str(sim.get("horizon") or "4h")
+    first_time = first.get("time_pkt") or (
+        _pkt_time(int(first["t_ms"]), horizon in ("1w", "1M")) if first.get("t_ms") else "—")
+    second_time = second.get("time_pkt") or (
+        _pkt_time(int(second["t_ms"]), horizon in ("1w", "1M")) if second.get("t_ms") else "—")
+    sigma_down = sim.get("sigma2_dn", sim.get("sigma3_dn"))
+    sigma_up = sim.get("sigma2_up", sim.get("sigma3_up"))
+    structure = str(sim.get("directional_regime") or "neutral").lower()
+    if structure == "bullish":
+        breakout = (sim.get("projected_high") or {}).get("price", sim.get("origin"))
+        target = sim.get("sigma3_up", sim.get("sigma2_up"))
+    elif structure == "bearish":
+        breakout = (sim.get("projected_low") or {}).get("price", sim.get("origin"))
+        target = sim.get("sigma3_dn", sim.get("sigma2_dn"))
+    else:
+        breakout = second.get("price", sim.get("origin"))
+        target = (sim.get("sigma3_up") if float(breakout or 0) >= float(sim.get("origin") or 0)
+                  else sim.get("sigma3_dn"))
+    money = lambda value: f"${float(value):,.0f}" if value is not None else "—"
+    return [
+        f"1. Range path: First touches {money(first.get('price'))} around {first_time}, "
+        f"then moves to {money(second.get('price'))} by {second_time} (closing near {money(close)}).",
+        f"2. Sigma breakout: If volatility pierces the range, expect expansion into the ±2σ/±3σ band "
+        f"({money(sigma_down)} – {money(sigma_up)}) before reverting.",
+        f"3. Strong trend: If momentum holds beyond {money(breakout)}, price will not pull back—it will "
+        f"extend straight toward {money(target)}.",
+    ]
+
+
+def three_line_directive(sim: dict) -> list[str]:
+    """Return the plain-English range path and volatility expansion guidance."""
+    return _three_line_directive(sim)
+
+
+def _anchor_projected_candle_times(horizon: str, candles: list[dict],
+                                  now_ms: int) -> list[int]:
+    start, end = window_bounds(horizon, now_ms)
+    interval = HORIZONS[horizon].projected_candle_ms
+    return [min(start + (index + 1) * interval, end)
+            for index in range(len(candles))]
+
+
+def _realistic_ohlc(open_price: float, close_price: float, high: float, low: float
+                    ) -> tuple[float, float, float, float, str]:
     open_r, close_r = round(open_price, 2), round(close_price, 2)
     high_r = max(round(high, 2), open_r, close_r) + 0.01
     low_r = min(round(low, 2), open_r, close_r) - 0.01
-    if open_r == close_r and not allow_doji:
+    if open_r == close_r:
         close_r = round(open_r + (0.01 if close_price >= open_price else -0.01), 2)
         high_r, low_r = max(high_r, close_r), min(low_r, close_r)
     body = abs(close_r - open_r)
     wick_total = max(0.0, high_r - max(open_r, close_r)) + max(
         0.0, min(open_r, close_r) - low_r)
-    if body < 0.30 * (body + wick_total) and not allow_doji:
+    if body < 0.30 * (body + wick_total):
         sign = 1 if close_r >= open_r else -1
         close_r = round(open_r + sign * max(body, wick_total * 0.45), 2)
         high_r, low_r = max(high_r, open_r, close_r) + 0.01, min(low_r, open_r, close_r) - 0.01
-    return open_r, high_r, low_r, close_r, _candle_formation(
-        open_r, high_r, low_r, close_r, allow_doji)
+    return open_r, high_r, low_r, close_r, _candle_formation(open_r, high_r, low_r, close_r)
 
 
 def _step_breakdown(horizon: str, candles: list[dict], schedule: dict) -> list[dict]:
     if horizon == "4h":
         labels = [f"H{i + 1}" for i in range(len(candles))]
     elif horizon == "1d":
-        labels = [f"{hour:02d}–{hour + 4:02d} UTC" for hour in range(0, 24, 4)]
+        labels = [f"{hour:02d}–{(hour + 4) % 24:02d}" for hour in range(0, 24, 4)]
     elif horizon == "1w":
         labels = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     else:
@@ -683,20 +728,19 @@ def _step_breakdown(horizon: str, candles: list[dict], schedule: dict) -> list[d
         direction = "Bullish" if candle.get("close", 0) >= candle.get("open", 0) else "Bearish"
         step = labels[index] if index < len(labels) else f"Step {index + 1}"
         if horizon == "4h":
-            step = f"{step} · {candle.get('time_utc_pkt', '')}"
+            step = f"{step} · {candle.get('time_pkt', '')}"
         elif horizon == "1d":
-            end = datetime.fromtimestamp(int(candle.get("timestamp_ms") or 0) / 1000, timezone.utc)
+            end = datetime.fromtimestamp(int(candle.get("timestamp_ms") or 0) / 1000
+                                          + 5 * 60 * 60, timezone.utc)
             start = end - timedelta(hours=4)
-            start_pkt = start + timedelta(hours=5)
-            end_pkt = end + timedelta(hours=5)
-            step = (f"{step} ({start_pkt:%H:%M}–{end_pkt:%H:%M} PKT)")
+            step = f"{start:%H:%M}–{end:%H:%M} PKT"
         elif horizon in ("1w", "1M"):
-            step = f"{step} · {candle.get('time_utc_pkt', '')}"
+            step = f"{step} · {candle.get('time_pkt', '')}"
         row = {"step": step,
                "high": candle.get("high"), "low": candle.get("low"),
                "close": candle.get("close"), "direction": direction,
                "candle_type": candle.get("formation") or direction,
-               "time_utc_pkt": candle.get("time_utc_pkt"),
+               "time_pkt": candle.get("time_pkt"),
                "volatility": candle.get("vol_label") or "Moderate"}
         if index < len(scheduled):
             row["volatility"] = scheduled[index].get("label", row["volatility"])
@@ -712,7 +756,8 @@ def _higher_tf_alignment(horizon: str, net_score: float,
     available = [(name, context[name]) for name in order
                  if context and context.get(name, {}).get("available")]
     if not available:
-        return "No higher-timeframe context", 1.0
+        return ("Top timeframe; no higher-horizon alignment" if horizon == "1M"
+                else "No higher-timeframe context"), 1.0
     own = "bullish" if net_score >= 0.20 else "bearish" if net_score <= -0.20 else "neutral"
     labels = []
     opposing = []
@@ -742,11 +787,11 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
     """Build the four QF horizons in high-to-low order so lower views inherit higher-timeframe bias."""
     bundle: dict[str, dict] = {}
     for horizon in ("1M", "1w", "1d", "4h"):
-        if horizon == "1d" and daily_plan is None:
-            continue
         existing = (existing_horizons or {}).get(horizon)
         if existing and existing.get("available"):
             bundle[horizon] = json_safe_copy(existing)
+            continue
+        if horizon == "1d" and daily_plan is None:
             continue
         context = {key: bundle[key] for key in ("1M", "1w", "1d") if key in bundle}
         sim = build_horizon(horizon, m, now_ms, daily_plan=daily_plan,
@@ -759,6 +804,74 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                              for key in ("4h", "1d", "1w", "1M"))
     for sim in bundle.values():
         sim["cross_horizon_correlation"] = correlation
+    for horizon, sim in bundle.items():
+        higher = {name: bundle[name] for name in
+                  {"4h": ("1d", "1w", "1M"), "1d": ("1w", "1M"),
+                   "1w": ("1M",), "1M": ()}[horizon] if name in bundle}
+        alignment, scale = _higher_tf_alignment(
+            horizon, float(sim.get("net_drift") or 0.0), higher)
+        sim["higher_tf_alignment"] = alignment
+        prior_scale = float(sim.get("higher_tf_drift_scale") or 1.0)
+        drift_scale_ratio = scale / prior_scale
+        sim["higher_tf_drift_scale"] = scale
+        candles = sim.get("projected_candles") or []
+        if candles:
+            old_times = [int(candle.get("timestamp_ms") or 0) for candle in candles]
+            new_times = _anchor_projected_candle_times(horizon, candles, now_ms)
+            window_start, window_end = window_bounds(horizon, now_ms)
+            old_start = old_times[0] - HORIZONS[horizon].projected_candle_ms
+            old_span = max(1, old_times[-1] - old_start)
+            for key in ("projected_high", "projected_low"):
+                target = sim.get(key) or {}
+                if target and old_times:
+                    old_target_time = int(target.get("t_ms") or old_times[0])
+                    progress = min(1.0, max(0.0, (old_target_time - old_start) / old_span))
+                    target["t_ms"] = int(window_start + progress * (window_end - window_start))
+                target.pop("time_utc_pkt", None)
+            for key in ("timestamps", "step_timestamps"):
+                old_stamps = sim.get(key) or []
+                if old_stamps:
+                    sim[key] = [
+                        int(window_start + (index + 1) * (window_end - window_start) / len(old_stamps))
+                        for index in range(len(old_stamps))
+                    ]
+            schedule = sim.get("volatility_schedule") or {}
+            for key in ("prime_window", "pivot_window"):
+                marker = schedule.get(key) or {}
+                if marker.get("ms") is not None:
+                    marker["pkt"] = datetime.fromtimestamp(
+                        int(marker["ms"]) / 1000 + 5 * 60 * 60, timezone.utc).strftime("%H:%M")
+                    marker["text"] = f"{marker['pkt']} PKT"
+                marker.pop("utc", None)
+            previous = float(sim.get("origin") or candles[0].get("open") or 0.0)
+            for index, candle in enumerate(candles):
+                candle["timestamp_ms"] = new_times[index]
+                candle["open"] = round(previous, 2)
+                _, high, low, close, formation = _realistic_ohlc(
+                    previous, previous + (float(candle.get("close") or previous) - previous)
+                    * drift_scale_ratio,
+                    float(candle.get("high") or previous),
+                    float(candle.get("low") or previous))
+                candle.update({
+                    "open": round(previous, 2), "high": high, "low": low, "close": close,
+                    "bullish": close >= previous, "formation": formation,
+                    "projected_close_label": f"Close ~${close:,.0f}",
+                    "time_pkt": _pkt_time(int(candle.get("timestamp_ms") or 0),
+                                          horizon in ("1w", "1M")),
+                })
+                candle.pop("time_utc_pkt", None)
+                previous = close
+            sim["projected_close"] = {
+                "price": previous, "t_ms": int(candles[-1].get("timestamp_ms") or 0)}
+            sim["market_structure"] = _market_structure(
+                float(sim.get("origin") or previous), previous,
+                sim.get("range_68") or [previous, previous])
+            sim["path_sequence"] = _path_sequence(
+                sim.get("projected_high") or {}, sim.get("projected_low") or {}, previous,
+                horizon)
+            sim["three_line_directive"] = _three_line_directive(sim)
+            sim["step_breakdown"] = _step_breakdown(
+                horizon, candles, sim.get("volatility_schedule") or {})
     return bundle
 
 
@@ -769,8 +882,8 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         raise KeyError(f"unknown horizon {horizon}")
     if horizon == "1d":
         if daily_plan is None:
-            return {"available": False, "horizon": "1d", "reason": "no active 00:00 UTC daily plan"}
-        sim = _daily_simulation(daily_plan, daily_plan)
+            return {"available": False, "horizon": "1d", "reason": "no active 05:00 PKT daily plan"}
+        sim = _daily_simulation(daily_plan, daily_plan, higher_tf_context)
         iv_atm, iv_skew = _iv_from_m(m)
         iv_ann = iv_atm / 100.0 if iv_atm is not None else None
         garch_meta = (daily_plan or {}).get("garch") or {}
@@ -786,7 +899,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         sim["iv_rv_spread"] = (iv_ann - rv_ann) if iv_ann is not None and rv_ann is not None else None
         sim["volatility_regime"] = _regime(iv_ann, rv_ann, iv_skew)
         sim["garch"] = garch_meta
-        sim["method"] = "Existing 00:00 UTC GARCH daily plan, enriched with IV and touch odds"
+        sim["method"] = "Existing 05:00 PKT GARCH daily plan, enriched with IV and touch odds"
         parts = (daily_plan or {}).get("parts") or {}
         factors = {}
         weight_map = {"momentum": "Momentum", "value": "Value Area", "flow": "Taker Delta",
@@ -812,6 +925,10 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         }
         sim["net_drift"] = float((daily_plan or {}).get("score") or 0.0)
         sim["directional_regime"] = str((daily_plan or {}).get("regime") or "neutral")
+        alignment, drift_scale = _higher_tf_alignment(
+            "1d", float(sim["net_drift"]), higher_tf_context)
+        sim["higher_tf_alignment"] = alignment
+        sim["higher_tf_drift_scale"] = drift_scale
         sim["range_95"] = sim["range_95"]
         sim["gamma"] = _gamma(m, "intraday")
         sim["daily_plan"] = enrich_daily_plan(daily_plan)
@@ -832,13 +949,11 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         schedule_probe = dict(sim)
         sim["volatility_schedule"] = volatility_schedule("1d", m, schedule_probe, now_ms)
         hourly = sim.get("trajectory") or []
-        ts = sim.get("timestamps") or []
         projected = []
         prev = float(sim["origin"])
         daily_width = max(float(r68[1]) - float(r68[0]), float(sim["origin"]) * 0.001)
         daily_high = sim.get("projected_high") or {}
         daily_low = sim.get("projected_low") or {}
-        daily_regime = str(sim.get("directional_regime") or "neutral").lower()
         candle_trajectory = []
         candle_times = []
         candle_chunks = []
@@ -850,30 +965,27 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
                        + [max(prev, close) + daily_width * 0.05])
             low = min([prev, close] + [float(h.get("band_low", h["median"])) for h in hour_rows]
                       + [min(prev, close) - daily_width * 0.05])
-            t_ms = int(ts[(k + 1) * 4 - 1]) if len(ts) >= (k + 1) * 4 else int(now_ms) + (k + 1) * 4 * HOUR_MS
+            day_open_ms, _ = window_bounds("1d", now_ms)
+            t_ms = day_open_ms + (k + 1) * 4 * HOUR_MS
             candle_trajectory.append(close)
             candle_times.append(t_ms)
             candle_chunks.append((high, low))
         for k, (t_ms, (high, low)) in enumerate(zip(candle_times, candle_chunks)):
             step_sigma = max(daily_width / max(prev, 1.0) * 0.12, 0.0001)
-            path_open = candle_trajectory[k - 1] if k else float(sim["origin"])
-            choppy_window = (sim["volatility_tier"] == "Low" and daily_regime == "neutral"
-                             and abs(math.log(max(candle_trajectory[k], 1e-9) /
-                                              max(path_open, 1e-9))) <= step_sigma * 0.25)
             chunk_close = _projected_candle_close(
                 k, candle_trajectory, prev, step_sigma,
                 t_ms, 4 * HOUR_MS, daily_high, daily_low)
+            chunk_close = prev + (chunk_close - prev) * drift_scale
             open_r, high_r, low_r, close_r, formation = _realistic_ohlc(
-                prev, chunk_close, high, low, choppy_window)
+                prev, chunk_close, high, low)
             prime_ms = (sim.get("volatility_schedule", {}).get("prime_window") or {}).get("ms")
-            day_open_ms, _ = window_bounds("1d", now_ms)
             projected.append({"timestamp_ms": t_ms, "open": open_r,
                               "high": high_r, "low": low_r,
                               "close": close_r, "bullish": close_r >= open_r,
                               "vol_label": sim["volatility_tier"],
                               "formation": formation,
                               "projected_close_label": f"Close ~${close_r:,.0f}",
-                              "time_utc_pkt": _utc_pkt(t_ms),
+                              "time_pkt": _pkt_time(t_ms),
                               "is_prime_window": prime_ms is not None and
                               (k * 4 * HOUR_MS <= int(prime_ms) - day_open_ms <
                                (k + 1) * 4 * HOUR_MS),
@@ -882,17 +994,14 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             prev = close_r
         sim["projected_candles"] = projected
         sim["projected_close"] = {"price": round(prev, 2), "t_ms": candle_times[-1]}
-        sim["path_sequence"] = _path_sequence(daily_high, daily_low, prev)
+        sim["path_sequence"] = _path_sequence(daily_high, daily_low, prev, "1d")
         sim["trade_zones"] = _trade_zones(
             daily_high, daily_low, sim.get("invalidation") or {}, daily_width)
         sim["market_structure"] = _market_structure(
             float(sim["origin"]), prev, sim.get("range_68") or [sim["origin"], sim["origin"]])
+        sim["three_line_directive"] = _three_line_directive(sim)
         sim["structural_zones"] = _structural_zones(
             m, "1d", float(sim["origin"]), daily_width)
-        alignment, _ = _higher_tf_alignment(
-            "1d", float(sim.get("net_drift") or 0.0), higher_tf_context)
-        sim["higher_tf_alignment"] = alignment
-        sim["higher_tf_drift_scale"] = 1.0
         sim["base_candle"] = "1h"
         sim["projected_candle"] = "4h"
         sim["step_breakdown"] = _step_breakdown("1d", projected, sim.get("volatility_schedule") or {})
@@ -985,11 +1094,16 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     log_path = np.concatenate([np.zeros((PATHS, 1)), np.cumsum(log_moves, axis=1)], axis=1)
     prices = spot * np.exp(log_path)
 
-    origin_ms = int(df["timestamp"].iloc[-1]) + spec.projected_candle_ms
-    timestamps = np.array([
-        origin_ms - spec.projected_candle_ms + k * (spec.projected_candle_ms // substeps)
-        for k in range(total_substeps + 1)
-    ], dtype=np.int64)
+    window_open_ms, window_close_ms = window_bounds(horizon, now_ms)
+    timestamp_steps = [window_open_ms]
+    for step in range(steps):
+        step_start = window_open_ms + step * spec.projected_candle_ms
+        step_end = min(step_start + spec.projected_candle_ms, window_close_ms)
+        if step_end <= step_start:
+            step_end = step_start + spec.projected_candle_ms
+        timestamp_steps.extend(
+            np.linspace(step_start, step_end, substeps + 1, dtype=np.int64)[1:].tolist())
+    timestamps = np.asarray(timestamp_steps, dtype=np.int64)
     endpoint_cols = np.arange(substeps, total_substeps + 1, substeps)
     endpoints = prices[:, endpoint_cols]
     trajectory_quantile = {"bullish": 62.0, "bearish": 38.0}.get(regime, 50.0)
@@ -1046,13 +1160,8 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         lower_wick = float(np.percentile(down_excursions, 25)) if len(down_excursions) else spot * 0.0001
         candle_high = max(candle_open, candle_close) + max(upper_wick, spot * 0.00001)
         candle_low = min(candle_open, candle_close) - max(lower_wick, spot * 0.00001)
-        path_open = trajectory_values[k - 1] if k else spot
-        sampled_step_return = abs(math.log(max(trajectory_values[k], 1e-9) /
-                                           max(path_open, 1e-9)))
-        choppy_window = (vol_tier == "Low" and regime == "neutral"
-                         and sampled_step_return <= float(sigmas[k]) * 0.25)
         open_r, high_r, low_r, close_r, candle_formation = _realistic_ohlc(
-            candle_open, candle_close, candle_high, candle_low, choppy_window)
+            candle_open, candle_close, candle_high, candle_low)
         prime_t = (schedule.get("prime_window") or {}).get("ms")
         pivot_t = (schedule.get("pivot_window") or {}).get("ms")
         is_prime = prime_t is not None and abs(t_ms - int(prime_t)) <= spec.projected_candle_ms
@@ -1067,7 +1176,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             "vol_label": vol_tier,
             "formation": candle_formation,
             "projected_close_label": f"Close ~${close_r:,.0f}",
-            "time_utc_pkt": _utc_pkt(t_ms),
+            "time_pkt": _pkt_time(t_ms, horizon in ("1w", "1M")),
             "is_prime_window": bool(is_prime),
             "is_pivot_window": bool(is_pivot),
         })
@@ -1111,7 +1220,6 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     end_low68, end_high68 = float(np.percentile(end, BAND_LOW)), float(np.percentile(end, BAND_HIGH))
     end_low95, end_high95 = float(np.percentile(end, 2.5)), float(np.percentile(end, 97.5))
     end_low997, end_high997 = float(np.percentile(end, 0.15)), float(np.percentile(end, 99.85))
-    window_open_ms, window_close_ms = window_bounds(horizon, now_ms)
     result = {
         "available": True,
         "horizon": horizon,
@@ -1180,7 +1288,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     result["projected_close"] = {"price": round(final_close, 2),
                                  "t_ms": int(projected_candles[-1]["timestamp_ms"])}
     result["path_sequence"] = _path_sequence(
-        result["projected_high"], result["projected_low"], final_close)
+        result["projected_high"], result["projected_low"], final_close, horizon)
     result["trade_zones"] = _trade_zones(
         result["projected_high"], result["projected_low"], invalidation,
         float(end_high68 - end_low68))
@@ -1188,6 +1296,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         spot, final_close, [end_low68, end_high68])
     result["structural_zones"] = _structural_zones(
         m, horizon, spot, float(end_high68 - end_low68))
+    result["three_line_directive"] = _three_line_directive(result)
     return json_safe_copy(result)
 
 

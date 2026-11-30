@@ -12,16 +12,17 @@ const P = __PAYLOAD__;
 // is written over the candles.
 const T = P.theme, LW = LightweightCharts, el = document.getElementById('chart');
 const legend = document.getElementById('legend');
-// every time on this chart reads UTC first, PKT (UTC+5, no daylight saving) after it
+// Quant Forecast timestamps are displayed in Pakistan Standard Time (UTC+5).
 const pad = n => String(n).padStart(2, '0');
-const DAYS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'], MONS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+const DAYS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+const pktDate = t => new Date(t * 1000 + 5 * 3600 * 1000);
 const hm = d => pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
-const full = t => { const u = new Date(t * 1000), k = new Date(t * 1000 + 5 * 3600 * 1000);
-  const date = P.horizon === '1w' || P.horizon === '1M' ? MONS[u.getUTCMonth()] + ' ' + pad(u.getUTCDate()) + ' · ' : '';
-  return date + hm(u) + ' UTC (' + hm(k) + ' PKT)'; };
-const tick = t => { const u = new Date(t * 1000), k = new Date(t * 1000 + 5 * 3600 * 1000);
-  const date = P.horizon === '1w' || P.horizon === '1M' ? MONS[u.getUTCMonth()] + ' ' + pad(u.getUTCDate()) + ' · ' : '';
-  return date + hm(u) + ' UTC (' + hm(k) + ' PKT)'; };
+const full = t => { const k = pktDate(t);
+  const date = P.horizon === '1w' || P.horizon === '1M' ? DAYS[k.getUTCDay()] + ' ' + pad(k.getUTCDate()) + ' · ' : '';
+  return date + hm(k) + ' PKT'; };
+const tick = t => { const k = pktDate(t);
+  const date = P.horizon === '1w' || P.horizon === '1M' ? DAYS[k.getUTCDay()] + ' ' + pad(k.getUTCDate()) + ' · ' : '';
+  return date + hm(k) + ' PKT'; };
 const rgba = (hex, a) => { const h = hex.replace('#', ''); const n = parseInt(h.length === 3 ? h.split('').map(c => c + c).join('') : h, 16);
   return 'rgba(' + (n >> 16 & 255) + ',' + (n >> 8 & 255) + ',' + (n & 255) + ',' + a + ')'; };
 legend.style.background = rgba(T.panel, 0.92); legend.style.color = T.text; legend.style.borderColor = T.border;
@@ -34,7 +35,8 @@ const chart = LW.createChart(el, {
   layout: { background: { type: 'solid', color: T.panel }, textColor: T.text, fontFamily: 'Barlow, system-ui, sans-serif', attributionLogo: false },
   grid: { vertLines: { visible: false }, horzLines: { color: T.grid } },
   rightPriceScale: { borderColor: T.border, scaleMargins: { top: 0.08, bottom: 0.08 } },
-  timeScale: { borderColor: T.border, timeVisible: true, secondsVisible: false, rightOffset: 2, tickMarkFormatter: tick },
+  timeScale: { borderColor: T.border, timeVisible: true, secondsVisible: false, rightOffset: 4,
+    barSpacing: 14, minBarSpacing: 10, tickMarkFormatter: tick },
   localization: { timeFormatter: full },
   crosshair: { mode: 0 }, handleScroll: { vertTouchDrag: false },
 });
@@ -160,8 +162,7 @@ chart.subscribeCrosshairMove(param => {
   if (!candle || param.point === undefined || param.point === null) {
     tooltip.style.display = 'none'; return;
   }
-  const displayTime = P.horizon === '1w' || P.horizon === '1M'
-    ? full(candle.time) : (candle.timeUtcPkt || full(candle.time));
+  const displayTime = candle.timePkt || full(candle.time);
   tooltip.innerHTML = '<strong>' + displayTime + '</strong><br>' +
     (candle.projectedCloseLabel || ('Close ~$' + candle.close.toLocaleString())) + '<br>' +
     'O ' + candle.open.toLocaleString() + ' · H ' + candle.high.toLocaleString() +

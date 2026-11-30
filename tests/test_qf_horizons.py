@@ -154,7 +154,7 @@ def test_qf_horizon_panels_and_chart_render():
     assert "__PAYLOAD__" not in html
 
 
-def test_daily_timeline_pairs_each_utc_time_with_pkt():
+def test_daily_timeline_uses_pkt_only():
     plan = _daily_plan()
     plan["hours"] = [
         {"t_ms": plan["created_ms"] + (i + 1) * HOUR, "phase": "normal",
@@ -163,8 +163,13 @@ def test_daily_timeline_pairs_each_utc_time_with_pkt():
         for i in range(24)
     ]
     rendered = panels.qf_timeline_html(plan, plan["created_ms"] + HOUR)
-    assert "UTC (" in rendered and " PKT)" in rendered
+    assert " PKT" in rendered and "UTC (" not in rendered and " UTC" not in rendered
     assert "Projected high" in rendered and "Projected low" in rendered
+    horizon_sim = qf_horizons.build_horizon("4h", _market(), plan["created_ms"])
+    rendered = panels.qf_timeline_html(plan, plan["created_ms"] + HOUR,
+                                       horizon_sim=horizon_sim)
+    assert all(label in rendered for label in ("Range path:", "Sigma breakout:", "Strong trend:"))
+    assert "UTC" not in rendered
 
 
 def test_exact_projected_candle_resolution_and_ohlc():
@@ -177,16 +182,25 @@ def test_exact_projected_candle_resolution_and_ohlc():
         assert sim["projected_candle"] == candle
         candles = sim["projected_candles"]
         assert len(candles) == steps
-        for candle_row in candles:
+        window_open, _ = qf_horizons.window_bounds(horizon, 1_700_100_000_000)
+        interval = qf_horizons.HORIZONS[horizon].projected_candle_ms
+        if horizon == "4h":
+            pkt_open_hour = ((window_open + 5 * HOUR) % DAY) // HOUR
+            assert pkt_open_hour in (1, 5, 9, 13, 17, 21)
+        if horizon == "1d":
+            assert (window_open + 5 * HOUR) % DAY == 5 * HOUR
+        for index, candle_row in enumerate(candles):
             assert candle_row["low"] <= min(candle_row["open"], candle_row["close"])
             assert candle_row["high"] >= max(candle_row["open"], candle_row["close"])
             assert candle_row["high"] > candle_row["low"]
             assert candle_row["open"] != candle_row["close"]
             assert candle_row["projected_close_label"].startswith("Close ~$")
-            assert " UTC (" in candle_row["time_utc_pkt"] and " PKT)" in candle_row["time_utc_pkt"]
-            if candle_row["formation"] != "Choppy Doji":
-                assert abs(candle_row["close"] - candle_row["open"]) >= (
-                    0.30 * (candle_row["high"] - candle_row["low"]) - 0.02)
+            assert candle_row["time_pkt"].endswith(" PKT") and "UTC" not in candle_row["time_pkt"]
+            assert candle_row["timestamp_ms"] == min(
+                window_open + (index + 1) * interval,
+                qf_horizons.window_bounds(horizon, 1_700_100_000_000)[1])
+            assert abs(candle_row["close"] - candle_row["open"]) >= (
+                0.25 * (candle_row["high"] - candle_row["low"]) - 0.02)
             assert candle_row["high"] > max(candle_row["open"], candle_row["close"])
             assert candle_row["low"] < min(candle_row["open"], candle_row["close"])
         assert candles[0]["open"] == round(sim["origin"], 2)
@@ -194,8 +208,17 @@ def test_exact_projected_candle_resolution_and_ohlc():
     month = qf_horizons.build_horizon("1M", m, 1_700_100_000_000)
     assert month["projected_candle"] == "1w"
     assert 4 <= len(month["projected_candles"]) <= 5
-    assert all(candle["projected_close_label"] and candle["time_utc_pkt"]
-               for candle in month["projected_candles"])
+    month_open, month_close = qf_horizons.window_bounds("1M", 1_700_100_000_000)
+    for index, candle in enumerate(month["projected_candles"]):
+        assert candle["projected_close_label"] and candle["time_pkt"]
+        assert "UTC" not in candle["time_pkt"]
+        assert candle["time_pkt"].startswith(("Mon ", "Tue ", "Wed ", "Thu ", "Fri ", "Sat ", "Sun "))
+        assert candle["timestamp_ms"] == min(
+            month_open + (index + 1) * qf_horizons.HORIZONS["1M"].projected_candle_ms,
+            month_close)
+        assert abs(candle["close"] - candle["open"]) >= (
+            0.25 * (candle["high"] - candle["low"]) - 0.02)
+    assert " · " in month["path_sequence"]["first_target"]["time_pkt"]
 
 
 def test_horizon_sequence_chart_overlays_and_correlation():
@@ -209,12 +232,16 @@ def test_horizon_sequence_chart_overlays_and_correlation():
     sequence = sim["path_sequence"]
     assert sequence["first_target"]["t_ms"] <= sequence["second_target"]["t_ms"]
     for target in (sequence["first_target"], sequence["second_target"]):
-        assert " UTC (" in target["time_utc_pkt"] and " PKT)" in target["time_utc_pkt"]
+        assert target["time_pkt"].endswith(" PKT") and "UTC" not in target["time_pkt"]
     if sim["projected_high"]["t_ms"] < sim["projected_low"]["t_ms"]:
         assert sequence["first_target"]["name"] == "projected_high"
     else:
         assert sequence["first_target"]["name"] == "projected_low"
     assert "First " in sequence["sequence_text"]
+    assert "UTC" not in sequence["sequence_text"]
+    assert len(sim["three_line_directive"]) == 3
+    assert all("UTC" not in line for line in sim["three_line_directive"])
+    assert "±2σ/±3σ" in sim["three_line_directive"][1]
     assert sim["trade_zones"]["short_zone"]["directive"].startswith("Look for Short")
     assert sim["trade_zones"]["long_zone"]["directive"].startswith("Look for Long")
     assert sim["higher_tf_drift_scale"] in (0.85, 1.0, 1.15)
@@ -224,6 +251,8 @@ def test_horizon_sequence_chart_overlays_and_correlation():
         {"low": 98_000.0, "high": 98_100.0, "oi_surge": True},
     ]
     payload = qf_horizon_chart_payload(sim, m.spot.frames["1h"])
+    assert all("UTC" not in candle["timePkt"] for candle in payload["projectedCandles"])
+    assert all(candle["timePkt"].endswith(" PKT") for candle in payload["projectedCandles"])
     kinds = [box["kind"] for box in payload["boxes"]]
     assert kinds.count("liq") <= 1
     assert sum(kind in ("support", "resistance", "range") for kind in kinds) <= 1
@@ -235,6 +264,9 @@ def test_horizon_sequence_chart_overlays_and_correlation():
     for horizon, payload in bundle.items():
         assert all(token in payload["cross_horizon_correlation"] for token in ("4H", "1D", "1W", "1M"))
         assert payload["higher_tf_alignment"]
+        assert len(payload["three_line_directive"]) == 3
+        assert all("UTC" not in row["step"] for row in payload["step_breakdown"])
+        assert all(isinstance(row["close"], (int, float)) for row in payload["step_breakdown"])
         assert payload["projected_close"]["price"] == payload["projected_candles"][-1]["close"]
         expected_sr = "1d" if horizon in ("4h", "1d") else horizon
         assert payload["structural_zones"]["timeframe"] == expected_sr
@@ -256,6 +288,8 @@ def test_all_horizon_payloads_are_json_safe_and_breakdowns_complete():
     assert [row["step"].split(" · ")[0] for row in breakdown] == [
         "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     assert all(row["high"] is not None and row["low"] is not None for row in breakdown)
+    assert all(isinstance(row["close"], (int, float)) for row in breakdown)
+    assert " PKT" in breakdown[0]["step"] and "UTC" not in breakdown[0]["step"]
     assert all(" — " in line and not any(ch.isdigit() for ch in line)
                for line in weekly["volatility_schedule"]["plain"])
     overview = panels.qf_horizon_overview_html(weekly)
@@ -263,6 +297,8 @@ def test_all_horizon_payloads_are_json_safe_and_breakdowns_complete():
                                            "Friday", "Saturday", "Sunday"))
     assert "Projected high" in overview and "Projected low" in overview
     assert "Expected sequence" in overview and "Short Zone" in overview and "Long Zone" in overview
+    assert all(label in overview for label in ("Range path:", "Sigma breakout:", "Strong trend:"))
+    assert "UTC" not in overview
 
 
 def test_horizon_monitor_is_silent_until_invalidation_and_reanchors_once():
@@ -314,7 +350,8 @@ def test_open_alerts_use_unique_store_keys_for_all_horizons():
         assert "Volatility:" in event.headline
         assert ("Trending" in event.headline or "Choppy" in event.headline)
         assert "First hit" in event.headline and "Short $" in event.headline and "Long $" in event.headline
-        assert "UTC (" in event.headline and " PKT)" in event.headline
+        assert "UTC" not in event.headline and " PKT" in event.headline
+        assert "1. Range path:" in event.headline and "3. Strong trend:" in event.headline
         assert "alpha" not in event.headline.lower() and "beta" not in event.headline.lower()
         assert store.add_market_alert(fire_at, event.kind, event.dedup_key, event.headline) is not None
         assert store.add_market_alert(fire_at, event.kind, event.dedup_key, event.headline) is None

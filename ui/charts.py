@@ -522,7 +522,7 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
          "volLabel": str(c.get("vol_label") or ""),
          "formation": str(c.get("formation") or ""),
          "projectedCloseLabel": str(c.get("projected_close_label") or ""),
-         "timeUtcPkt": str(c.get("time_utc_pkt") or ""),
+         "timePkt": str(c.get("time_pkt") or ""),
          "prime": bool(c.get("is_prime_window")),
          "pivot": bool(c.get("is_pivot_window"))}
         for c in (sim.get("projected_candles") or [])
@@ -598,7 +598,7 @@ def build_qf_horizon_chart_html(sim: dict, frame, dark: bool = True, height: int
 def render_qf_horizon_chart(sim: dict, frame, dark: bool = True, height: int = 520,
                             signal: bool = True, now_ms: int | None = None) -> None:
     components.html(build_qf_horizon_chart_html(sim, frame, dark, height, signal, now_ms),
-                    height=height + 6, scrolling=False)
+                    height=height + 24, scrolling=False)
 
 
 def build_qf_projected_candles_chart_html(sim: dict, frame, dark: bool = True, height: int = 420,
@@ -614,4 +614,4 @@ def build_qf_projected_candles_chart_html(sim: dict, frame, dark: bool = True, h
 def render_qf_projected_candles_chart(sim: dict, frame, dark: bool = True, height: int = 420,
                                       signal: bool = True, now_ms: int | None = None) -> None:
     components.html(build_qf_projected_candles_chart_html(sim, frame, dark, height, signal, now_ms),
-                    height=height + 6, scrolling=False)
+                    height=height + 24, scrolling=False)

@@ -1454,7 +1454,7 @@ if screen == "qf":
                            render_qf_projected_candles_chart)
     panels.render(panels.engine_hero_html(
         9, "Quant Forecast",
-        "The day's plan at 00:00 UTC (05:00 PKT): direction or range, the one-line directive, the low and high "
+        "The day's plan anchored at 05:00 PKT: direction or range, the one-line directive, the low and high "
         "with their times, the whole-day invalidation. Set your levels and walk away; the bot watches every "
         "minute and lights up Scenario B if the day's structure breaks."))
     _qf_horizon_label = st.segmented_control(
@@ -1466,35 +1466,41 @@ if screen == "qf":
     ) or "1-Day (24h)"
     _qf_horizon = {"4-Hour": "4h", "1-Day (24h)": "1d", "1-Week": "1w", "1-Month": "1M"}[_qf_horizon_label]
 
-    _qf_cache = st.session_state.setdefault("qf_horizon_cache", {})
-    _qf_open = qf_horizons.candle_open_ms(_qf_horizon, now_ms)
-    _qf_spot = round(float(m.spot.last or 0.0))
-    _qf_cache_key = qf_horizons.cache_key(_qf_horizon, _qf_open, _qf_spot)
     _qf_daily_rows = store.qf_plans(qf_alerts.qf.day_start(now_ms))
     _qf_daily_active = next((row for row in reversed(_qf_daily_rows)
                              if row.get("status") == "active"), None)
     _qf_daily_context = _qf_daily_active.get("payload") if _qf_daily_active else None
+    _qf_existing_horizons = {}
+    _qf_horizon_rows = {}
+    for _existing_horizon in ("1M", "1w", "1d", "4h"):
+        _existing_open = qf_horizons.candle_open_ms(_existing_horizon, now_ms)
+        _existing_row = store.qf_horizon_plan(_existing_horizon, _existing_open)
+        if _existing_row is not None:
+            _qf_horizon_rows[_existing_horizon] = _existing_row
+            _qf_existing_horizons[_existing_horizon] = _existing_row.get("payload") or {}
+    _qf_bundle_key = (
+        round(float(m.spot.last or 0.0)),
+        int((_qf_daily_context or {}).get("version") or 0),
+        tuple((horizon, row.get("version"), row.get("status"))
+              for horizon, row in sorted(_qf_horizon_rows.items())),
+        tuple(qf_horizons.candle_open_ms(horizon, now_ms)
+              for horizon in ("4h", "1d", "1w", "1M")),
+    )
+    _qf_bundle_cache = st.session_state.setdefault("qf_horizon_bundle_cache", {})
+    _qf_bundle = _qf_bundle_cache.get(_qf_bundle_key)
+    if _qf_bundle is None:
+        _qf_bundle = qf_horizons.build_horizon_bundle(
+            m, now_ms, daily_plan=_qf_daily_context,
+            existing_horizons=_qf_existing_horizons)
+        _qf_bundle_cache[_qf_bundle_key] = _qf_bundle
+        if len(_qf_bundle_cache) > 8:
+            _qf_bundle_cache.pop(next(iter(_qf_bundle_cache)))
 
     if _qf_horizon != "1d":
-        _qf_row = store.qf_horizon_plan(_qf_horizon, _qf_open)
-        if _qf_row is not None:
-            _qf_sim = qf_horizons.json_safe_copy(_qf_row["payload"])
-            _qf_sim["plan_status"] = _qf_row["status"]
-        else:
-            _qf_sim = _qf_cache.get(_qf_cache_key)
-            if _qf_sim is None:
-                _qf_existing_horizons = {}
-                for _higher_horizon in ("1M", "1w", "1d"):
-                    _higher_open = qf_horizons.candle_open_ms(_higher_horizon, now_ms)
-                    _higher_row = store.qf_horizon_plan(_higher_horizon, _higher_open)
-                    if _higher_row is not None:
-                        _qf_existing_horizons[_higher_horizon] = _higher_row.get("payload") or {}
-                _qf_sim = qf_horizons.build_horizon_bundle(
-                    m, now_ms, daily_plan=_qf_daily_context,
-                    existing_horizons=_qf_existing_horizons).get(
-                        _qf_horizon, {"available": False, "horizon": _qf_horizon})
-                _qf_cache[_qf_cache_key] = _qf_sim
-
+        _qf_sim = _qf_bundle.get(
+            _qf_horizon, {"available": False, "horizon": _qf_horizon})
+        if _qf_horizon in _qf_horizon_rows:
+            _qf_sim["plan_status"] = _qf_horizon_rows[_qf_horizon]["status"]
         _qf_main, _qf_side = st.columns([5, 3], gap="large")
         with _qf_main:
             _qf_frame_tf = {"4h": "1h", "1w": "1d", "1M": "1w"}[_qf_horizon]
@@ -1531,25 +1537,10 @@ if screen == "qf":
                 "It is made on the next refresh that has both.")
     else:
         _qf_plan = _qf_active["payload"]
-        _qf_1d_cache_key = qf_horizons.cache_key("1d", _qf_open, _qf_spot)
-        _qf_1d_row = store.qf_horizon_plan("1d", _qf_open)
-        if _qf_1d_row is not None:
-            _qf_1d_sim = qf_horizons.json_safe_copy(_qf_1d_row["payload"])
-            _qf_1d_sim["plan_status"] = _qf_1d_row["status"]
-        else:
-            _qf_1d_sim = _qf_cache.get(_qf_1d_cache_key)
-            if _qf_1d_sim is None:
-                _qf_existing_horizons = {}
-                for _higher_horizon in ("1M", "1w"):
-                    _higher_open = qf_horizons.candle_open_ms(_higher_horizon, now_ms)
-                    _higher_row = store.qf_horizon_plan(_higher_horizon, _higher_open)
-                    if _higher_row is not None:
-                        _qf_existing_horizons[_higher_horizon] = _higher_row.get("payload") or {}
-                _qf_1d_sim = qf_horizons.build_horizon_bundle(
-                    m, now_ms, daily_plan=_qf_plan,
-                    existing_horizons=_qf_existing_horizons).get(
-                        "1d", {"available": False, "horizon": "1d"})
-                _qf_cache[_qf_1d_cache_key] = _qf_1d_sim
+        _qf_1d_sim = _qf_bundle.get(
+            "1d", {"available": False, "horizon": "1d"})
+        if "1d" in _qf_horizon_rows:
+            _qf_1d_sim["plan_status"] = _qf_horizon_rows["1d"]["status"]
         _h1 = m.spot.frames.get("1h")
         _qf_4h = m.spot.frames.get("4h")
         _flow = m.taker_flow.frames if getattr(m.taker_flow, "available", False) else {}
@@ -1599,7 +1590,7 @@ if screen == "qf":
             if _qf_audit_card:
                 panels.render(_qf_audit_card)
             panels.render(panels.qf_directive_html(_qf_plan))
-            panels.render(panels.qf_timeline_html(_qf_plan, now_ms, _h1))
+            panels.render(panels.qf_timeline_html(_qf_plan, now_ms, _h1, _qf_1d_sim))
             panels.render(panels.qf_volatility_regime_html(_qf_1d_sim))
             panels.render(panels.qf_drift_attribution_html(_qf_1d_sim))
             panels.render(panels.qf_level_odds_html(_qf_1d_sim))
@@ -1631,7 +1622,7 @@ if screen == "qf":
                                                                   week=_qf_week, self_audit=_qf_self), indent=1, ensure_ascii=False),
                                file_name=f"quant-forecast-{_qf_day}-plan{_qf_plan['version']}.json",
                                mime="application/json", key="qf_payload_dl")
-            st.caption("Alerts (Discord): the daily plan at 00:00 UTC (05:00 PKT) with the trade figures and the "
+            st.caption("Alerts (Discord): the daily plan anchored at 05:00 PKT with the trade figures and the "
                        "timeline; TIER 1 CAUTION when a 15-minute candle moves 2x its usual size against the plan or "
                        "buyer/seller flow flips against it; TIER 2 MODEL HELD when half of a shock is taken back within "
                        "the hour; TIER 3 INVALIDATED when the whole-day level is decisively breached (a 4-hour close, "
