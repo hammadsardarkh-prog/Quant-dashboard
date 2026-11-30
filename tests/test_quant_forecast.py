@@ -465,8 +465,9 @@ def test_the_chart_and_panels_build_from_a_plan():
     # message 6: the timeline tree fades what passed and glows on what is active; the directive is pure figures
     tl = panels.qf_timeline_html(p, DAY0 + 5 * H, df)
     assert "ti-tl-done" in tl and "ti-tl-active" in tl and "ti-tl-pending" in tl and "🔥 Active Focus" in tl
-    assert "<em>Why:</em>" in tl and "GARCH" not in tl and "bps" not in tl, "zero raw math on the main screen (message 8)"
-    assert any(w in tl for w in ("quiet", "normal", "busy"))
+    assert "<em>Why:</em>" not in tl and "ordinary stretch" not in tl and "GARCH" not in tl and "bps" not in tl
+    assert "Confluence direction" in tl and "Projected high" in tl and "Projected low" in tl
+    assert "Invalidation" in tl and "Price is expected" in tl
     box = panels.qf_directive_html(p)
     assert "Intraday trade directive" in box and "Stop loss (whole-day invalidation)" in box and "TP3" in box
     assert any(f">{w}<" in box for w in ("LONG", "SHORT", "NONE"))

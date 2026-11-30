@@ -525,7 +525,7 @@ def _shock_was_sent(a: dict, h: dict, now_ms: int) -> bool:
 
 # ---------- one pass ----------
 
-def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = None) -> list[Event]:
+def _legacy_scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = None) -> list[Event]:
     """Plain-English, strictly scheduled multi-horizon Discord outlook and outcome messages."""
     from core import qf_horizons
     from datetime import datetime, timezone
@@ -634,6 +634,100 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
                 key = f"qf-horizon:1M:{month_open}:review"
                 events.append(Event("qf_horizon_1M_review", key,
                                     f"1-MONTH REVIEW · Month closes at {fmt_time(month_last)}", m.spot.last))
+    return events
+
+
+def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = None) -> list[Event]:
+    """Emit only horizon-open, invalidation, and horizon-close messages."""
+    from core import qf_selfaudit
+    from datetime import datetime, timezone
+
+    if datetime.fromtimestamp(now_ms / 1000, timezone.utc).year < 2000:
+        return []
+
+    def in_window(target: int) -> bool:
+        return target <= now_ms < target + 10 * 60_000
+
+    def fmt_time(ms: int) -> str:
+        utc = datetime.fromtimestamp(ms / 1000, timezone.utc)
+        pkt = datetime.fromtimestamp(ms / 1000 + 5 * 3600, timezone.utc)
+        return f"{utc:%H:%M} UTC ({pkt:%H:%M} PKT)"
+
+    def price(value) -> str:
+        return f"${float(value):,.0f}" if value is not None else "—"
+
+    def direction(payload: dict) -> str:
+        value = str(payload.get("directional_regime") or payload.get("regime") or "neutral").upper()
+        return "RANGE" if value in ("NEUTRAL", "RANGE") else value
+
+    def outlook(horizon: str, payload: dict) -> str:
+        hi = (payload.get("projected_high") or {}).get("price")
+        lo = (payload.get("projected_low") or {}).get("price")
+        inv = payload.get("invalidation") or {}
+        inv_text = " / ".join(f"{side} {price(value)}" for side, value in inv.items()) or "—"
+        tier = payload.get("volatility_tier") or payload.get("plain_volatility") or "Moderate"
+        prime = ((payload.get("volatility_schedule") or {}).get("prime_window") or {}).get("text")
+        prime_text = f" · Prime: {prime}" if prime else ""
+        return (f"{horizon} outlook · {direction(payload)} · High {price(hi)} · Low {price(lo)} · "
+                f"Invalidation {inv_text} · Volatility: {tier}{prime_text}")
+
+    events: list[Event] = []
+    for horizon in ("4h", "1d", "1w", "1M"):
+        row, invalidated = qf_selfaudit.monitor_horizon_plan(
+            store, m, horizon, now_ms, daily_plan if horizon == "1d" else None)
+        if row is None:
+            continue
+        sim = row.get("payload") or {}
+        open_ms = int(row["window_open_ms"])
+        close_ms = int(row["window_close_ms"])
+        tier = sim.get("volatility_tier") or "Moderate"
+        if invalidated == "INVALIDATED":
+            key = f"qf-horizon:{horizon}:{open_ms}:invalidated:{row.get('version', 0)}"
+            headline = (f"{horizon} invalidated · Safety level crossed · Updated direction: {direction(sim)} · "
+                        f"High {price((sim.get('projected_high') or {}).get('price'))} · "
+                        f"Low {price((sim.get('projected_low') or {}).get('price'))} · Volatility: {tier}")
+            events.append(Event(f"qf_horizon_{horizon}_invalidated", key, headline, m.spot.last))
+
+        if horizon == "4h" and in_window(open_ms):
+            events.append(Event("qf_horizon_4h", f"qf-horizon:4h:{open_ms}:open",
+                                outlook("4h", sim), sim.get("origin")))
+        elif horizon == "1d" and in_window(open_ms):
+            events.append(Event("qf_horizon_1d", f"qf-horizon:1d:{open_ms}:open",
+                                outlook("1d", sim), sim.get("origin")))
+        elif horizon == "1w" and in_window(open_ms + 5 * 60_000):
+            schedule = "; ".join(item.get("text", "") for item in
+                                 (sim.get("volatility_schedule") or {}).get("schedule") or [])
+            events.append(Event("qf_horizon_1w", f"qf-horizon:1w:{open_ms}:open",
+                                f"{outlook('1w', sim)}\n{schedule}", sim.get("origin")))
+        elif horizon == "1M" and in_window(open_ms + 10 * 60_000):
+            schedule = "; ".join(item.get("text", "") for item in
+                                 (sim.get("volatility_schedule") or {}).get("schedule") or [])
+            guard = f" · Cascade guardrails {price(sim.get('sigma3_dn'))}–{price(sim.get('sigma3_up'))}"
+            events.append(Event("qf_horizon_1M", f"qf-horizon:1M:{open_ms}:open",
+                                f"{outlook('1M', sim)}\n{schedule}{guard}", sim.get("origin")))
+
+        review_row = row
+        review_open = open_ms
+        close_alert_at = close_ms - 5 * 60_000
+        if horizon == "4h":
+            close_alert_at = open_ms
+            if store is not None:
+                previous = store.qf_horizon_plan("4h", open_ms - 4 * HOUR_MS)
+                if previous is not None:
+                    review_row = previous
+                    review_open = int(previous["window_open_ms"])
+                else:
+                    close_alert_at = -1
+            else:
+                close_alert_at = -1
+        if close_alert_at >= 0 and in_window(close_alert_at):
+            review_sim = review_row.get("payload") or {}
+            close_price = getattr(getattr(m, "spot", None), "last", None)
+            headline = (f"{horizon} review · Close {price(close_price)} at {fmt_time(close_alert_at)}\n"
+                        f"Forecast: {direction(review_sim)} · "
+                        f"Volatility: {review_sim.get('volatility_tier') or 'Moderate'}")
+            events.append(Event(f"qf_horizon_{horizon}_review",
+                                f"qf-horizon:{horizon}:{review_open}:close", headline, close_price))
     return events
 
 def live_record(store, n: int = 10) -> dict:

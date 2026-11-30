@@ -1472,10 +1472,15 @@ if screen == "qf":
     _qf_cache_key = qf_horizons.cache_key(_qf_horizon, _qf_open, _qf_spot)
 
     if _qf_horizon != "1d":
-        _qf_sim = _qf_cache.get(_qf_cache_key)
-        if _qf_sim is None:
-            _qf_sim = qf_horizons.build_horizon(_qf_horizon, m, now_ms)
-            _qf_cache[_qf_cache_key] = _qf_sim
+        _qf_row = store.qf_horizon_plan(_qf_horizon, _qf_open)
+        if _qf_row is not None:
+            _qf_sim = qf_horizons.json_safe_copy(_qf_row["payload"])
+            _qf_sim["plan_status"] = _qf_row["status"]
+        else:
+            _qf_sim = _qf_cache.get(_qf_cache_key)
+            if _qf_sim is None:
+                _qf_sim = qf_horizons.build_horizon(_qf_horizon, m, now_ms)
+                _qf_cache[_qf_cache_key] = _qf_sim
 
         _qf_main, _qf_side = st.columns([5, 3], gap="large")
         with _qf_main:
@@ -1512,10 +1517,15 @@ if screen == "qf":
     else:
         _qf_plan = _qf_active["payload"]
         _qf_1d_cache_key = qf_horizons.cache_key("1d", _qf_open, _qf_spot)
-        _qf_1d_sim = _qf_cache.get(_qf_1d_cache_key)
-        if _qf_1d_sim is None:
-            _qf_1d_sim = qf_horizons.build_horizon("1d", m, now_ms, _qf_plan)
-            _qf_cache[_qf_1d_cache_key] = _qf_1d_sim
+        _qf_1d_row = store.qf_horizon_plan("1d", _qf_open)
+        if _qf_1d_row is not None:
+            _qf_1d_sim = qf_horizons.json_safe_copy(_qf_1d_row["payload"])
+            _qf_1d_sim["plan_status"] = _qf_1d_row["status"]
+        else:
+            _qf_1d_sim = _qf_cache.get(_qf_1d_cache_key)
+            if _qf_1d_sim is None:
+                _qf_1d_sim = qf_horizons.build_horizon("1d", m, now_ms, _qf_plan)
+                _qf_cache[_qf_1d_cache_key] = _qf_1d_sim
         _h1 = m.spot.frames.get("1h")
         _qf_4h = m.spot.frames.get("4h")
         _flow = m.taker_flow.frames if getattr(m.taker_flow, "available", False) else {}
@@ -1559,6 +1569,7 @@ if screen == "qf":
             except Exception as _e:  # noqa: BLE001
                 _qf_self, _qf_problem = None, _qf_problem or f"Self-audit unavailable: {_e}"
             panels.render(panels.qf_monday_html(_qf_week))
+            panels.render(panels.qf_horizon_overview_html(_qf_1d_sim))
             panels.render(panels.qf_wire_html(_qf_plan, _qf_audit["status"], live=_qf_live))
             _qf_audit_card = panels.qf_audit_html(_qf_self)
             if _qf_audit_card:

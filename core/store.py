@@ -116,6 +116,18 @@ CREATE TABLE IF NOT EXISTS qf_horizon_forecasts (
     outcome TEXT,
     scored_ms INTEGER,
     UNIQUE (horizon, window_open_ms));
+CREATE TABLE IF NOT EXISTS qf_horizon_plans (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    horizon TEXT NOT NULL,
+    window_open_ms INTEGER NOT NULL,
+    window_close_ms INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'ON-TRACK',
+    payload TEXT NOT NULL,
+    outcome TEXT,
+    scored_ms INTEGER,
+    UNIQUE (horizon, window_open_ms, version));
 CREATE TABLE IF NOT EXISTS book_reports (
     ts_ms INTEGER PRIMARY KEY, payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_calls_open ON calls (scored_ms, ts_ms);
@@ -131,6 +143,11 @@ def default_path() -> pathlib.Path:
 
 def _rows(cur) -> list[dict]:
     return [dict(r) for r in cur.fetchall()]
+
+
+def _qf_json(value: Any) -> str:
+    from core.qf_horizons import json_safe_copy
+    return json.dumps(json_safe_copy(value), allow_nan=False)
 
 
 def _lower_row(cur, values) -> dict:
@@ -1108,9 +1125,72 @@ class Store:
                 "INSERT OR IGNORE INTO qf_horizon_forecasts "
                 "(horizon, window_open_ms, window_close_ms, created_ms, payload) "
                 "VALUES (?,?,?,?,?) RETURNING id",
-                (str(horizon), int(window_open_ms), int(window_close_ms), int(created_ms), json.dumps(payload))))
+                (str(horizon), int(window_open_ms), int(window_close_ms), int(created_ms), _qf_json(payload))))
             self._conn.commit()
         return int(rows[0]["id"]) if rows else None
+
+    def put_qf_horizon_plan(self, horizon: str, window_open_ms: int, window_close_ms: int,
+                            created_ms: int, version: int, payload: dict,
+                            status: str = "ON-TRACK") -> int | None:
+        """Insert one immutable anchored plan version for a horizon window."""
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "INSERT OR IGNORE INTO qf_horizon_plans "
+                "(horizon, window_open_ms, window_close_ms, created_ms, version, status, payload) "
+                "VALUES (?,?,?,?,?,?,?) RETURNING id",
+                (str(horizon), int(window_open_ms), int(window_close_ms), int(created_ms),
+                 int(version), str(status), _qf_json(payload))))
+            self._conn.commit()
+        return int(rows[0]["id"]) if rows else None
+
+    def qf_horizon_plan(self, horizon: str, window_open_ms: int) -> dict | None:
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "SELECT * FROM qf_horizon_plans WHERE horizon=? AND window_open_ms=? "
+                "ORDER BY version DESC LIMIT 1", (str(horizon), int(window_open_ms))))
+        if not rows:
+            return None
+        row = dict(rows[0])
+        row["payload"] = json.loads(row["payload"]) if row.get("payload") else {}
+        row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else None
+        return row
+
+    def qf_horizon_plans(self, horizon: str | None = None, limit: int = 100) -> list[dict]:
+        with self._lock:
+            if horizon:
+                rows = _rows(self._conn.execute(
+                    "SELECT * FROM qf_horizon_plans WHERE horizon=? "
+                    "ORDER BY window_open_ms DESC, version DESC LIMIT ?", (str(horizon), int(limit))))
+            else:
+                rows = _rows(self._conn.execute(
+                    "SELECT * FROM qf_horizon_plans "
+                    "ORDER BY window_open_ms DESC, horizon, version DESC LIMIT ?", (int(limit),)))
+        for row in rows:
+            row["payload"] = json.loads(row["payload"]) if row.get("payload") else {}
+            row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else None
+        return rows
+
+    def qf_horizon_plan_due(self, now_ms: int) -> list[dict]:
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "SELECT * FROM qf_horizon_plans WHERE window_close_ms<=? AND scored_ms IS NULL "
+                "ORDER BY window_close_ms, horizon, version", (int(now_ms),)))
+        for row in rows:
+            row["payload"] = json.loads(row["payload"]) if row.get("payload") else {}
+            row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else None
+        return rows
+
+    def update_qf_horizon_plan(self, plan_id: int, status: str, now_ms: int,
+                               outcome: dict | None = None, score: bool = False) -> bool:
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "UPDATE qf_horizon_plans SET status=?, "
+                "outcome=COALESCE(?, outcome), scored_ms=CASE WHEN ? THEN ? ELSE scored_ms END "
+                "WHERE id=? RETURNING id",
+                (str(status), _qf_json(outcome) if outcome is not None else None,
+                 int(score), int(now_ms), int(plan_id))))
+            self._conn.commit()
+        return bool(rows)
 
     def qf_horizon_forecasts(self, horizon: str | None = None, limit: int = 100) -> list[dict]:
         with self._lock:
@@ -1135,7 +1215,7 @@ class Store:
             rows = _rows(self._conn.execute(
                 "UPDATE qf_horizon_forecasts SET outcome=?, scored_ms=? "
                 "WHERE id=? AND scored_ms IS NULL RETURNING id",
-                (json.dumps(outcome), int(now_ms), int(forecast_id))))
+                (_qf_json(outcome), int(now_ms), int(forecast_id))))
             self._conn.commit()
         return bool(rows)
 

@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 GRAVITY_LABELS = ("est. liquidation zone", "air pocket", "call wall", "put wall", "gamma flip")
 WIDE_X, NARROW_X = 1.25, 0.75
 LOOKBACK_DAYS = 3
@@ -166,9 +168,10 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     close = int(row.get("window_close_ms") or payload.get("window_close_ms") or 0)
     if not start or not close:
         return None
-    actual = df[(df["timestamp"].astype("int64") >= start) &
-                (df["timestamp"].astype("int64") + {"1h": 3_600_000, "4h": 14_400_000,
-                                                    "1d": 86_400_000, "1w": 604_800_000}[tf] <= close)]
+    bar_ms = {"1h": 3_600_000, "4h": 14_400_000,
+              "1d": 86_400_000, "1w": 604_800_000}[tf]
+    candle_start = df["timestamp"].astype("int64")
+    actual = df[(candle_start < close) & (candle_start + bar_ms > start)]
     if actual.empty:
         return None
     hi = float(actual["high"].astype(float).max())
@@ -189,21 +192,44 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     tolerance = max((projected_hi - projected_lo) * 0.25, origin * 0.002)
     high_hit = abs(hi - projected_hi) <= tolerance
     low_hit = abs(lo - projected_lo) <= tolerance
-    tier_hit = True
+    closes = actual["close"].astype(float).to_numpy()
+    if len(closes) > 1:
+        returns = np.diff(np.log(closes))
+        annualized = float(np.std(returns, ddof=1)) * math.sqrt(365 * 86_400_000 / bar_ms)
+    else:
+        annualized = max(hi - lo, 0.0) / max(origin, 1e-9) * math.sqrt(
+            365 * 86_400_000 / max(close - start, 1))
+
+    def tier(value: float) -> str:
+        if value >= 0.80:
+            return "Very High"
+        if value >= 0.55:
+            return "High"
+        if value >= 0.30:
+            return "Moderate"
+        return "Low"
+
+    predicted_tier = str(payload.get("volatility_tier") or "Moderate")
+    actual_tier = tier(annualized)
+    tier_hit = actual_tier == predicted_tier
     outcome = {
         "direction_hit": bool(direction_hit),
         "invalidation_held": bool(invalidation_held),
         "high_hit": bool(high_hit),
         "low_hit": bool(low_hit),
         "volatility_tier_hit": bool(tier_hit),
+        "predicted_volatility_tier": predicted_tier,
+        "actual_volatility_tier": actual_tier,
         "high": round(hi, 2),
         "low": round(lo, 2),
         "close": round(end, 2),
         "projected_high": round(projected_hi, 2),
         "projected_low": round(projected_lo, 2),
-        "mistake": None if direction_hit and invalidation_held and high_hit and low_hit
+        "mistake": None if direction_hit and invalidation_held and high_hit and low_hit and tier_hit
                    else ("Projection missed the actual high or low."
                          if not high_hit or not low_hit
+                         else "Actual volatility tier differed from the forecast."
+                         if not tier_hit
                          else "Direction or invalidation missed."),
     }
     return outcome
@@ -211,13 +237,13 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
 
 def horizon_audit(store, horizon: str, frames: dict) -> dict:
     """Latest closed-window summary and plain mistake review for one horizon."""
-    rows = store.qf_horizon_forecasts(horizon=horizon, limit=50)
+    rows = store.qf_horizon_plans(horizon=horizon, limit=50)
     scored = [row for row in rows if row.get("outcome")]
     if not scored:
         return {"horizon": horizon, "windows": 0, "direction_hit": 0,
                 "invalidation_held": 0, "high_hit": 0, "low_hit": 0,
                 "latest": None, "mistake": "No closed-window result yet."}
-    keys = ("direction_hit", "invalidation_held", "high_hit", "low_hit")
+    keys = ("direction_hit", "invalidation_held", "high_hit", "low_hit", "volatility_tier_hit")
     out = {"horizon": horizon, "windows": len(scored)}
     out.update({key: sum(1 for row in scored if row["outcome"].get(key)) for key in keys})
     latest = scored[0]["outcome"]
@@ -226,31 +252,101 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
     return out
 
 
-def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> dict:
-    """Persist this pass's four horizon simulations once per window and grade all closed windows."""
+def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
+                        daily_plan: dict | None = None) -> dict | None:
+    """Return the immutable plan for the current UTC window, creating it only once."""
     from core import qf_horizons
+    open_ms, close_ms = qf_horizons.window_bounds(horizon, now_ms)
+    if store is not None:
+        row = store.qf_horizon_plan(horizon, open_ms)
+        if row is not None:
+            return row
+    if horizon == "1d" and daily_plan is None:
+        return None
+    payload = qf_horizons.build_horizon(
+        horizon, m, now_ms, daily_plan=daily_plan if horizon == "1d" else None)
+    if not payload.get("available"):
+        return None
+    payload = qf_horizons.json_safe_copy(payload)
+    payload["window_open_ms"], payload["window_close_ms"] = open_ms, close_ms
+    if store is None:
+        return {"horizon": horizon, "window_open_ms": open_ms, "window_close_ms": close_ms,
+                "version": 0, "status": "ON-TRACK", "payload": payload}
+    store.put_qf_horizon_plan(horizon, open_ms, close_ms, now_ms, 0, payload)
+    return store.qf_horizon_plan(horizon, open_ms)
+
+
+def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
+                         daily_plan: dict | None = None) -> tuple[dict | None, str | None]:
+    """Silently check a pinned forecast; re-anchor only after its invalidation is crossed."""
+    from core import qf_horizons
+    row = ensure_horizon_plan(store, m, horizon, now_ms, daily_plan)
+    if row is None:
+        return None, None
+    if store is None:
+        return row, None
+    payload = row.get("payload") or {}
+    price = getattr(getattr(m, "spot", None), "last", None)
+    if price is None:
+        return row, None
+    price = float(price)
+    invalidation = payload.get("invalidation") or {}
+    regime = str(payload.get("directional_regime") or payload.get("regime") or "neutral").lower()
+    breached = ((invalidation.get("below") is not None and price <= float(invalidation["below"]))
+                or (invalidation.get("above") is not None and price >= float(invalidation["above"])))
+    if breached:
+        if row.get("status") == "INVALIDATED":
+            return row, None
+        outcome = {"invalidation_breached": True, "price": round(price, 2),
+                   "direction": regime, "mistake": "The anchored invalidation level was breached."}
+        store.update_qf_horizon_plan(row["id"], "INVALIDATED", now_ms, outcome)
+        new_payload = qf_horizons.build_horizon(
+            horizon, m, now_ms, daily_plan=daily_plan if horizon == "1d" else None)
+        if new_payload.get("available"):
+            if horizon == "1d":
+                shift = price - float(new_payload.get("origin") or price)
+                new_payload["origin"] = price
+                for key in ("projected_high", "projected_low"):
+                    level = new_payload.get(key) or {}
+                    if level.get("price") is not None:
+                        level["price"] = round(float(level["price"]) + shift, 2)
+                new_payload["invalidation"] = {
+                    side: round(float(value) + shift, 2)
+                    for side, value in (new_payload.get("invalidation") or {}).items()
+                }
+            new_payload = qf_horizons.json_safe_copy(new_payload)
+            new_payload["window_open_ms"] = int(row["window_open_ms"])
+            new_payload["window_close_ms"] = int(row["window_close_ms"])
+            new_version = int(row.get("version") or 0) + 1
+            store.put_qf_horizon_plan(
+                horizon, row["window_open_ms"], row["window_close_ms"],
+                now_ms, new_version, new_payload)
+            updated = store.qf_horizon_plan(horizon, row["window_open_ms"])
+            return updated or row, "INVALIDATED"
+        return row, "INVALIDATED"
+
+    high = (payload.get("projected_high") or {}).get("price")
+    low = (payload.get("projected_low") or {}).get("price")
+    status = "TARGET HIT" if (high is not None and price >= float(high)) or (
+        low is not None and price <= float(low)) else "ON-TRACK"
+    if status != row.get("status"):
+        store.update_qf_horizon_plan(row["id"], status, now_ms)
+        row["status"] = status
+    return row, None
+
+
+def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> dict:
+    """Create pinned horizon plans once per window, then grade completed windows."""
     persisted = []
     for horizon in ("4h", "1d", "1w", "1M"):
-        sim = qf_horizons.build_horizon(horizon, m, now_ms,
-                                        daily_plan=daily_plan if horizon == "1d" else None)
-        if not sim.get("available"):
-            continue
-        open_ms = int(sim.get("window_open_ms") or qf_horizons.candle_open_ms(horizon, now_ms))
-        close_ms = int(sim.get("window_close_ms") or (open_ms + {
-            "4h": 4 * 3_600_000,
-            "1d": 86_400_000,
-            "1w": 7 * 86_400_000,
-            "1M": 30 * 86_400_000,
-        }[horizon]))
-        forecast_id = store.put_qf_horizon_forecast(horizon, open_ms, close_ms,
-                                                    int(sim.get("created_ms") or now_ms), sim)
-        if forecast_id:
-            persisted.append(forecast_id)
+        row = ensure_horizon_plan(store, m, horizon, now_ms, daily_plan)
+        if row is not None and row.get("version") == 0:
+            persisted.append(row["id"])
     graded = []
-    for row in store.qf_horizon_due(now_ms):
+    for row in store.qf_horizon_plan_due(now_ms):
         outcome = grade_horizon_forecast(row, getattr(getattr(m, "spot", None), "frames", {}) or {})
         if outcome is not None:
-            store.score_qf_horizon_forecast(row["id"], outcome, now_ms)
+            store.update_qf_horizon_plan(row["id"], "CLOSED", now_ms, outcome, score=True)
             graded.append(row["id"])
     return {"persisted": persisted, "graded": graded}
 

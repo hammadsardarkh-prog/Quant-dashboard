@@ -1,4 +1,5 @@
 import math
+import json
 
 import numpy as np
 import pandas as pd
@@ -6,6 +7,7 @@ import pandas as pd
 from core import qf_horizons
 from core.data.types import (
     FuturesSnapshot,
+    CalendarSnapshot,
     MarketSnapshot,
     OptionsSnapshot,
     SentimentSnapshot,
@@ -165,9 +167,115 @@ def test_exact_projected_candle_resolution_and_ohlc():
         for candle_row in candles:
             assert candle_row["low"] <= min(candle_row["open"], candle_row["close"])
             assert candle_row["high"] >= max(candle_row["open"], candle_row["close"])
+            assert candle_row["high"] > candle_row["low"]
+            assert candle_row["open"] != candle_row["close"]
+            assert candle_row["high"] > max(candle_row["open"], candle_row["close"])
+            assert candle_row["low"] < min(candle_row["open"], candle_row["close"])
+        assert candles[0]["open"] == round(sim["origin"], 2)
+        assert all(candles[i]["open"] == candles[i - 1]["close"] for i in range(1, len(candles)))
     month = qf_horizons.build_horizon("1M", m, 1_700_100_000_000)
     assert month["projected_candle"] == "1w"
     assert 4 <= len(month["projected_candles"]) <= 5
+
+
+def test_all_horizon_payloads_are_json_safe_and_breakdowns_complete():
+    m = _market()
+    for horizon in ("4h", "1d", "1w", "1M"):
+        sim = qf_horizons.build_horizon(
+            horizon, m, 1_700_100_000_000, _daily_plan() if horizon == "1d" else None)
+        assert sim["available"]
+        json.dumps(sim, allow_nan=False)
+    cycle = {}
+    cycle["self"] = cycle
+    json.dumps(qf_horizons.json_safe_copy(cycle), allow_nan=False)
+
+    weekly = qf_horizons.build_horizon("1w", m, 1_700_100_000_000)
+    breakdown = weekly["step_breakdown"]
+    assert [row["step"] for row in breakdown] == [
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    assert all(row["high"] is not None and row["low"] is not None for row in breakdown)
+    assert all(" — " in line and not any(ch.isdigit() for ch in line)
+               for line in weekly["volatility_schedule"]["plain"])
+    overview = panels.qf_horizon_overview_html(weekly)
+    assert all(day in overview for day in ("Monday", "Tuesday", "Wednesday", "Thursday",
+                                           "Friday", "Saturday", "Sunday"))
+    assert "Projected high" in overview and "Projected low" in overview
+
+
+def test_horizon_monitor_is_silent_until_invalidation_and_reanchors_once():
+    from core import qf_alerts, qf_selfaudit
+    from core.store import Store
+
+    m = _market()
+    store = Store(":memory:")
+    now = 1_700_100_000_000
+    open_ms, _ = qf_horizons.window_bounds("4h", now)
+    row = qf_selfaudit.ensure_horizon_plan(store, m, "4h", now)
+    assert row is not None
+    plan = row["payload"]
+    m.spot.last = (plan["projected_high"]["price"] + plan["projected_low"]["price"]) / 2
+    events = qf_alerts.scheduled_horizon_events(store, m, open_ms + HOUR, None)
+    assert not any("4h" in event.kind and "invalidated" in event.kind for event in events)
+    assert all(event.dedup_key.endswith(":open") is False for event in events)
+    assert store.qf_horizon_plan("4h", open_ms)["payload"]["origin"] == plan["origin"]
+
+    invalidation = plan["invalidation"]
+    m.spot.last = (invalidation["below"] - 1 if "below" in invalidation
+                   else invalidation["above"] + 1)
+    events = qf_alerts.scheduled_horizon_events(store, m, open_ms + HOUR, None)
+    invalidations = [event for event in events if event.kind == "qf_horizon_4h_invalidated"]
+    assert len(invalidations) == 1
+    assert "Updated direction" in invalidations[0].headline
+    assert store.qf_horizon_plan("4h", open_ms)["version"] == 1
+    repeat = qf_alerts.scheduled_horizon_events(store, m, open_ms + HOUR, None)
+    assert not any(event.kind == "qf_horizon_4h_invalidated" for event in repeat)
+
+
+def test_open_alerts_use_unique_store_keys_for_all_horizons():
+    from core import qf_alerts, qf_selfaudit
+    from core.store import Store
+
+    m = _market()
+    daily = _daily_plan()
+    offsets = {"4h": 0, "1d": 0, "1w": 5 * 60_000, "1M": 10 * 60_000}
+    for horizon, offset in offsets.items():
+        store = Store(":memory:")
+        anchor = qf_horizons.candle_open_ms(horizon, 1_700_100_000_000)
+        fire_at = anchor + offset
+        row = qf_selfaudit.ensure_horizon_plan(
+            store, m, horizon, fire_at, daily if horizon == "1d" else None)
+        assert row is not None
+        events = qf_alerts.scheduled_horizon_events(
+            store, m, fire_at, daily if horizon == "1d" else None)
+        event = next(e for e in events if e.dedup_key == f"qf-horizon:{horizon}:{anchor}:open")
+        assert "Volatility:" in event.headline
+        assert "alpha" not in event.headline.lower() and "beta" not in event.headline.lower()
+        assert store.add_market_alert(fire_at, event.kind, event.dedup_key, event.headline) is not None
+        assert store.add_market_alert(fire_at, event.kind, event.dedup_key, event.headline) is None
+
+
+def test_horizon_close_reviews_fire_at_the_scheduled_close():
+    from core import qf_alerts, qf_selfaudit
+    from core.store import Store
+
+    m = _market()
+    daily = _daily_plan()
+    for horizon in ("4h", "1d", "1w", "1M"):
+        store = Store(":memory:")
+        open_ms, close_ms = qf_horizons.window_bounds(horizon, 1_700_100_000_000)
+        fire_at = close_ms if horizon == "4h" else close_ms - 5 * 60_000
+        row = qf_selfaudit.ensure_horizon_plan(
+            store, m, horizon, fire_at - 60_000 if horizon == "4h" else fire_at,
+            daily if horizon == "1d" else None)
+        assert row is not None
+        payload = row["payload"]
+        m.spot.last = (payload["projected_high"]["price"] + payload["projected_low"]["price"]) / 2
+        events = qf_alerts.scheduled_horizon_events(
+            store, m, fire_at, daily if horizon == "1d" else None)
+        review = next(e for e in events if e.dedup_key == f"qf-horizon:{horizon}:{open_ms}:close")
+        assert "review" in review.headline.lower()
+        assert "\n" in review.headline
+        assert "Volatility:" in review.headline
 
 
 def test_three_sigma_cascade_and_plain_schedules():
@@ -182,6 +290,18 @@ def test_three_sigma_cascade_and_plain_schedules():
     assert all(not any(ch.isdigit() for ch in line) for line in schedule)
     assert all(line.split(" — ")[1] in ("Low", "Moderate", "High", "Very High") for line in schedule)
 
+    baseline_market = _market()
+    baseline = qf_horizons.build_horizon("1w", baseline_market, 1_700_100_000_000)
+    event_time = baseline["timestamps"][0] + HOUR
+    baseline_market.calendar = CalendarSnapshot(
+        available=True, source="fixture",
+        events=[{"title": "CPI", "country": "USD", "impact": "High", "time_ms": event_time}])
+    with_event = qf_horizons.build_horizon("1w", baseline_market, 1_700_100_000_000)
+    row = with_event["volatility_schedule"]["schedule"][0]
+    tiers = ("Low", "Moderate", "High", "Very High")
+    assert tiers.index(row["label"]) >= tiers.index(baseline["volatility_schedule"]["schedule"][0]["label"])
+    assert row["reason"] == "high-impact macro event in this window"
+
 
 def test_scheduled_horizon_alerts_are_plain_and_deduplicated():
     from core import qf_alerts
@@ -193,7 +313,7 @@ def test_scheduled_horizon_alerts_are_plain_and_deduplicated():
     assert len(keys) == len(set(keys))
     assert all("GARCH" not in event.headline and "alpha" not in event.headline.lower()
                and "beta" not in event.headline.lower() for event in events)
-    assert any("4-HOUR OUTLOOK" in event.headline for event in events)
+    assert any("4h outlook" in event.headline for event in events)
 
 
 def test_horizon_self_audit_grades_closed_window():

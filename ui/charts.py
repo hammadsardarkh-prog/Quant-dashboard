@@ -437,17 +437,17 @@ def render_qf_chart(plan: dict, h1, dark: bool = True, height: int = 520, signal
 def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool = True,
                              now_ms: int | None = None) -> dict:
     """Serialise a multi-horizon simulation for the existing QF chart shell."""
-    p = palette(True, True)
+    p = palette(dark, signal)
     if frame is None or getattr(frame, "empty", True):
         candles = []
     else:
         df = frame.copy()
         if now_ms is not None:
             bar_ms = {
-                "4h": 900_000,
-                "1d": 3_600_000,
-                "1w": 4 * 3_600_000,
-                "1M": 86_400_000,
+                "4h": 3_600_000,
+                "1d": 4 * 3_600_000,
+                "1w": 86_400_000,
+                "1M": 7 * 86_400_000,
             }.get(str(sim.get("horizon")), 3_600_000)
             df = df[df["timestamp"].astype("int64") + bar_ms <= now_ms].tail(30)
         candles = [
@@ -513,6 +513,7 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
          "low": float(c["low"]), "close": float(c["close"]),
          "bullish": bool(c["bullish"]),
          "volLabel": str(c.get("vol_label") or ""),
+         "formation": str(c.get("formation") or ""),
          "prime": bool(c.get("is_prime_window")),
          "pivot": bool(c.get("is_pivot_window"))}
         for c in (sim.get("projected_candles") or [])
@@ -539,8 +540,8 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
 
 def build_qf_horizon_chart_html(sim: dict, frame, dark: bool = True, height: int = 520,
                                 signal: bool = True, now_ms: int | None = None) -> str:
-    p = palette(True, True)
-    payload = json.dumps(qf_horizon_chart_payload(sim, frame, True, True, now_ms), separators=(",", ":"))
+    p = palette(dark, signal)
+    payload = json.dumps(qf_horizon_chart_payload(sim, frame, dark, signal, now_ms), separators=(",", ":"))
     return (_QF_TEMPLATE.replace("__LIB__", LIGHTWEIGHT_CHARTS_URL).replace("__HEIGHT__", str(height))
             .replace("__PANEL__", p["panel"]).replace("__PAYLOAD__", payload))
 
@@ -555,7 +556,7 @@ def build_qf_projected_candles_chart_html(sim: dict, frame, dark: bool = True, h
                                           signal: bool = True, now_ms: int | None = None) -> str:
     payload = qf_horizon_chart_payload(sim, frame, dark, signal, now_ms)
     payload["projectedOnly"] = True
-    p = palette(True, True)
+    p = palette(dark, signal)
     text = json.dumps(payload, separators=(",", ":"))
     return (_QF_TEMPLATE.replace("__LIB__", LIGHTWEIGHT_CHARTS_URL).replace("__HEIGHT__", str(height))
             .replace("__PANEL__", p["panel"]).replace("__PAYLOAD__", text))
