@@ -253,7 +253,8 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
 
 
 def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
-                        daily_plan: dict | None = None) -> dict | None:
+                        daily_plan: dict | None = None,
+                        prebuilt_payload: dict | None = None) -> dict | None:
     """Return the immutable plan for the current UTC window, creating it only once."""
     from core import qf_horizons
     open_ms, close_ms = qf_horizons.window_bounds(horizon, now_ms)
@@ -263,8 +264,10 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
             return row
     if horizon == "1d" and daily_plan is None:
         return None
-    payload = qf_horizons.build_horizon(
-        horizon, m, now_ms, daily_plan=daily_plan if horizon == "1d" else None)
+    if prebuilt_payload is None:
+        prebuilt_payload = qf_horizons.build_horizon_bundle(
+            m, now_ms, daily_plan=daily_plan).get(horizon)
+    payload = prebuilt_payload or {}
     if not payload.get("available"):
         return None
     payload = qf_horizons.json_safe_copy(payload)
@@ -300,8 +303,8 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
         outcome = {"invalidation_breached": True, "price": round(price, 2),
                    "direction": regime, "mistake": "The anchored invalidation level was breached."}
         store.update_qf_horizon_plan(row["id"], "INVALIDATED", now_ms, outcome)
-        new_payload = qf_horizons.build_horizon(
-            horizon, m, now_ms, daily_plan=daily_plan if horizon == "1d" else None)
+        new_payload = qf_horizons.build_horizon_bundle(
+            m, now_ms, daily_plan=daily_plan).get(horizon) or {}
         if new_payload.get("available"):
             if horizon == "1d":
                 shift = price - float(new_payload.get("origin") or price)
@@ -338,8 +341,24 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
 def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> dict:
     """Create pinned horizon plans once per window, then grade completed windows."""
     persisted = []
-    for horizon in ("4h", "1d", "1w", "1M"):
-        row = ensure_horizon_plan(store, m, horizon, now_ms, daily_plan)
+    from core import qf_horizons
+    order = ("1M", "1w", "1d", "4h")
+    existing = {}
+    missing = []
+    for horizon in order:
+        if horizon == "1d" and daily_plan is None:
+            continue
+        open_ms, _ = qf_horizons.window_bounds(horizon, now_ms)
+        row = store.qf_horizon_plan(horizon, open_ms)
+        if row is None:
+            missing.append(horizon)
+        else:
+            existing[horizon] = row.get("payload") or {}
+    bundle = (qf_horizons.build_horizon_bundle(
+        m, now_ms, daily_plan=daily_plan, existing_horizons=existing) if missing else {})
+    for horizon in order:
+        row = ensure_horizon_plan(store, m, horizon, now_ms, daily_plan,
+                                  prebuilt_payload=bundle.get(horizon))
         if row is not None and row.get("version") == 0:
             persisted.append(row["id"])
     graded = []

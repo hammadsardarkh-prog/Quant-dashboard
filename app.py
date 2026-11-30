@@ -1470,6 +1470,10 @@ if screen == "qf":
     _qf_open = qf_horizons.candle_open_ms(_qf_horizon, now_ms)
     _qf_spot = round(float(m.spot.last or 0.0))
     _qf_cache_key = qf_horizons.cache_key(_qf_horizon, _qf_open, _qf_spot)
+    _qf_daily_rows = store.qf_plans(qf_alerts.qf.day_start(now_ms))
+    _qf_daily_active = next((row for row in reversed(_qf_daily_rows)
+                             if row.get("status") == "active"), None)
+    _qf_daily_context = _qf_daily_active.get("payload") if _qf_daily_active else None
 
     if _qf_horizon != "1d":
         _qf_row = store.qf_horizon_plan(_qf_horizon, _qf_open)
@@ -1479,7 +1483,16 @@ if screen == "qf":
         else:
             _qf_sim = _qf_cache.get(_qf_cache_key)
             if _qf_sim is None:
-                _qf_sim = qf_horizons.build_horizon(_qf_horizon, m, now_ms)
+                _qf_existing_horizons = {}
+                for _higher_horizon in ("1M", "1w", "1d"):
+                    _higher_open = qf_horizons.candle_open_ms(_higher_horizon, now_ms)
+                    _higher_row = store.qf_horizon_plan(_higher_horizon, _higher_open)
+                    if _higher_row is not None:
+                        _qf_existing_horizons[_higher_horizon] = _higher_row.get("payload") or {}
+                _qf_sim = qf_horizons.build_horizon_bundle(
+                    m, now_ms, daily_plan=_qf_daily_context,
+                    existing_horizons=_qf_existing_horizons).get(
+                        _qf_horizon, {"available": False, "horizon": _qf_horizon})
                 _qf_cache[_qf_cache_key] = _qf_sim
 
         _qf_main, _qf_side = st.columns([5, 3], gap="large")
@@ -1488,10 +1501,12 @@ if screen == "qf":
             _qf_frame = m.spot.frames.get(_qf_frame_tf)
             with st.container(key=f"ti_chart_qf_{_qf_horizon}"):
                 if _qf_frame is not None:
-                    render_qf_horizon_chart(_qf_sim, _qf_frame, dark, height=560, signal=signal, now_ms=now_ms)
-                    st.caption("TradingView-style projected OHLC candlesticks")
-                    render_qf_projected_candles_chart(_qf_sim, _qf_frame, dark, height=420,
+                    st.caption("Primary visual · projected OHLC candlesticks")
+                    render_qf_projected_candles_chart(_qf_sim, _qf_frame, dark, height=560,
                                                       signal=signal, now_ms=now_ms)
+                    st.caption("Forecast path and volatility envelope")
+                    render_qf_horizon_chart(_qf_sim, _qf_frame, dark, height=420,
+                                            signal=signal, now_ms=now_ms)
                 else:
                     st.info("The context candle feed is unavailable for this horizon.")
         with _qf_side:
@@ -1524,7 +1539,16 @@ if screen == "qf":
         else:
             _qf_1d_sim = _qf_cache.get(_qf_1d_cache_key)
             if _qf_1d_sim is None:
-                _qf_1d_sim = qf_horizons.build_horizon("1d", m, now_ms, _qf_plan)
+                _qf_existing_horizons = {}
+                for _higher_horizon in ("1M", "1w"):
+                    _higher_open = qf_horizons.candle_open_ms(_higher_horizon, now_ms)
+                    _higher_row = store.qf_horizon_plan(_higher_horizon, _higher_open)
+                    if _higher_row is not None:
+                        _qf_existing_horizons[_higher_horizon] = _higher_row.get("payload") or {}
+                _qf_1d_sim = qf_horizons.build_horizon_bundle(
+                    m, now_ms, daily_plan=_qf_plan,
+                    existing_horizons=_qf_existing_horizons).get(
+                        "1d", {"available": False, "horizon": "1d"})
                 _qf_cache[_qf_1d_cache_key] = _qf_1d_sim
         _h1 = m.spot.frames.get("1h")
         _qf_4h = m.spot.frames.get("4h")
@@ -1546,18 +1570,18 @@ if screen == "qf":
         with _qf_main:
             if _h1 is not None:
                 with st.container(key="ti_chart_qf"):
+                    if _qf_4h is not None:
+                        st.caption("Primary visual · projected OHLC candlesticks")
+                        render_qf_projected_candles_chart(_qf_1d_sim, _qf_4h, dark, height=520,
+                                                          signal=signal, now_ms=now_ms)
                     if _qf_scenario_b:
                         st.caption(f"Scenario A · plan #{_qf_first['version']} · voided "
                                    f"{qf_alerts.at_label(_qf_today[0].get('closed_ms') or now_ms)}")
-                        render_qf_chart(_qf_first, _h1, dark, height=380, signal=signal, now_ms=now_ms)
+                        render_qf_chart(_qf_first, _h1, dark, height=320, signal=signal, now_ms=now_ms)
                         st.caption(f"Scenario B · plan #{_qf_plan['version']} · active")
-                        render_qf_chart(_qf_plan, _h1, dark, height=380, signal=signal, now_ms=now_ms)
+                        render_qf_chart(_qf_plan, _h1, dark, height=320, signal=signal, now_ms=now_ms)
                     else:
-                        render_qf_chart(_qf_plan, _h1, dark, height=560, signal=signal, now_ms=now_ms)
-                if _qf_4h is not None:
-                    st.caption("TradingView-style projected OHLC candlesticks")
-                    render_qf_projected_candles_chart(_qf_1d_sim, _qf_4h, dark, height=420,
-                                                      signal=signal, now_ms=now_ms)
+                        render_qf_chart(_qf_plan, _h1, dark, height=380, signal=signal, now_ms=now_ms)
         with _qf_side:
             from core import qf_selfaudit, qf_weekly
             try:

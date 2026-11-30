@@ -490,15 +490,22 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
     high = sim.get("projected_high") or {}
     low = sim.get("projected_low") or {}
     if high.get("price"):
-        lines.append({"price": float(high["price"]), "kind": "high", "color": p["up"], "style": "dotted"})
+        lines.append({"price": float(high["price"]), "kind": "high", "color": p["up"],
+                      "style": "dotted", "title": "Projected High"})
     if low.get("price"):
-        lines.append({"price": float(low["price"]), "kind": "low", "color": p["up"], "style": "dotted"})
+        lines.append({"price": float(low["price"]), "kind": "low", "color": p["up"],
+                      "style": "dotted", "title": "Projected Low"})
+    close = sim.get("projected_close") or {}
+    if close.get("price") is not None:
+        lines.append({"price": float(close["price"]), "kind": "projectedClose",
+                      "color": p["accent"], "style": "solid", "title": "Projected Close"})
     inv = sim.get("invalidation") or {}
     if isinstance(inv, dict):
         inv_values = inv.values()
     else:
         inv_values = [inv]
-    lines += [{"price": float(v), "kind": "invalidation", "color": p["down"], "style": "solid"}
+    lines += [{"price": float(v), "kind": "invalidation", "color": p["down"],
+               "style": "solid", "title": "Invalidation"}
               for v in inv_values if v is not None]
     if sim.get("sigma3_up") is not None:
         lines.append({"price": float(sim["sigma3_up"]), "kind": "cascade", "color": p["down"], "style": "dotted"})
@@ -514,6 +521,8 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
          "bullish": bool(c["bullish"]),
          "volLabel": str(c.get("vol_label") or ""),
          "formation": str(c.get("formation") or ""),
+         "projectedCloseLabel": str(c.get("projected_close_label") or ""),
+         "timeUtcPkt": str(c.get("time_utc_pkt") or ""),
          "prime": bool(c.get("is_prime_window")),
          "pivot": bool(c.get("is_pivot_window"))}
         for c in (sim.get("projected_candles") or [])
@@ -526,14 +535,54 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
                  for i in range(min(len(timestamps), len(sim.get("band997_high") or band95_hi)))]
     band997_l = [{"time": int(timestamps[i]) // 1000, "value": float((sim.get("band997_low") or band95_lo)[i])}
                  for i in range(min(len(timestamps), len(sim.get("band997_low") or band95_lo)))]
+    boxes = []
+    trade_zones = sim.get("trade_zones") or {}
+    structure = str(sim.get("market_structure") or "")
+    zone_key = "range" if structure.startswith("CHOPPY") else \
+        "support" if structure.endswith("BULLISH)") else "resistance"
+    structural_zones = sim.get("structural_zones") or {}
+    zone = ((sim.get("range_68") or []) if zone_key == "range" else
+            structural_zones.get(zone_key) or
+            trade_zones.get("long_zone" if zone_key == "support" else "short_zone") or {})
+    if zone_key == "range" and len(zone) >= 2:
+        zone_low, zone_high = float(zone[0]), float(zone[1])
+    else:
+        zone_low, zone_high = float(zone.get("low") or 0), float(zone.get("high") or 0)
+    if zone_low > 0 and zone_high >= zone_low:
+        end_time = (projected_candles[-1]["time"] if projected_candles else
+                    (future[-1] if future else origin // 1000))
+        boxes.append({"t1": origin // 1000, "t2": end_time,
+                      "p1": zone_low, "p2": zone_high, "kind": zone_key})
+    spot_price = float(sim.get("origin") or 0)
+    liq_candidates = [
+        z for z in (sim.get("liquidation_zones") or [])
+        if z.get("oi_surge") and z.get("low") is not None and z.get("high") is not None
+        and spot_price > 0
+        and abs((float(z["low"]) + float(z["high"])) / 2 - spot_price) / spot_price <= 0.05
+    ]
+    if liq_candidates:
+        magnet = min(liq_candidates,
+                     key=lambda z: abs((float(z["low"]) + float(z["high"])) / 2 -
+                                       float(sim.get("origin") or 0)))
+        magnet_price = (float(magnet["low"]) + float(magnet["high"])) / 2
+        half_band = max((float(magnet["high"]) - float(magnet["low"])) / 2,
+                        magnet_price * 0.0005)
+        boxes.append({"t1": origin // 1000,
+                      "t2": projected_candles[-1]["time"] if projected_candles else origin // 1000,
+                      "p1": magnet_price - half_band, "p2": magnet_price + half_band,
+                      "kind": "liq", "label": "Primary Liq Magnet"})
+        lines.append({"price": magnet_price, "kind": "primaryLiqMagnet",
+                      "color": p["down"], "style": "dotted",
+                      "title": f"Primary Liq Magnet ${magnet_price:,.0f}"})
     return {"theme": {k: p[k] for k in ("panel", "border", "grid", "text", "muted", "accent", "up", "down", "now")},
+            "horizon": str(sim.get("horizon") or ""),
             "candles": candles, "whitespace": [{"time": t} for t in future],
             "path": path, "proj": proj,
             "bandHigh": band68_h, "bandLow": band68_l,
             "band95High": band95_h, "band95Low": band95_l,
             "band997High": band997_h, "band997Low": band997_l,
             "projectedCandles": projected_candles,
-            "boxes": [], "lines": lines,
+            "boxes": boxes, "lines": lines,
             "now": int(now_ms or sim.get("created_ms") or origin) // 1000,
             "origin": origin // 1000}
 

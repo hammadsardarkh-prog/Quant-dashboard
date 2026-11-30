@@ -1,12 +1,13 @@
 <!doctype html><html><head><meta charset="utf-8">
 <link href="https://fonts.googleapis.com/css2?family=Barlow:wght@400;500;600&display=swap" rel="stylesheet">
-<style>html,body{margin:0;padding:0;background:__PANEL__;font-family:Barlow,system-ui,sans-serif}#chart{width:100%;height:__HEIGHT__px}#legend{position:absolute;z-index:3;left:8px;bottom:8px;padding:5px 8px;border:1px solid rgba(128,128,128,.35);border-radius:4px;font:11px Barlow,system-ui,sans-serif;max-width:90%}</style>
+<style>html,body{margin:0;padding:0;background:__PANEL__;font-family:Barlow,system-ui,sans-serif}#chart{width:100%;height:__HEIGHT__px}#legend{position:absolute;z-index:3;left:8px;top:8px;padding:5px 8px;border:1px solid rgba(128,128,128,.35);border-radius:4px;font:11px Barlow,system-ui,sans-serif;max-width:90%}#tooltip{position:absolute;z-index:4;display:none;pointer-events:none;padding:7px 9px;border:1px solid rgba(128,128,128,.45);border-radius:4px;background:rgba(15,20,28,.94);color:#fff;font:11px Barlow,system-ui,sans-serif;line-height:1.5;white-space:nowrap}</style>
 <script src="__LIB__"></script></head><body><div id="chart"></div>
 <div id="legend">Projected candles · Green: bullish · Red: bearish · ◇ Prime volatility · ● Pivot / reversal</div>
+<div id="tooltip"></div>
 <script>
 const P = __PAYLOAD__;
 (function(){
-// The pure-forecasting chart: candles to the "now" line, hollow projected 1-hour candles,
+// The pure-forecasting chart: candles to the "now" line, hollow projected horizon candles,
 // faint chop bands, and the levels as right-axis badges only. Nothing
 // is written over the candles.
 const T = P.theme, LW = LightweightCharts, el = document.getElementById('chart');
@@ -16,8 +17,11 @@ const pad = n => String(n).padStart(2, '0');
 const DAYS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'], MONS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const hm = d => pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
 const full = t => { const u = new Date(t * 1000), k = new Date(t * 1000 + 5 * 3600 * 1000);
-  return hm(u) + ' UTC (' + hm(k) + ' PKT - ' + DAYS[k.getUTCDay()] + ' ' + pad(k.getUTCDate()) + ' ' + MONS[k.getUTCMonth()] + ')'; };
-const tick = t => { const u = new Date(t * 1000), k = new Date(t * 1000 + 5 * 3600 * 1000); return hm(u) + ' · ' + hm(k); };
+  const date = P.horizon === '1w' || P.horizon === '1M' ? MONS[u.getUTCMonth()] + ' ' + pad(u.getUTCDate()) + ' · ' : '';
+  return date + hm(u) + ' UTC (' + hm(k) + ' PKT)'; };
+const tick = t => { const u = new Date(t * 1000), k = new Date(t * 1000 + 5 * 3600 * 1000);
+  const date = P.horizon === '1w' || P.horizon === '1M' ? MONS[u.getUTCMonth()] + ' ' + pad(u.getUTCDate()) + ' · ' : '';
+  return date + hm(u) + ' UTC (' + hm(k) + ' PKT)'; };
 const rgba = (hex, a) => { const h = hex.replace('#', ''); const n = parseInt(h.length === 3 ? h.split('').map(c => c + c).join('') : h, 16);
   return 'rgba(' + (n >> 16 & 255) + ',' + (n >> 8 & 255) + ',' + (n & 255) + ',' + a + ')'; };
 legend.style.background = rgba(T.panel, 0.92); legend.style.color = T.text; legend.style.borderColor = T.border;
@@ -84,14 +88,16 @@ if (P.projectedCandles && P.projectedCandles.length) {
 const lastT = P.whitespace.length ? P.whitespace[P.whitespace.length - 1].time : (P.candles.length ? P.candles[P.candles.length - 1].time : P.origin);
 P.lines.forEach(l => {
   real.createPriceLine({ price: l.price, color: l.color, lineWidth: l.style === 'solid' ? 2 : 1,
-    lineStyle: l.style === 'solid' ? LW.LineStyle.Solid : LW.LineStyle.Dotted, axisLabelVisible: true, title: '' });
-  if (['invalidation', 'high', 'low', 'range'].includes(l.kind) && lastT > P.origin) {
+    lineStyle: l.style === 'solid' ? LW.LineStyle.Solid : LW.LineStyle.Dotted,
+    axisLabelVisible: true, title: l.title || '' });
+  if (['invalidation', 'high', 'low', 'range', 'projectedClose', 'primaryLiqMagnet'].includes(l.kind) && lastT > P.origin) {
     const keep = chart.addSeries(LW.LineSeries, { color: 'rgba(0,0,0,0)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
     keep.setData([{ time: P.origin, value: l.price }, { time: lastT, value: l.price }]);
   }
 });
 // bands: chop windows, the air pockets and estimated liquidation zones - all faint, all behind the candles
-const FILL = { chop: [T.muted, 0.11], liq: [T.down, 0.10], lvn: [T.muted, 0.07] };
+const FILL = { chop: [T.muted, 0.11], range: ['#d7a348', 0.12], support: [T.up, 0.12],
+  resistance: [T.down, 0.12], liq: [T.down, 0.10], lvn: [T.muted, 0.07] };
 class BoxRenderer {
   constructor(b) { this._b = b; }
   draw(target) {
@@ -148,6 +154,23 @@ class VLine {
   paneViews() { return this._views; }
 }
 real.attachPrimitive(new VLine(P.now, T.text, 'NOW'));
+const tooltip = document.getElementById('tooltip');
+chart.subscribeCrosshairMove(param => {
+  const candle = (P.projectedCandles || []).find(c => c.time === param.time);
+  if (!candle || param.point === undefined || param.point === null) {
+    tooltip.style.display = 'none'; return;
+  }
+  const displayTime = P.horizon === '1w' || P.horizon === '1M'
+    ? full(candle.time) : (candle.timeUtcPkt || full(candle.time));
+  tooltip.innerHTML = '<strong>' + displayTime + '</strong><br>' +
+    (candle.projectedCloseLabel || ('Close ~$' + candle.close.toLocaleString())) + '<br>' +
+    'O ' + candle.open.toLocaleString() + ' · H ' + candle.high.toLocaleString() +
+    ' · L ' + candle.low.toLocaleString() + ' · C ' + candle.close.toLocaleString() +
+    (candle.formation ? '<br>' + candle.formation : '');
+  tooltip.style.display = 'block';
+  tooltip.style.left = Math.min(Math.max(8, param.point.x + 12), el.clientWidth - tooltip.offsetWidth - 8) + 'px';
+  tooltip.style.top = Math.max(8, param.point.y - tooltip.offsetHeight - 12) + 'px';
+});
 chart.timeScale().fitContent();
 new ResizeObserver(() => { chart.applyOptions({ width: el.clientWidth }); chart.timeScale().fitContent(); }).observe(el);
 })();

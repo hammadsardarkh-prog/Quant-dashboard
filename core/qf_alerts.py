@@ -538,12 +538,36 @@ def _legacy_scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | N
         k = datetime.fromtimestamp(ms / 1000 + 5 * 3600, timezone.utc)
         return f"{u:%H:%M} UTC ({k:%H:%M} PKT)"
 
+    def structure(payload: dict) -> str:
+        market_structure = str(payload.get("market_structure") or "")
+        if market_structure.startswith("CHOPPY"):
+            return "Choppy / range-bound"
+        direction = str(payload.get("directional_regime") or "neutral").lower()
+        return f"Trending {direction}" if direction in ("bullish", "bearish") else "Choppy / range-bound"
+
+    def path_and_zones(payload: dict) -> str:
+        sequence = payload.get("path_sequence") or {}
+        first, second = sequence.get("first_target") or {}, sequence.get("second_target") or {}
+        close = (payload.get("projected_close") or {}).get("price", sequence.get("final_close"))
+        detail = ""
+        if first and second:
+            first_time = first.get("time_utc_pkt") or fmt_time(int(first["t_ms"]))
+            second_time = second.get("time_utc_pkt") or fmt_time(int(second["t_ms"]))
+            detail = (f" First hit ${float(first['price']):,.0f} at {first_time} -> then "
+                      f"${float(second['price']):,.0f} at {second_time} -> close ~${float(close):,.0f}.")
+        zones = payload.get("trade_zones") or {}
+        short, long = zones.get("short_zone") or {}, zones.get("long_zone") or {}
+        if short and long:
+            detail += (f" Short zone ${float(short['low']):,.0f}-${float(short['high']):,.0f}; "
+                       f"Long zone ${float(long['low']):,.0f}-${float(long['high']):,.0f}.")
+        return detail
+
     def outlook(sim: dict) -> str:
         hi = (sim.get("projected_high") or {}).get("price")
         lo = (sim.get("projected_low") or {}).get("price")
         inv = sim.get("invalidation") or {}
         inv_text = " / ".join(f"{side} ${float(v):,.0f}" for side, v in inv.items()) if inv else ""
-        direction = str(sim.get("directional_regime") or sim.get("regime") or "neutral").title()
+        direction = structure(sim)
         tier = sim.get("volatility_tier") or sim.get("plain_volatility") or "Moderate"
         schedule = sim.get("volatility_schedule") or {}
         prime = (schedule.get("prime_window") or {}).get("text")
@@ -552,7 +576,8 @@ def _legacy_scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | N
                 f"Low ${float(lo):,.0f}" if lo is not None else "",
                 f"Volatility: {tier}" if tier else "",
                 f"Prime hour: {prime}" if prime else ""]
-        return " · ".join(x for x in bits if x) + (f" · Limits: {inv_text}" if inv_text else "")
+        return (" · ".join(x for x in bits if x) + (f" · Limits: {inv_text}" if inv_text else "")
+                + path_and_zones(sim))
 
     events: list[Event] = []
     for horizon in ("4h", "1d", "1w", "1M"):
@@ -583,15 +608,6 @@ def _legacy_scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | N
                 key = f"qf-horizon:1d:{day_start}:open"
                 events.append(Event("qf_horizon_1d", key,
                                     f"1-DAY OUTLOOK · {outlook(sim)}", sim["origin"]))
-            for hour in (8, 12):
-                mid = day_start + hour * HOUR_MS
-                if in_window(mid):
-                    tier = sim.get("volatility_tier") or "Moderate"
-                    regime = str(sim.get("directional_regime") or sim.get("regime") or "Neutral").title()
-                    key = f"qf-horizon:1d:{day_start}:mid-{hour}"
-                    events.append(Event("qf_horizon_1d_update", key,
-                                        f"1-DAY UPDATE · {regime} outlook; Volatility: {tier}", sim["origin"]))
-                    break
             if in_window(day_start + qf.DAY_MS - 5 * 60_000):
                 key = f"qf-horizon:1d:{day_start}:review"
                 events.append(Event("qf_horizon_1d_review", key,
@@ -657,8 +673,11 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
         return f"${float(value):,.0f}" if value is not None else "—"
 
     def direction(payload: dict) -> str:
-        value = str(payload.get("directional_regime") or payload.get("regime") or "neutral").upper()
-        return "RANGE" if value in ("NEUTRAL", "RANGE") else value
+        structure = str(payload.get("market_structure") or "")
+        if structure.startswith("CHOPPY"):
+            return "Choppy / range-bound"
+        value = str(payload.get("directional_regime") or payload.get("regime") or "neutral").lower()
+        return f"Trending {value}" if value in ("bullish", "bearish") else "Choppy / range-bound"
 
     def outlook(horizon: str, payload: dict) -> str:
         hi = (payload.get("projected_high") or {}).get("price")
@@ -668,8 +687,23 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
         tier = payload.get("volatility_tier") or payload.get("plain_volatility") or "Moderate"
         prime = ((payload.get("volatility_schedule") or {}).get("prime_window") or {}).get("text")
         prime_text = f" · Prime: {prime}" if prime else ""
+        sequence = payload.get("path_sequence") or {}
+        first, second = sequence.get("first_target") or {}, sequence.get("second_target") or {}
+        path_text = ""
+        if first and second:
+            first_time = first.get("time_utc_pkt") or fmt_time(int(first["t_ms"]))
+            second_time = second.get("time_utc_pkt") or fmt_time(int(second["t_ms"]))
+            close = (payload.get("projected_close") or {}).get("price", sequence.get("final_close"))
+            path_text = (f" · First hit {price(first.get('price'))} at {first_time} -> then "
+                         f"{price(second.get('price'))} at {second_time} -> close ~{price(close)}")
+        zones = payload.get("trade_zones") or {}
+        short, long = zones.get("short_zone") or {}, zones.get("long_zone") or {}
+        zone_text = ""
+        if short and long:
+            zone_text = (f" · Short ${float(short['low']):,.0f}-${float(short['high']):,.0f} · "
+                         f"Long ${float(long['low']):,.0f}-${float(long['high']):,.0f}")
         return (f"{horizon} outlook · {direction(payload)} · High {price(hi)} · Low {price(lo)} · "
-                f"Invalidation {inv_text} · Volatility: {tier}{prime_text}")
+                f"Invalidation {inv_text} · Volatility: {tier}{prime_text}{path_text}{zone_text}")
 
     events: list[Event] = []
     for horizon in ("4h", "1d", "1w", "1M"):
@@ -683,9 +717,8 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
         tier = sim.get("volatility_tier") or "Moderate"
         if invalidated == "INVALIDATED":
             key = f"qf-horizon:{horizon}:{open_ms}:invalidated:{row.get('version', 0)}"
-            headline = (f"{horizon} invalidated · Safety level crossed · Updated direction: {direction(sim)} · "
-                        f"High {price((sim.get('projected_high') or {}).get('price'))} · "
-                        f"Low {price((sim.get('projected_low') or {}).get('price'))} · Volatility: {tier}")
+            headline = (f"{horizon} invalidated · Safety level crossed · Updated direction: "
+                        f"{direction(sim)} · Updated plan: {outlook(horizon, sim)}")
             events.append(Event(f"qf_horizon_{horizon}_invalidated", key, headline, m.spot.last))
 
         if horizon == "4h" and in_window(open_ms):
@@ -724,8 +757,7 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
             review_sim = review_row.get("payload") or {}
             close_price = getattr(getattr(m, "spot", None), "last", None)
             headline = (f"{horizon} review · Close {price(close_price)} at {fmt_time(close_alert_at)}\n"
-                        f"Forecast: {direction(review_sim)} · "
-                        f"Volatility: {review_sim.get('volatility_tier') or 'Moderate'}")
+                        f"Forecast: {outlook(horizon, review_sim)}")
             events.append(Event(f"qf_horizon_{horizon}_review",
                                 f"qf-horizon:{horizon}:{review_open}:close", headline, close_price))
     return events

@@ -2833,7 +2833,7 @@ def qf_horizon_audit_html(audit: dict) -> str:
 
 
 def qf_horizon_overview_html(sim: dict) -> str:
-    """Master overview for a dedicated 4h/1w/1M quantitative forecast page."""
+    """Master overview for a dedicated 4h/1d/1w/1M quantitative forecast page."""
     if not sim or not sim.get("available"):
         return card_html("Horizon master overview",
                          "<p class='muted'>Forecast unavailable: the required candle history is not present.</p>")
@@ -2842,10 +2842,17 @@ def qf_horizon_overview_html(sim: dict) -> str:
     hi, lo = sim.get("projected_high") or {}, sim.get("projected_low") or {}
     inv = sim.get("invalidation") or {}
     regime = str(sim.get("directional_regime") or "neutral").upper()
-    tone = "up" if regime == "BULLISH" else "down" if regime == "BEARISH" else "neutral"
+    structure = str(sim.get("market_structure") or "")
+    structure_label = ("TRENDING BULLISH" if structure.endswith("BULLISH)") else
+                       "TRENDING BEARISH" if structure.endswith("BEARISH)") else
+                       "CHOPPY RANGE" if structure.startswith("CHOPPY") else
+                       f"TRENDING {regime}" if regime in ("BULLISH", "BEARISH") else "CHOPPY RANGE")
+    tone = "up" if "BULLISH" in structure_label else "down" if "BEARISH" in structure_label else "neutral"
     inv_text = " / ".join(f"{side} {money(value)}" for side, value in inv.items()) or "—"
+    correlation = str(sim.get("cross_horizon_correlation") or sim.get("higher_tf_alignment") or "Not available")
     body = (f"<p class='ti-wire-head'><strong>{html.escape(sim.get('horizon_label') or 'Horizon')}</strong> "
-            f"{chip(regime, tone)}</p>"
+            f"{chip(structure_label, tone)}</p>"
+            f"<p class='muted'>Correlated: {html.escape(correlation)}</p>"
             "<div class='ti-grid3'>"
             + _kv("Projected high", f"{money(hi.get('price'))} "
                   f"<span class='muted'>{html.escape(at_label(hi.get('t_ms')) if hi.get('t_ms') else '—')}</span>")
@@ -2853,20 +2860,40 @@ def qf_horizon_overview_html(sim: dict) -> str:
                   f"<span class='muted'>{html.escape(at_label(lo.get('t_ms')) if lo.get('t_ms') else '—')}</span>")
             + _kv("Whole-horizon invalidation", inv_text, "down")
             + "</div>")
+    sequence = sim.get("path_sequence") or {}
+    first, second = sequence.get("first_target") or {}, sequence.get("second_target") or {}
+    if first and second:
+        first_time = first.get("time_utc_pkt") or (
+            at_label(int(first["t_ms"])) if first.get("t_ms") else "—")
+        second_time = second.get("time_utc_pkt") or (
+            at_label(int(second["t_ms"])) if second.get("t_ms") else "—")
+        close_price = (sim.get("projected_close") or {}).get(
+            "price", sequence.get("final_close"))
+        body += (f"<p class='ti-wire-line'><strong>Expected sequence:</strong> "
+                 f"1st: Hit {money(first.get('price'))} at {html.escape(first_time)} "
+                 f"→ 2nd: Move to {money(second.get('price'))} at {html.escape(second_time)} "
+                 f"→ Close ~{money(close_price)}</p>")
+    zones = sim.get("trade_zones") or {}
+    short_zone, long_zone = zones.get("short_zone") or {}, zones.get("long_zone") or {}
+    if short_zone or long_zone:
+        body += ("<table><thead><tr><th>Reversal zone</th><th>Price band</th><th>Trigger</th></tr></thead><tbody>"
+                 f"<tr><td>Short Zone</td><td>{money(short_zone.get('low'))}–{money(short_zone.get('high'))}</td>"
+                 f"<td>{html.escape(short_zone.get('directive') or 'Resistance rejection')}</td></tr>"
+                 f"<tr><td>Long Zone</td><td>{money(long_zone.get('low'))}–{money(long_zone.get('high'))}</td>"
+                 f"<td>{html.escape(long_zone.get('directive') or 'Support reversal')}</td></tr></tbody></table>")
+        body += f"<p class='muted'>Whole-horizon invalidation: {html.escape(inv_text)}</p>"
     status = sim.get("plan_status")
     if status:
         body += f"<p class='muted'>Window status: <strong>{html.escape(str(status))}</strong></p>"
     rows = []
     for step in sim.get("step_breakdown") or []:
         values = [step.get("step"), money(step.get("high")), money(step.get("low")),
-                  step.get("direction")]
-        if sim.get("horizon") in ("1w", "1M"):
-            values.append(step.get("volatility") or "Moderate")
+                  money(step.get("close")), step.get("candle_type") or step.get("direction"),
+                  step.get("volatility") or "Moderate"]
         rows.append("<tr>" + "".join(f"<td>{html.escape(str(value))}</td>" for value in values) + "</tr>")
     if rows:
-        headings = ["Step", "Projected high", "Projected low", "Direction"]
-        if sim.get("horizon") in ("1w", "1M"):
-            headings.append("Volatility")
+        headings = ["Step · UTC (PKT)", "Projected high", "Projected low", "Projected close",
+                    "Candle type", "Volatility"]
         body += ("<table><thead><tr>" + "".join(f"<th>{html.escape(item)}</th>" for item in headings) +
                  "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>")
     return card_html("Horizon master overview", body, tone)
@@ -2937,7 +2964,7 @@ def qf_schedule_html(plan: dict, now_ms: int) -> str:
 def qf_timeline_html(plan: dict, now_ms: int, h1=None) -> str:
     """Concise step-by-step timeline for the daily Quant Forecast plan."""
     from core.qf_tree import timeline_tree
-    from core.qf_alerts import _clock
+    from core.qf_alerts import _clock, at_label
     money = lambda x: fmt_num(x, 0, "$")  # noqa: E731
     nodes = timeline_tree(plan, now_ms, h1)
     if not nodes:
@@ -2949,8 +2976,8 @@ def qf_timeline_html(plan: dict, now_ms: int, h1=None) -> str:
         regime = str(plan.get("regime") or "neutral").upper()
         direction = "RANGE" if regime == "NEUTRAL" else regime
         high, low = plan.get("projected_high") or {}, plan.get("projected_low") or {}
-        high_time = _clock(int(high["t_ms"]))[0] if high.get("t_ms") else "—"
-        low_time = _clock(int(low["t_ms"]))[0] if low.get("t_ms") else "—"
+        high_time = at_label(int(high["t_ms"])) if high.get("t_ms") else "—"
+        low_time = at_label(int(low["t_ms"])) if low.get("t_ms") else "—"
         invalidation = plan.get("invalidation") or {}
         invalid_text = " / ".join(f"{side} {money(value)}" for side, value in invalidation.items()) or "—"
         reason = {
@@ -2959,11 +2986,12 @@ def qf_timeline_html(plan: dict, now_ms: int, h1=None) -> str:
             "normal": "Price is expected to move steadily within the projected range.",
         }.get(n["phase"], "Price is expected to trade within the projected range.")
         body += (f"<div class='ti-tl ti-tl-{cls[n['state']]}'>"
-                 f"<p class='ti-tl-head'>{n['emoji']} <strong>[ {us} – {ue} UTC ] / [ {ks} – {ke} PKT ]</strong></p>"
+                 f"<p class='ti-tl-head'>{n['emoji']} <strong>{us} UTC ({ks} PKT) – "
+                 f"{ue} UTC ({ke} PKT)</strong></p>"
                  f"<p class='ti-tl-status'>{html.escape(n['status'])}</p>"
                  f"<p><strong>Confluence direction:</strong> {html.escape(direction)}</p>"
-                 f"<p><strong>Projected high:</strong> {money(high.get('price'))} at {high_time} UTC · "
-                 f"<strong>Projected low:</strong> {money(low.get('price'))} at {low_time} UTC</p>"
+                 f"<p><strong>Projected high:</strong> {money(high.get('price'))} at {high_time} · "
+                 f"<strong>Projected low:</strong> {money(low.get('price'))} at {low_time}</p>"
                  f"<p><strong>Invalidation:</strong> {html.escape(invalid_text)}</p>"
                  f"<p class='muted'>{html.escape(reason)}</p></div>")
     return card_html("Timeline", body)

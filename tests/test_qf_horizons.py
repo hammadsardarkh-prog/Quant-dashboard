@@ -15,7 +15,7 @@ from core.data.types import (
     TakerFlowSnapshot,
 )
 from ui import panels
-from ui.charts import build_qf_chart_html
+from ui.charts import build_qf_chart_html, qf_horizon_chart_payload
 
 
 HOUR = 3_600_000
@@ -154,6 +154,19 @@ def test_qf_horizon_panels_and_chart_render():
     assert "__PAYLOAD__" not in html
 
 
+def test_daily_timeline_pairs_each_utc_time_with_pkt():
+    plan = _daily_plan()
+    plan["hours"] = [
+        {"t_ms": plan["created_ms"] + (i + 1) * HOUR, "phase": "normal",
+         "sigma_pct": 0.1, "sigma_full_pct": 0.2, "median": plan["origin"],
+         "mult": 1.0}
+        for i in range(24)
+    ]
+    rendered = panels.qf_timeline_html(plan, plan["created_ms"] + HOUR)
+    assert "UTC (" in rendered and " PKT)" in rendered
+    assert "Projected high" in rendered and "Projected low" in rendered
+
+
 def test_exact_projected_candle_resolution_and_ohlc():
     m = _market()
     expected = {"4h": ("1h", 4), "1d": ("4h", 6), "1w": ("1d", 7)}
@@ -169,6 +182,11 @@ def test_exact_projected_candle_resolution_and_ohlc():
             assert candle_row["high"] >= max(candle_row["open"], candle_row["close"])
             assert candle_row["high"] > candle_row["low"]
             assert candle_row["open"] != candle_row["close"]
+            assert candle_row["projected_close_label"].startswith("Close ~$")
+            assert " UTC (" in candle_row["time_utc_pkt"] and " PKT)" in candle_row["time_utc_pkt"]
+            if candle_row["formation"] != "Choppy Doji":
+                assert abs(candle_row["close"] - candle_row["open"]) >= (
+                    0.30 * (candle_row["high"] - candle_row["low"]) - 0.02)
             assert candle_row["high"] > max(candle_row["open"], candle_row["close"])
             assert candle_row["low"] < min(candle_row["open"], candle_row["close"])
         assert candles[0]["open"] == round(sim["origin"], 2)
@@ -176,6 +194,50 @@ def test_exact_projected_candle_resolution_and_ohlc():
     month = qf_horizons.build_horizon("1M", m, 1_700_100_000_000)
     assert month["projected_candle"] == "1w"
     assert 4 <= len(month["projected_candles"]) <= 5
+    assert all(candle["projected_close_label"] and candle["time_utc_pkt"]
+               for candle in month["projected_candles"])
+
+
+def test_horizon_sequence_chart_overlays_and_correlation():
+    m = _market()
+    sim = qf_horizons.build_horizon(
+        "4h", m, 1_700_100_000_000, higher_tf_context={
+            "1d": {"available": True, "directional_regime": "bearish"},
+            "1w": {"available": True, "directional_regime": "bearish"},
+            "1M": {"available": True, "directional_regime": "neutral"},
+        })
+    sequence = sim["path_sequence"]
+    assert sequence["first_target"]["t_ms"] <= sequence["second_target"]["t_ms"]
+    for target in (sequence["first_target"], sequence["second_target"]):
+        assert " UTC (" in target["time_utc_pkt"] and " PKT)" in target["time_utc_pkt"]
+    if sim["projected_high"]["t_ms"] < sim["projected_low"]["t_ms"]:
+        assert sequence["first_target"]["name"] == "projected_high"
+    else:
+        assert sequence["first_target"]["name"] == "projected_low"
+    assert "First " in sequence["sequence_text"]
+    assert sim["trade_zones"]["short_zone"]["directive"].startswith("Look for Short")
+    assert sim["trade_zones"]["long_zone"]["directive"].startswith("Look for Long")
+    assert sim["higher_tf_drift_scale"] in (0.85, 1.0, 1.15)
+
+    sim["liquidation_zones"] = [
+        {"low": 99_700.0, "high": 99_900.0, "oi_surge": True},
+        {"low": 98_000.0, "high": 98_100.0, "oi_surge": True},
+    ]
+    payload = qf_horizon_chart_payload(sim, m.spot.frames["1h"])
+    kinds = [box["kind"] for box in payload["boxes"]]
+    assert kinds.count("liq") <= 1
+    assert sum(kind in ("support", "resistance", "range") for kind in kinds) <= 1
+    assert sum(line["kind"] == "primaryLiqMagnet" for line in payload["lines"]) <= 1
+    assert "projectedClose" in {line["kind"] for line in payload["lines"]}
+
+    bundle = qf_horizons.build_horizon_bundle(m, 1_700_100_000_000, _daily_plan())
+    assert set(bundle) == {"4h", "1d", "1w", "1M"}
+    for horizon, payload in bundle.items():
+        assert all(token in payload["cross_horizon_correlation"] for token in ("4H", "1D", "1W", "1M"))
+        assert payload["higher_tf_alignment"]
+        assert payload["projected_close"]["price"] == payload["projected_candles"][-1]["close"]
+        expected_sr = "1d" if horizon in ("4h", "1d") else horizon
+        assert payload["structural_zones"]["timeframe"] == expected_sr
 
 
 def test_all_horizon_payloads_are_json_safe_and_breakdowns_complete():
@@ -191,7 +253,7 @@ def test_all_horizon_payloads_are_json_safe_and_breakdowns_complete():
 
     weekly = qf_horizons.build_horizon("1w", m, 1_700_100_000_000)
     breakdown = weekly["step_breakdown"]
-    assert [row["step"] for row in breakdown] == [
+    assert [row["step"].split(" · ")[0] for row in breakdown] == [
         "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
     assert all(row["high"] is not None and row["low"] is not None for row in breakdown)
     assert all(" — " in line and not any(ch.isdigit() for ch in line)
@@ -200,6 +262,7 @@ def test_all_horizon_payloads_are_json_safe_and_breakdowns_complete():
     assert all(day in overview for day in ("Monday", "Tuesday", "Wednesday", "Thursday",
                                            "Friday", "Saturday", "Sunday"))
     assert "Projected high" in overview and "Projected low" in overview
+    assert "Expected sequence" in overview and "Short Zone" in overview and "Long Zone" in overview
 
 
 def test_horizon_monitor_is_silent_until_invalidation_and_reanchors_once():
@@ -249,6 +312,9 @@ def test_open_alerts_use_unique_store_keys_for_all_horizons():
             store, m, fire_at, daily if horizon == "1d" else None)
         event = next(e for e in events if e.dedup_key == f"qf-horizon:{horizon}:{anchor}:open")
         assert "Volatility:" in event.headline
+        assert ("Trending" in event.headline or "Choppy" in event.headline)
+        assert "First hit" in event.headline and "Short $" in event.headline and "Long $" in event.headline
+        assert "UTC (" in event.headline and " PKT)" in event.headline
         assert "alpha" not in event.headline.lower() and "beta" not in event.headline.lower()
         assert store.add_market_alert(fire_at, event.kind, event.dedup_key, event.headline) is not None
         assert store.add_market_alert(fire_at, event.kind, event.dedup_key, event.headline) is None
