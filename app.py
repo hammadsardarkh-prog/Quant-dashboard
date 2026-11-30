@@ -1449,13 +1449,52 @@ if screen == "macro":
 
 # ---------- Quant Forecast: the day's computed plan, made and audited by the pass above ----------
 if screen == "qf":
-    from core import qf_alerts
-    from ui.charts import render_qf_chart
+    from core import qf_alerts, qf_horizons
+    from ui.charts import render_qf_chart, render_qf_horizon_chart
     panels.render(panels.engine_hero_html(
         9, "Quant Forecast",
         "The day's plan at 00:00 UTC (05:00 PKT): direction or range, the one-line directive, the low and high "
         "with their times, the whole-day invalidation. Set your levels and walk away; the bot watches every "
         "minute and lights up Scenario B if the day's structure breaks."))
+    _qf_horizon_label = st.segmented_control(
+        "Quant Forecast horizon",
+        ["4-Hour", "1-Day (24h)", "1-Week", "1-Month"],
+        default="1-Day (24h)",
+        key="qf_horizon",
+        label_visibility="collapsed",
+    ) or "1-Day (24h)"
+    _qf_horizon = {"4-Hour": "4h", "1-Day (24h)": "1d", "1-Week": "1w", "1-Month": "1M"}[_qf_horizon_label]
+
+    _qf_cache = st.session_state.setdefault("qf_horizon_cache", {})
+    _qf_open = qf_horizons.candle_open_ms(_qf_horizon, now_ms)
+    _qf_spot = round(float(m.spot.last or 0.0))
+    _qf_cache_key = qf_horizons.cache_key(_qf_horizon, _qf_open, _qf_spot)
+
+    if _qf_horizon != "1d":
+        _qf_sim = _qf_cache.get(_qf_cache_key)
+        if _qf_sim is None:
+            _qf_sim = qf_horizons.build_horizon(_qf_horizon, m, now_ms)
+            _qf_cache[_qf_cache_key] = _qf_sim
+
+        _qf_main, _qf_side = st.columns([5, 3], gap="large")
+        with _qf_main:
+            _qf_frame_tf = {"4h": "15m", "1w": "4h", "1M": "1d"}[_qf_horizon]
+            _qf_frame = m.spot.frames.get(_qf_frame_tf)
+            with st.container(key=f"ti_chart_qf_{_qf_horizon}"):
+                if _qf_frame is not None:
+                    render_qf_horizon_chart(_qf_sim, _qf_frame, dark, height=560, signal=signal, now_ms=now_ms)
+                else:
+                    st.info("The context candle feed is unavailable for this horizon.")
+        with _qf_side:
+            panels.render(panels.qf_horizon_overview_html(_qf_sim))
+            panels.render(panels.qf_volatility_regime_html(_qf_sim))
+            panels.render(panels.qf_drift_attribution_html(_qf_sim))
+        panels.render(panels.qf_level_odds_html(_qf_sim))
+        st.stop()
+    else:
+        # The 1-Day sub-page remains the existing live-audited plan and storage path.
+        pass
+
     _qf_day = qf_alerts.qf.day_start(now_ms)
     _qf_today = store.qf_plans(_qf_day)
     _qf_active = next((r for r in reversed(_qf_today) if r["status"] == "active"), None)
@@ -1464,6 +1503,11 @@ if screen == "qf":
                 "It is made on the next refresh that has both.")
     else:
         _qf_plan = _qf_active["payload"]
+        _qf_1d_cache_key = qf_horizons.cache_key("1d", _qf_open, _qf_spot)
+        _qf_1d_sim = _qf_cache.get(_qf_1d_cache_key)
+        if _qf_1d_sim is None:
+            _qf_1d_sim = qf_horizons.build_horizon("1d", m, now_ms, _qf_plan)
+            _qf_cache[_qf_1d_cache_key] = _qf_1d_sim
         _h1 = m.spot.frames.get("1h")
         _flow = m.taker_flow.frames if getattr(m.taker_flow, "available", False) else {}
         _qf_problem = None
@@ -1508,6 +1552,9 @@ if screen == "qf":
                 panels.render(_qf_audit_card)
             panels.render(panels.qf_directive_html(_qf_plan))
             panels.render(panels.qf_timeline_html(_qf_plan, now_ms, _h1))
+            panels.render(panels.qf_volatility_regime_html(_qf_1d_sim))
+            panels.render(panels.qf_drift_attribution_html(_qf_1d_sim))
+            panels.render(panels.qf_level_odds_html(_qf_1d_sim))
         # the raw data and audit drawer, closed by default
         with st.expander("Raw data & audit (odds, record, levels, the lean, the schedule, the bot's messages, JSON payload)",
                          expanded=False):

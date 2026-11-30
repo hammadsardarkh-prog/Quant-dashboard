@@ -691,7 +691,9 @@ def data_status_html(m: MarketSnapshot) -> str:
     rows = []
     for name in MarketSnapshot.SOURCES:
         s = getattr(m, name)
-        src = html.escape(str(s.source)) + ("" if s.available else " · unavailable")
+        detail = str(s.error).strip() if getattr(s, "error", None) else ""
+        src_text = str(s.source) + (f" · unavailable · {detail}" if not s.available else (f" · {detail}" if detail else ""))
+        src = html.escape(src_text)
         rows.append(f"<div class='ti-feed{'' if s.available else ' off'}'><span class='dot'></span>"
                     f"<span>{html.escape(FEED_NAMES.get(name, name))}</span><span class='src' title='{src}'>{src}</span></div>")
     return "<span class='ti-label'>Feeds</span><div class='ti-feeds'>" + "".join(rows) + "</div>"
@@ -2687,6 +2689,107 @@ QF_STATUS = {"on track": ("ON-TRACK", "up"), "caution": ("TIER-1 CAUTION", "warn
              "model held": ("TIER-2 MODEL HELD", "up"), "invalidated": ("TIER-3 INVALIDATED", "down"),
              "locked": ("LOCKOUT MODE", "down")}
 _ORDINAL = {2: "2nd", 3: "3rd", 4: "4th"}
+
+
+def qf_volatility_regime_html(sim: dict) -> str:
+    """Monochrome quantitative volatility card for one Quant Forecast horizon."""
+    if not sim or not sim.get("available"):
+        return card_html("Volatility regime", "<p class='muted'>Simulation unavailable.</p>")
+    money = lambda x: fmt_num(x, 0, "$") if x is not None else "—"  # noqa: E731
+    rv = sim.get("rv_ann")
+    iv = sim.get("iv_ann")
+    spread = sim.get("iv_rv_spread")
+    iv_atm = sim.get("iv_atm")
+    badge_tone = "warn" if sim.get("volatility_regime") in ("VOL EXPANSION", "IV CRUSH / OVERPRICED") else "up" if sim.get("volatility_regime") == "NORMAL" else "neutral"
+    rv_text = "—" if rv is None else f"{rv * 100:.1f}%"
+    iv_text = "—" if iv_atm is None else f"{float(iv_atm):.1f}%"
+    spread_text = "—" if spread is None else f"{spread * 100:+.1f} pp"
+    r68 = sim.get("range_68") or [None, None]
+    r95 = sim.get("range_95") or [None, None]
+    body = (f"<p class='ti-wire-head'><strong>Volatility regime</strong> "
+            f"{chip(html.escape(str(sim.get('volatility_regime') or 'NORMAL')), badge_tone)}</p>"
+            "<div class='ti-grid3'>"
+            + _kv("GARCH realized vol", rv_text)
+            + _kv("Options implied vol", iv_text)
+            + _kv("IV–RV spread", spread_text)
+            + "</div><div class='ti-grid3'>"
+            + _kv("68% range (±1σ)", f"{money(r68[0])} – {money(r68[1])}")
+            + _kv("95% range (±2σ)", f"{money(r95[0])} – {money(r95[1])}")
+            + _kv("Method", html.escape(str((sim.get("garch") or {}).get("method") or sim.get("method") or "Monte Carlo")))
+            + "</div>")
+    return card_html("Volatility Regime", body, badge_tone)
+
+
+def qf_drift_attribution_html(sim: dict) -> str:
+    """Directional drift and exact factor attribution card."""
+    if not sim or not sim.get("available"):
+        return card_html("Directional Drift", "<p class='muted'>Simulation unavailable.</p>")
+    attribution = sim.get("factor_attribution") or {}
+    net = float(attribution.get("net_score", sim.get("net_drift", 0.0)))
+    regime = str(attribution.get("regime") or sim.get("directional_regime") or "neutral").upper()
+    tone = "up" if regime == "BULLISH" else "down" if regime == "BEARISH" else "neutral"
+    factors = attribution.get("factors") or {}
+    rows = ""
+    for name in ("Momentum", "Value Area", "Taker Delta", "Open Interest", "Funding", "IV Skew"):
+        item = factors.get(name)
+        if not item:
+            continue
+        score = float(item.get("score", 0.0))
+        weight = float(item.get("weight", 0.0))
+        contribution = float(item.get("contribution", score * weight))
+        rows += (f"<tr><td>{html.escape(name)}</td><td>{score:+.2f}</td>"
+                 f"<td>{weight:.0%}</td><td><strong>{contribution:+.3f}</strong></td></tr>")
+    body = (f"<p class='ti-wire-head'><strong>Directional drift</strong> {chip(regime, tone)} "
+            f"<span class='muted'>Net {net:+.3f}</span></p>"
+            "<table><thead><tr><th>Factor</th><th>Score</th><th>Weight</th><th>Contribution</th></tr></thead>"
+            f"<tbody>{rows}</tbody></table>")
+    return card_html("Directional Drift & Factor Attribution", body, tone)
+
+
+def qf_level_odds_html(sim: dict) -> str:
+    """Key structural level distances and exact Monte Carlo touch probabilities."""
+    if not sim or not sim.get("available"):
+        return card_html("Level-Touch Probabilities", "<p class='muted'>Simulation unavailable.</p>")
+    spot = float(sim.get("origin") or 0.0)
+    rows = []
+    for lv in sim.get("level_odds") or []:
+        price = float(lv.get("price") or 0.0)
+        distance = float(lv.get("distance_pct", (price / spot - 1.0) * 100.0 if spot else 0.0))
+        probability = max(0.0, min(1.0, float(lv.get("p_touch", 0.0))))
+        rows.append(
+            f"<tr><td>{html.escape(str(lv.get('label') or 'Level'))}</td>"
+            f"<td>{'$' + format(price, ',.2f')}</td>"
+            f"<td>{distance:+.2f}%</td><td><strong>{probability:.1%}</strong></td></tr>"
+        )
+    body = ("<table><thead><tr><th>Level</th><th>Price</th><th>Distance</th><th>Touch probability</th></tr></thead>"
+            f"<tbody>{''.join(rows)}</tbody></table>")
+    if not rows:
+        body = "<p class='muted'>No structural levels are available from the current feed.</p>"
+    return card_html("Level-Touch Probabilities", body)
+
+
+def qf_horizon_overview_html(sim: dict) -> str:
+    """Master overview for a dedicated 4h/1w/1M quantitative forecast page."""
+    if not sim or not sim.get("available"):
+        return card_html("Horizon master overview",
+                         "<p class='muted'>Forecast unavailable: the required candle history is not present.</p>")
+    from core.qf_alerts import at_label
+    money = lambda x: fmt_num(x, 0, "$") if x is not None else "—"  # noqa: E731
+    hi, lo = sim.get("projected_high") or {}, sim.get("projected_low") or {}
+    inv = sim.get("invalidation") or {}
+    regime = str(sim.get("directional_regime") or "neutral").upper()
+    tone = "up" if regime == "BULLISH" else "down" if regime == "BEARISH" else "neutral"
+    inv_text = " / ".join(f"{side} {money(value)}" for side, value in inv.items()) or "—"
+    body = (f"<p class='ti-wire-head'><strong>{html.escape(sim.get('horizon_label') or 'Horizon')}</strong> "
+            f"{chip(regime, tone)}</p>"
+            "<div class='ti-grid3'>"
+            + _kv("Projected high", f"{money(hi.get('price'))} "
+                  f"<span class='muted'>{html.escape(at_label(hi.get('t_ms')) if hi.get('t_ms') else '—')}</span>")
+            + _kv("Projected low", f"{money(lo.get('price'))} "
+                  f"<span class='muted'>{html.escape(at_label(lo.get('t_ms')) if lo.get('t_ms') else '—')}</span>")
+            + _kv("Whole-horizon invalidation", inv_text, "down")
+            + "</div>")
+    return card_html("Horizon master overview", body, tone)
 
 
 def qf_wire_html(plan: dict, status: str = "on track", trap: str | None = None, live: dict | None = None) -> str:

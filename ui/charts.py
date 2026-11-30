@@ -418,6 +418,8 @@ _QF_TEMPLATE = (pathlib.Path(__file__).with_name("qf_chart.html")).read_text(enc
 def build_qf_chart_html(plan: dict, h1, dark: bool = True, height: int = 520, signal: bool = True,
                         now_ms: int | None = None) -> str:
     """`dark` and `signal` are accepted for the call sites' sake; the chart is always the dark terminal."""
+    if "horizon" in plan and "trajectory" in plan:
+        return build_qf_horizon_chart_html(plan, h1, dark, height, signal, now_ms)
     p = palette(True, True)
     payload = json.dumps(qf_chart_payload(plan, h1, True, True, now_ms), separators=(",", ":"))
     return (_QF_TEMPLATE.replace("__LIB__", LIGHTWEIGHT_CHARTS_URL).replace("__HEIGHT__", str(height))
@@ -426,4 +428,100 @@ def build_qf_chart_html(plan: dict, h1, dark: bool = True, height: int = 520, si
 
 def render_qf_chart(plan: dict, h1, dark: bool = True, height: int = 520, signal: bool = True,
                     now_ms: int | None = None) -> None:
+    if "horizon" in plan and "trajectory" in plan:
+        render_qf_horizon_chart(plan, h1, dark, height, signal, now_ms)
+        return
     components.html(build_qf_chart_html(plan, h1, dark, height, signal, now_ms), height=height + 6, scrolling=False)
+
+
+def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool = True,
+                             now_ms: int | None = None) -> dict:
+    """Serialise a multi-horizon simulation for the existing QF chart shell."""
+    p = palette(True, True)
+    if frame is None or getattr(frame, "empty", True):
+        candles = []
+    else:
+        df = frame.copy()
+        if now_ms is not None:
+            bar_ms = {
+                "4h": 900_000,
+                "1d": 3_600_000,
+                "1w": 4 * 3_600_000,
+                "1M": 86_400_000,
+            }.get(str(sim.get("horizon")), 3_600_000)
+            df = df[df["timestamp"].astype("int64") + bar_ms <= now_ms].tail(96)
+        candles = [
+            {"time": int(row["timestamp"]) // 1000,
+             "open": _f(row["open"]), "high": _f(row["high"]),
+             "low": _f(row["low"]), "close": _f(row["close"])}
+            for _, row in df.iterrows()
+        ]
+
+    origin = int(candles[-1]["time"] * 1000) if candles else int(sim.get("created_ms") or now_ms or 0)
+    trajectory = sim.get("trajectory") or []
+    timestamps = sim.get("timestamps") or []
+    band68_lo = sim.get("band68_low") or []
+    band68_hi = sim.get("band68_high") or []
+    band95_lo = sim.get("band95_low") or []
+    band95_hi = sim.get("band95_high") or []
+    path = [{"time": origin // 1000, "value": sim["origin"]}]
+    band68_h, band68_l, band95_h, band95_l = [], [], [], []
+    proj = []
+    previous = float(sim["origin"])
+    for i, value in enumerate(trajectory):
+        t_ms = int(timestamps[i]) if i < len(timestamps) else origin
+        t = t_ms // 1000
+        path.append({"time": t, "value": float(value)})
+        if i < len(band68_hi):
+            band68_h.append({"time": t, "value": float(band68_hi[i])})
+        if i < len(band68_lo):
+            band68_l.append({"time": t, "value": float(band68_lo[i])})
+        if i < len(band95_hi):
+            band95_h.append({"time": t, "value": float(band95_hi[i])})
+        if i < len(band95_lo):
+            band95_l.append({"time": t, "value": float(band95_lo[i])})
+        hi = float(band95_hi[i]) if i < len(band95_hi) else float(value)
+        lo = float(band95_lo[i]) if i < len(band95_lo) else float(value)
+        proj.append({"time": t, "open": previous, "high": max(previous, value, hi),
+                     "low": min(previous, value, lo), "close": float(value)})
+        previous = float(value)
+
+    lines = []
+    high = sim.get("projected_high") or {}
+    low = sim.get("projected_low") or {}
+    if high.get("price"):
+        lines.append({"price": float(high["price"]), "kind": "high", "color": p["up"], "style": "dotted"})
+    if low.get("price"):
+        lines.append({"price": float(low["price"]), "kind": "low", "color": p["up"], "style": "dotted"})
+    inv = sim.get("invalidation") or {}
+    if isinstance(inv, dict):
+        inv_values = inv.values()
+    else:
+        inv_values = [inv]
+    lines += [{"price": float(v), "kind": "invalidation", "color": p["down"], "style": "solid"}
+              for v in inv_values if v is not None]
+
+    last_real = candles[-1]["time"] if candles else origin // 1000
+    future = [x["time"] for x in path if x["time"] > last_real]
+    return {"theme": {k: p[k] for k in ("panel", "border", "grid", "text", "muted", "accent", "up", "down", "now")},
+            "candles": candles, "whitespace": [{"time": t} for t in future],
+            "path": path, "proj": proj,
+            "bandHigh": band68_h, "bandLow": band68_l,
+            "band95High": band95_h, "band95Low": band95_l,
+            "boxes": [], "lines": lines,
+            "now": int(now_ms or sim.get("created_ms") or origin) // 1000,
+            "origin": origin // 1000}
+
+
+def build_qf_horizon_chart_html(sim: dict, frame, dark: bool = True, height: int = 520,
+                                signal: bool = True, now_ms: int | None = None) -> str:
+    p = palette(True, True)
+    payload = json.dumps(qf_horizon_chart_payload(sim, frame, True, True, now_ms), separators=(",", ":"))
+    return (_QF_TEMPLATE.replace("__LIB__", LIGHTWEIGHT_CHARTS_URL).replace("__HEIGHT__", str(height))
+            .replace("__PANEL__", p["panel"]).replace("__PAYLOAD__", payload))
+
+
+def render_qf_horizon_chart(sim: dict, frame, dark: bool = True, height: int = 520,
+                            signal: bool = True, now_ms: int | None = None) -> None:
+    components.html(build_qf_horizon_chart_html(sim, frame, dark, height, signal, now_ms),
+                    height=height + 6, scrolling=False)
