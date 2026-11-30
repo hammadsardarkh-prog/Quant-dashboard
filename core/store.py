@@ -12,7 +12,7 @@ import pathlib
 import sqlite3
 import threading
 import time
-from typing import ClassVar
+from typing import Any, ClassVar
 
 # Live Recon anchors were pinned before every category had a war room. They carry over as "live",
 # and re-running this on every open is harmless: both statements skip rows already copied.
@@ -106,6 +106,16 @@ CREATE TABLE IF NOT EXISTS qf_plans (
     created_ms INTEGER NOT NULL, end_ms INTEGER NOT NULL, regime TEXT NOT NULL, payload TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'active', closed_ms INTEGER, closed_reason TEXT, scored_ms INTEGER,
     outcome TEXT, UNIQUE (day_ms, version));
+CREATE TABLE IF NOT EXISTS qf_horizon_forecasts (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    horizon TEXT NOT NULL,
+    window_open_ms INTEGER NOT NULL,
+    window_close_ms INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL,
+    payload TEXT NOT NULL,
+    outcome TEXT,
+    scored_ms INTEGER,
+    UNIQUE (horizon, window_open_ms));
 CREATE TABLE IF NOT EXISTS book_reports (
     ts_ms INTEGER PRIMARY KEY, payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_calls_open ON calls (scored_ms, ts_ms);
@@ -1089,6 +1099,62 @@ class Store:
                 "RETURNING id", (status, int(now_ms), reason, int(plan_id))))
             self._conn.commit()
         return bool(rows)
+
+    def put_qf_horizon_forecast(self, horizon: str, window_open_ms: int, window_close_ms: int,
+                                created_ms: int, payload: dict) -> int | None:
+        """Persist once per horizon window; no automatic replacement/spam."""
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "INSERT OR IGNORE INTO qf_horizon_forecasts "
+                "(horizon, window_open_ms, window_close_ms, created_ms, payload) "
+                "VALUES (?,?,?,?,?) RETURNING id",
+                (str(horizon), int(window_open_ms), int(window_close_ms), int(created_ms), json.dumps(payload))))
+            self._conn.commit()
+        return int(rows[0]["id"]) if rows else None
+
+    def qf_horizon_forecasts(self, horizon: str | None = None, limit: int = 100) -> list[dict]:
+        with self._lock:
+            if horizon:
+                rows = _rows(self._conn.execute(
+                    "SELECT * FROM qf_horizon_forecasts WHERE horizon=? "
+                    "ORDER BY window_open_ms DESC LIMIT ?", (str(horizon), int(limit))))
+            else:
+                rows = _rows(self._conn.execute(
+                    "SELECT * FROM qf_horizon_forecasts "
+                    "ORDER BY window_open_ms DESC, horizon LIMIT ?", (int(limit),)))
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item["payload"]) if item.get("payload") else {}
+            item["outcome"] = json.loads(item["outcome"]) if item.get("outcome") else None
+            out.append(item)
+        return out
+
+    def score_qf_horizon_forecast(self, forecast_id: int, outcome: dict, now_ms: int) -> bool:
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "UPDATE qf_horizon_forecasts SET outcome=?, scored_ms=? "
+                "WHERE id=? AND scored_ms IS NULL RETURNING id",
+                (json.dumps(outcome), int(now_ms), int(forecast_id))))
+            self._conn.commit()
+        return bool(rows)
+
+    def qf_horizon_due(self, now_ms: int, horizon: str | None = None) -> list[dict]:
+        where = "WHERE window_close_ms <= ? AND scored_ms IS NULL"
+        args: list[Any] = [int(now_ms)]
+        if horizon:
+            where += " AND horizon=?"
+            args.append(str(horizon))
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                f"SELECT * FROM qf_horizon_forecasts {where} "
+                "ORDER BY window_close_ms", tuple(args)))
+        out = []
+        for row in rows:
+            item = dict(row)
+            item["payload"] = json.loads(item["payload"]) if item.get("payload") else {}
+            out.append(item)
+        return out
 
     def qf_due(self, now_ms: int) -> list[dict]:
         """Plans whose window has ended and that have not been scored yet."""

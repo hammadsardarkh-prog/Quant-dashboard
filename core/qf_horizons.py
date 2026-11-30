@@ -21,9 +21,10 @@ HOUR_MS = 3_600_000
 DAY_MS = 24 * HOUR_MS
 WEEK_MS = 7 * DAY_MS
 PATHS = 3000
-SUB_STEPS = 4
+SUB_STEPS = 6
 SEED = 42
 BAND_LOW, BAND_HIGH = 16.0, 84.0
+STUDENT_DF = 4.5
 
 
 @dataclass(frozen=True)
@@ -37,13 +38,20 @@ class HorizonSpec:
     flow_primary: str
     flow_secondary: str | None
     minimum_history: int
+    projected_candle_ms: int
+    projected_steps: int
+    substeps: int = SUB_STEPS
 
 
 HORIZONS: dict[str, HorizonSpec] = {
-    "4h": HorizonSpec("4-Hour", "15m", 15 * 60_000, 16, 0.35, "live", "15m", "4h", 100),
-    "1d": HorizonSpec("1-Day (24h)", "1h", HOUR_MS, 24, 0.35, "intraday", "1h", "4h", 100),
-    "1w": HorizonSpec("1-Week", "4h", 4 * HOUR_MS, 42, 0.50, "weekly", "4h", "1d", 100),
-    "1M": HorizonSpec("1-Month", "1d", DAY_MS, 30, 0.60, "monthly", "1d", "1w", 100),
+    "4h": HorizonSpec("4-Hour", "15m", 15 * 60_000, 4, 0.35, "live", "15m", "4h", 100,
+                      HOUR_MS, 4),
+    "1d": HorizonSpec("1-Day (24h)", "1h", HOUR_MS, 6, 0.35, "intraday", "1h", "4h", 100,
+                      4 * HOUR_MS, 6),
+    "1w": HorizonSpec("1-Week", "4h", 4 * HOUR_MS, 7, 0.50, "weekly", "4h", "1d", 100,
+                      DAY_MS, 7),
+    "1M": HorizonSpec("1-Month", "1d", DAY_MS, 5, 0.60, "monthly", "1d", "1w", 100,
+                      WEEK_MS, 5),
 }
 
 FACTOR_WEIGHTS = {
@@ -104,13 +112,12 @@ def _annualized_rv(closes: np.ndarray, bar_ms: int) -> float | None:
 
 def _garch_sigmas(df: pd.DataFrame, spec: HorizonSpec) -> tuple[list[float], dict]:
     closes = df["close"].astype(float).to_numpy()
-    timestamps = df["timestamp"].astype("int64").to_numpy()
     returns = garch.log_returns(closes)
     if len(returns) < spec.minimum_history:
         sigma = float(np.std(returns, ddof=1)) if len(returns) > 1 else None
         if sigma is None or not math.isfinite(sigma) or sigma <= 0:
             return [], {"method": "rolling std fallback", "available": False, "reason": "insufficient history"}
-        sigmas = [sigma] * spec.steps
+        sigmas = [sigma * math.sqrt(spec.projected_candle_ms / spec.bar_ms)] * spec.projected_steps
         rv_ann = sigma * math.sqrt((365 * DAY_MS) / spec.bar_ms)
         return sigmas, {
             "method": "rolling std fallback",
@@ -121,21 +128,20 @@ def _garch_sigmas(df: pd.DataFrame, spec: HorizonSpec) -> tuple[list[float], dic
             "fit_bars": len(returns),
         }
 
-    profile = garch.hourly_profile(timestamps, closes)
-    fit = garch.fit(garch.deseasonalise(timestamps, closes, profile), hours=500)
+    fit = garch.fit(returns, hours=500)
     if fit is None:
         sigma = float(np.std(returns[-500:], ddof=1))
-        sigmas = [sigma] * spec.steps
+        sigmas = [sigma * math.sqrt(spec.projected_candle_ms / spec.bar_ms)] * spec.projected_steps
         rv_ann = sigma * math.sqrt((365 * DAY_MS) / spec.bar_ms)
         return sigmas, {"method": "rolling std fallback", "available": True, "rv_ann": rv_ann,
                         "alpha": None, "beta": None, "fit_bars": len(returns)}
 
+    base_per_projection = max(1, spec.projected_candle_ms // spec.bar_ms)
     sigmas = []
-    first = int(timestamps[-1]) + spec.bar_ms
-    for k in range(spec.steps):
-        ts = first + k * spec.bar_ms
-        h = int(ts // HOUR_MS) % 24
-        sigmas.append(math.sqrt(max(fit.var_ahead(k + 1), 0.0)) * profile[h])
+    for k in range(spec.projected_steps):
+        variance = sum(max(fit.var_ahead(k * base_per_projection + j + 1), 0.0)
+                       for j in range(base_per_projection))
+        sigmas.append(math.sqrt(variance))
     rv_ann = float(np.mean(sigmas)) * math.sqrt((365 * DAY_MS) / spec.bar_ms)
     return sigmas, {"method": "GARCH(1,1)", "available": True, "alpha": fit.alpha, "beta": fit.beta,
                     "rv_ann": rv_ann, "fit_bars": fit.n,
@@ -171,6 +177,46 @@ def _flow_frame(m, spec: HorizonSpec) -> pd.DataFrame | None:
     if df is None or df.empty:
         df = frames.get(spec.flow_secondary) if spec.flow_secondary else None
     return None if df is None or df.empty else df.copy()
+
+
+def _macro_events_in_window(m, now_ms: int, end_ms: int) -> list[dict]:
+    calendar = getattr(m, "calendar", None)
+    if calendar is None or not getattr(calendar, "available", False):
+        return []
+    out = []
+    for event in getattr(calendar, "events", []) or []:
+        t = event.get("time_ms")
+        if (t is not None and now_ms <= int(t) <= end_ms
+                and str(event.get("impact", "")).lower() == "high"
+                and str(event.get("country", "")).upper() in ("USD", "")):
+            out.append(event)
+    return out
+
+
+def _plain_volatility_tier(annualized_vol: float | None, sigma: float | None = None) -> str:
+    if annualized_vol is not None:
+        if annualized_vol >= 0.80:
+            return "Very High"
+        if annualized_vol >= 0.55:
+            return "High"
+        if annualized_vol >= 0.30:
+            return "Moderate"
+        return "Low"
+    if sigma is not None:
+        return "Very High" if sigma >= 0.02 else "High" if sigma >= 0.012 else "Moderate" if sigma >= 0.006 else "Low"
+    return "Moderate"
+
+
+def _squeeze_tag(gamma: dict, net_score: float, sigma_ratio: float) -> str:
+    if gamma.get("available") and gamma.get("regime") == "positive" and abs(net_score) < 0.35:
+        return "High Squeeze"
+    if gamma.get("available") and gamma.get("regime") == "negative":
+        return "Trend Expansion"
+    if sigma_ratio < 0.8:
+        return "Low Squeeze"
+    if abs(net_score) < 0.20:
+        return "Choppy Range"
+    return "Trend Expansion"
 
 
 def _factor_scores(df: pd.DataFrame, m, spec: HorizonSpec, iv_skew: float | None,
@@ -290,6 +336,80 @@ def enrich_daily_plan(daily_plan: dict | None, sim: dict | None = None) -> dict:
     return plan
 
 
+def volatility_schedule(horizon: str, m, sim: dict, now_ms: int) -> dict:
+    """Plain-English volatility schedule; no raw volatility indices or formulas."""
+    spec = HORIZONS[horizon]
+    df = _frame(m, horizon)
+    tier = _plain_volatility_tier(sim.get("rv_ann"), sim.get("iv_ann"))
+    schedule: list[dict] = []
+    if horizon in ("1w", "1M"):
+        names = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+        historical = {}
+        frames = getattr(getattr(m, "spot", None), "frames", None) or {}
+        source = frames.get("1w" if horizon == "1M" else "1d")
+        if source is not None and len(source) >= 21:
+            closes = source["close"].astype(float).to_numpy()
+            ts = source["timestamp"].astype("int64").to_numpy()
+            r = np.diff(np.log(closes))
+            from datetime import datetime, timezone
+            for i, value in enumerate(r[-60:], start=1):
+                idx = len(ts) - len(r[-60:]) + i
+                if 0 <= idx < len(ts):
+                    dow = datetime.fromtimestamp(int(ts[idx]) / 1000, timezone.utc).weekday()
+                    historical.setdefault(dow, []).append(abs(float(value)))
+        base = sim.get("rv_ann") or sim.get("iv_ann") or 0.35
+        for dow, name in enumerate(names):
+            vals = historical.get(dow) or []
+            all_vals = [x for values in historical.values() for x in values]
+            overall = float(np.mean(all_vals)) if all_vals else 1.0
+            ratio = float(np.mean(vals)) / max(overall, 1e-9) if vals else 1.0
+            scaled = float(base) * ratio
+            schedule.append({"day": name, "label": _plain_volatility_tier(scaled)})
+        return {"kind": "week", "schedule": schedule, "plain": [f"{x['day']} — {x['label']}" for x in schedule],
+                "prime_window": None, "pivot_window": None}
+
+    hi = sim.get("projected_high") or {}
+    lo = sim.get("projected_low") or {}
+    pivot_t = int(hi.get("t_ms") or lo.get("t_ms") or now_ms)
+    pivot_hour = pivot_t - pivot_t % HOUR_MS
+    source = df
+    prime_t = now_ms
+    if source is not None and len(source) >= 48:
+        closes = source["close"].astype(float).to_numpy()
+        ts = source["timestamp"].astype("int64").to_numpy()
+        r = np.diff(np.log(closes))
+        from datetime import datetime, timezone
+        hour_rms = {}
+        keep = ts[-len(r):]
+        for value, stamp in zip(r[-min(60 * 24, len(r)):], keep[-min(60 * 24, len(r)):]):
+            hour = datetime.fromtimestamp(int(stamp) / 1000, timezone.utc).hour
+            hour_rms.setdefault(hour, []).append(float(value) ** 2)
+        if hour_rms:
+            peak = max(hour_rms, key=lambda h: float(np.mean(hour_rms[h])))
+            day_start = now_ms - now_ms % DAY_MS
+            prime_t = day_start + peak * HOUR_MS
+            if prime_t < now_ms:
+                prime_t += DAY_MS
+    def utc_pkt(ms: int) -> dict:
+        from datetime import datetime, timezone, timedelta
+        utc = datetime.fromtimestamp(ms / 1000, timezone.utc)
+        pkt = utc + timedelta(hours=5)
+        return {
+            "utc": utc.strftime("%H:%M"),
+            "pkt": pkt.strftime("%H:%M"),
+            "text": f"{utc.strftime('%H:%M')} UTC ({pkt.strftime('%H:%M')} PKT)",
+            "ms": int(ms),
+        }
+    return {
+        "kind": "prime",
+        "schedule": [],
+        "plain": [],
+        "prime_window": utc_pkt(prime_t),
+        "pivot_window": utc_pkt(pivot_hour),
+        "volatility": tier,
+    }
+
+
 def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None) -> dict:
     """Build one independent horizon forecast.  1d delegates to the existing live plan."""
     if horizon not in HORIZONS:
@@ -342,6 +462,44 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None) 
         sim["range_95"] = sim["range_95"]
         sim["gamma"] = _gamma(m, "intraday")
         sim["daily_plan"] = enrich_daily_plan(daily_plan, sim)
+        r68 = sim.get("range_68") or [float(sim["origin"]), float(sim["origin"])]
+        r95 = sim.get("range95") or sim.get("range_95") or r68
+        spread68 = max(0.0, float(r68[1]) - float(r68[0])) / 2.0
+        spread95 = max(0.0, float(r95[1]) - float(r95[0])) / 2.0
+        sim["sigma1_dn"], sim["sigma1_up"] = float(r68[0]), float(r68[1])
+        sim["sigma2_dn"], sim["sigma2_up"] = float(r95[0]), float(r95[1])
+        sim["sigma3_dn"] = round(float(sim["origin"]) - 1.5 * spread95, 2)
+        sim["sigma3_up"] = round(float(sim["origin"]) + 1.5 * spread95, 2)
+        sim["band997_low"] = [sim["sigma3_dn"]] * len(sim.get("trajectory") or [])
+        sim["band997_high"] = [sim["sigma3_up"]] * len(sim.get("trajectory") or [])
+        sim["volatility_tier"] = _plain_volatility_tier(sim.get("rv_ann"), sim.get("iv_ann"))
+        sim["squeeze_state"] = _squeeze_tag(sim["gamma"], float(sim.get("net_drift") or 0.0),
+                                             1.0 if sim["volatility_tier"] != "Low" else 0.5)
+        schedule_probe = dict(sim)
+        sim["volatility_schedule"] = volatility_schedule("1d", m, schedule_probe, now_ms)
+        hourly = sim.get("trajectory") or []
+        ts = sim.get("timestamps") or []
+        projected = []
+        prev = float(sim["origin"])
+        for k in range(6):
+            chunk = hourly[k * 4:(k + 1) * 4] if hourly else []
+            close = float(chunk[-1]) if chunk else prev
+            high = max([prev, close] + chunk) if chunk else max(prev, close)
+            low = min([prev, close] + chunk) if chunk else min(prev, close)
+            t_ms = int(ts[(k + 1) * 4 - 1]) if len(ts) >= (k + 1) * 4 else int(now_ms) + (k + 1) * 4 * HOUR_MS
+            projected.append({"timestamp_ms": t_ms, "open": round(prev, 2),
+                              "high": round(high, 2), "low": round(low, 2),
+                              "close": round(close, 2), "bullish": close >= prev,
+                              "vol_label": sim["volatility_tier"],
+                              "is_prime_window": k == 2,
+                              "is_pivot_window": abs(t_ms - int(sim["projected_high"]["t_ms"])) <= 4 * HOUR_MS
+                              or abs(t_ms - int(sim["projected_low"]["t_ms"])) <= 4 * HOUR_MS})
+            prev = close
+        sim["projected_candles"] = projected
+        sim["base_candle"] = "1h"
+        sim["projected_candle"] = "4h"
+        sim["window_open_ms"] = int(daily_plan["created_ms"])
+        sim["window_close_ms"] = int(daily_plan["end_ms"])
         return sim
 
     spec = HORIZONS[horizon]
@@ -379,37 +537,72 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None) 
     net_score = _clip(net_score)
     regime = "bullish" if net_score >= 0.20 else "bearish" if net_score <= -0.20 else "neutral"
     carry = np.array(sigmas) ** 2
-    drift = np.zeros(spec.steps)
+    drift = np.zeros(len(sigmas))
     if carry.sum() > 0:
         drift = net_score * 0.5 * terminal_sigma * carry / carry.sum()
 
     rng = np.random.default_rng(SEED)
-    steps = spec.steps * SUB_STEPS
-    repeated = np.repeat(np.asarray(sigmas) / math.sqrt(SUB_STEPS), SUB_STEPS)
-    mu = np.repeat(drift / SUB_STEPS, SUB_STEPS)
-    z = rng.standard_normal((PATHS, steps))
+    steps = spec.projected_steps
+    if horizon == "1M":
+        from datetime import datetime, timezone
+        d = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
+        if d.month == 12:
+            next_month = datetime(d.year + 1, 1, 1, tzinfo=timezone.utc)
+        else:
+            next_month = datetime(d.year, d.month + 1, 1, tzinfo=timezone.utc)
+        days = max(28, (next_month - d.replace(day=1)).days)
+        steps = max(4, min(5, int(math.ceil(days / 7.0))))
+    substeps = spec.substeps
+    total_substeps = steps * substeps
+    repeated = np.repeat(np.asarray(sigmas[:steps]) / math.sqrt(substeps), substeps)
+    drift_full = drift[:steps]
+    mu = np.repeat(drift_full / substeps, substeps)
+
+    student = rng.standard_t(STUDENT_DF, (PATHS, total_substeps))
+    student /= math.sqrt(STUDENT_DF / (STUDENT_DF - 2.0))
+    z = student
     if skew_tail:
         z = z - skew_tail * np.abs(z)
-    log_moves = z * repeated[None, :] + mu[None, :]
+
+    funding_stretched = abs(factors["Funding"]["score"]) >= 0.60
+    oi_stretched = abs(factors["Open Interest"]["score"]) >= 0.60
+    macro_events = _macro_events_in_window(m, now_ms,
+                                           now_ms + steps * spec.projected_candle_ms)
+    jump_trigger = (
+        (gamma.get("available") and gamma.get("regime") == "negative")
+        or funding_stretched
+        or oi_stretched
+        or bool(macro_events)
+    )
+    jump = np.zeros((PATHS, total_substeps), dtype=float)
+    if jump_trigger:
+        jump_mask = rng.random((PATHS, total_substeps)) < 0.015
+        jump_sign = rng.choice(np.array([-1.0, 1.0]), size=(PATHS, total_substeps),
+                               p=[0.50, 0.50])
+        if net_score < 0:
+            jump_sign = np.where(jump_sign < 0, jump_sign, rng.choice([-1.0, 1.0],
+                                                                       size=(PATHS, total_substeps)))
+        jump = jump_mask * jump_sign * rng.uniform(2.5, 4.5,
+                                                   size=(PATHS, total_substeps))
+    log_moves = z * repeated[None, :] + mu[None, :] + jump * repeated[None, :]
     log_path = np.concatenate([np.zeros((PATHS, 1)), np.cumsum(log_moves, axis=1)], axis=1)
     prices = spot * np.exp(log_path)
 
+    origin_ms = int(df["timestamp"].iloc[-1]) + spec.projected_candle_ms
     timestamps = np.array([
-        int(df["timestamp"].iloc[-1]) + k * spec.bar_ms // SUB_STEPS
-        for k in range(steps + 1)
+        origin_ms - spec.projected_candle_ms + k * (spec.projected_candle_ms // substeps)
+        for k in range(total_substeps + 1)
     ], dtype=np.int64)
-    timestamps = np.array([
-        int(df["timestamp"].iloc[-1]) + k * (spec.bar_ms // SUB_STEPS)
-        for k in range(steps + 1)
-    ], dtype=np.int64)
-
-    endpoints = prices[:, 1::SUB_STEPS]
+    endpoint_cols = np.arange(substeps, total_substeps + 1, substeps)
+    endpoints = prices[:, endpoint_cols]
     trajectory = np.median(endpoints, axis=0)
     band68_low = np.percentile(endpoints, BAND_LOW, axis=0)
     band68_high = np.percentile(endpoints, BAND_HIGH, axis=0)
     band95_low = np.percentile(endpoints, 2.5, axis=0)
     band95_high = np.percentile(endpoints, 97.5, axis=0)
-    path_times = timestamps[1::SUB_STEPS]
+    band997_low = np.percentile(endpoints, 0.15, axis=0)
+    band997_high = np.percentile(endpoints, 99.85, axis=0)
+    path_times = timestamps[endpoint_cols]
 
     running_high = prices.max(axis=1)
     running_low = prices.min(axis=1)
@@ -419,6 +612,40 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None) 
     lo_idx = int(np.median(np.argmin(prices, axis=1)))
     hi_t = int(timestamps[max(0, min(len(timestamps) - 1, hi_idx))])
     lo_t = int(timestamps[max(0, min(len(timestamps) - 1, lo_idx))])
+
+    vol_tier = _plain_volatility_tier(rv_ann, float(np.mean(sigmas)))
+    squeeze = _squeeze_tag(gamma, net_score,
+                           float(np.mean(sigmas) / max(float(np.std(closes[-min(50, len(closes)):], ddof=1)), 1e-9)))
+    schedule_probe = {"rv_ann": rv_ann, "iv_ann": iv_ann,
+                      "projected_high": {"price": round(projected_high, 2), "t_ms": hi_t},
+                      "projected_low": {"price": round(projected_low, 2), "t_ms": lo_t}}
+    schedule = volatility_schedule(horizon, m, schedule_probe, now_ms)
+
+    projected_candles = []
+    for k in range(steps):
+        seg = prices[:, k * substeps:(k + 1) * substeps + 1]
+        seg_opens = seg[:, 0]
+        seg_closes = seg[:, -1]
+        candle_open = float(np.median(seg_opens))
+        candle_close = float(np.median(seg_closes))
+        candle_high = float(np.median(seg.max(axis=1)))
+        candle_low = float(np.median(seg.min(axis=1)))
+        t_ms = int(path_times[k])
+        prime_t = (schedule.get("prime_window") or {}).get("ms")
+        pivot_t = (schedule.get("pivot_window") or {}).get("ms")
+        is_prime = prime_t is not None and abs(t_ms - int(prime_t)) <= spec.projected_candle_ms
+        is_pivot = abs(t_ms - hi_t) <= spec.projected_candle_ms or abs(t_ms - lo_t) <= spec.projected_candle_ms
+        projected_candles.append({
+            "timestamp_ms": t_ms,
+            "open": round(candle_open, 2),
+            "high": round(max(candle_high, candle_open, candle_close), 2),
+            "low": round(min(candle_low, candle_open, candle_close), 2),
+            "close": round(candle_close, 2),
+            "bullish": bool(candle_close >= candle_open),
+            "vol_label": vol_tier,
+            "is_prime_window": bool(is_prime),
+            "is_pivot_window": bool(is_pivot),
+        })
 
     if regime == "bullish":
         invalidation = {"below": round(float(np.percentile(running_low, 10.0)), 2)}
@@ -454,12 +681,17 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None) 
     iv_rv_spread = iv_ann - rv_ann if iv_ann is not None and rv_ann is not None else None
     end_low68, end_high68 = float(np.percentile(end, BAND_LOW)), float(np.percentile(end, BAND_HIGH))
     end_low95, end_high95 = float(np.percentile(end, 2.5)), float(np.percentile(end, 97.5))
+    end_low997, end_high997 = float(np.percentile(end, 0.15)), float(np.percentile(end, 99.85))
     return {
         "available": True,
         "horizon": horizon,
         "horizon_label": spec.label,
         "base_candle": spec.base_candle,
+        "projected_candle": "1h" if horizon == "4h" else "4h" if horizon == "1d" else "1d" if horizon == "1w" else "1w",
         "created_ms": int(df["timestamp"].iloc[-1]) + spec.bar_ms,
+        "window_open_ms": int(df["timestamp"].iloc[-1]) + spec.projected_candle_ms,
+        "window_close_ms": int(df["timestamp"].iloc[-1]) + spec.projected_candle_ms
+                          + steps * spec.projected_candle_ms,
         "origin": round(spot, 2),
         "method": "3,000 deterministic Monte Carlo paths; GARCH/IV variance blend",
         "rv_ann": rv_ann,
@@ -468,6 +700,11 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None) 
         "iv_skew": iv_skew,
         "iv_rv_spread": iv_rv_spread,
         "volatility_regime": _regime(iv_ann, rv_ann, iv_skew),
+        "volatility_tier": vol_tier,
+        "plain_volatility": vol_tier,
+        "squeeze_state": squeeze,
+        "jump_diffusion_triggered": bool(jump_trigger),
+        "volatility_schedule": schedule,
         "garch": garch_meta,
         "iv_weight": spec.iv_weight,
         "gamma_regime": gamma.get("regime"),
@@ -480,8 +717,18 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None) 
         "band68_high": [round(float(v), 2) for v in band68_high],
         "band95_low": [round(float(v), 2) for v in band95_low],
         "band95_high": [round(float(v), 2) for v in band95_high],
+        "band997_low": [round(float(v), 2) for v in band997_low],
+        "band997_high": [round(float(v), 2) for v in band997_high],
         "range_68": [round(end_low68, 2), round(end_high68, 2)],
         "range_95": [round(end_low95, 2), round(end_high95, 2)],
+        "range997": [round(end_low997, 2), round(end_high997, 2)],
+        "sigma1_dn": round(end_low68, 2),
+        "sigma1_up": round(end_high68, 2),
+        "sigma2_dn": round(end_low95, 2),
+        "sigma2_up": round(end_high95, 2),
+        "sigma3_dn": round(end_low997, 2),
+        "sigma3_up": round(end_high997, 2),
+        "projected_candles": projected_candles,
         "projected_high": {"price": round(projected_high, 2), "t_ms": hi_t},
         "projected_low": {"price": round(projected_low, 2), "t_ms": lo_t},
         "invalidation": invalidation,
@@ -509,3 +756,8 @@ def _level_odds(label: str, price: float, spot: float,
         "distance_pct": round((price / spot - 1.0) * 100.0, 3) if spot else 0.0,
         "p_touch": float(np.mean(hit)),
     }
+
+
+def projected_candles(sim: dict) -> list[dict]:
+    """JSON-safe projected OHLC candles, already computed from all Monte Carlo paths."""
+    return [dict(c) for c in (sim or {}).get("projected_candles") or []]

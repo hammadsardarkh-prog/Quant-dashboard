@@ -150,3 +150,64 @@ def test_qf_horizon_panels_and_chart_render():
     html = build_qf_chart_html(sim, _market().spot.frames["15m"])
     assert "LightweightCharts" in html
     assert "__PAYLOAD__" not in html
+
+
+def test_exact_projected_candle_resolution_and_ohlc():
+    m = _market()
+    expected = {"4h": ("1h", 4), "1d": ("4h", 6), "1w": ("1d", 7)}
+    for horizon, (candle, steps) in expected.items():
+        sim = qf_horizons.build_horizon(horizon, m, 1_700_100_000_000,
+                                        _daily_plan() if horizon == "1d" else None)
+        assert sim["available"]
+        assert sim["projected_candle"] == candle
+        candles = sim["projected_candles"]
+        assert len(candles) == steps
+        for candle_row in candles:
+            assert candle_row["low"] <= min(candle_row["open"], candle_row["close"])
+            assert candle_row["high"] >= max(candle_row["open"], candle_row["close"])
+    month = qf_horizons.build_horizon("1M", m, 1_700_100_000_000)
+    assert month["projected_candle"] == "1w"
+    assert 4 <= len(month["projected_candles"]) <= 5
+
+
+def test_three_sigma_cascade_and_plain_schedules():
+    sim = qf_horizons.build_horizon("4h", _market(), 1_700_100_000_000)
+    assert sim["sigma3_up"] > sim["sigma2_up"] > sim["sigma1_up"]
+    assert sim["sigma3_dn"] < sim["sigma2_dn"] < sim["sigma1_dn"]
+    assert sim["volatility_tier"] in ("Low", "Moderate", "High", "Very High")
+
+    weekly = qf_horizons.build_horizon("1w", _market(), 1_700_100_000_000)
+    schedule = weekly["volatility_schedule"]["plain"]
+    assert len(schedule) == 7
+    assert all(not any(ch.isdigit() for ch in line) for line in schedule)
+    assert all(line.split(" — ")[1] in ("Low", "Moderate", "High", "Very High") for line in schedule)
+
+
+def test_scheduled_horizon_alerts_are_plain_and_deduplicated():
+    from core import qf_alerts
+    m = _market()
+    plan = _daily_plan()
+    now = 1_700_000_000_000 - (1_700_000_000_000 % (4 * HOUR))
+    events = qf_alerts.scheduled_horizon_events(None, m, now, plan)
+    keys = [event.dedup_key for event in events]
+    assert len(keys) == len(set(keys))
+    assert all("GARCH" not in event.headline and "alpha" not in event.headline.lower()
+               and "beta" not in event.headline.lower() for event in events)
+    assert any("4-HOUR OUTLOOK" in event.headline for event in events)
+
+
+def test_horizon_self_audit_grades_closed_window():
+    from core import qf_selfaudit
+    m = _market()
+    sim = qf_horizons.build_horizon("4h", m, 1_700_100_000_000)
+    row = {
+        "horizon": "4h",
+        "window_open_ms": sim["window_open_ms"],
+        "window_close_ms": sim["window_close_ms"],
+        "payload": sim,
+    }
+    outcome = qf_selfaudit.grade_horizon_forecast(row, m.spot.frames)
+    assert outcome is not None
+    for key in ("direction_hit", "invalidation_held", "high_hit", "low_hit",
+                "volatility_tier_hit"):
+        assert isinstance(outcome[key], bool)

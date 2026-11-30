@@ -1450,7 +1450,8 @@ if screen == "macro":
 # ---------- Quant Forecast: the day's computed plan, made and audited by the pass above ----------
 if screen == "qf":
     from core import qf_alerts, qf_horizons
-    from ui.charts import render_qf_chart, render_qf_horizon_chart
+    from ui.charts import (render_qf_chart, render_qf_horizon_chart,
+                           render_qf_projected_candles_chart)
     panels.render(panels.engine_hero_html(
         9, "Quant Forecast",
         "The day's plan at 00:00 UTC (05:00 PKT): direction or range, the one-line directive, the low and high "
@@ -1478,17 +1479,24 @@ if screen == "qf":
 
         _qf_main, _qf_side = st.columns([5, 3], gap="large")
         with _qf_main:
-            _qf_frame_tf = {"4h": "15m", "1w": "4h", "1M": "1d"}[_qf_horizon]
+            _qf_frame_tf = {"4h": "1h", "1w": "1d", "1M": "1w"}[_qf_horizon]
             _qf_frame = m.spot.frames.get(_qf_frame_tf)
             with st.container(key=f"ti_chart_qf_{_qf_horizon}"):
                 if _qf_frame is not None:
                     render_qf_horizon_chart(_qf_sim, _qf_frame, dark, height=560, signal=signal, now_ms=now_ms)
+                    st.caption("TradingView-style projected OHLC candlesticks")
+                    render_qf_projected_candles_chart(_qf_sim, _qf_frame, dark, height=420,
+                                                      signal=signal, now_ms=now_ms)
                 else:
                     st.info("The context candle feed is unavailable for this horizon.")
         with _qf_side:
             panels.render(panels.qf_horizon_overview_html(_qf_sim))
             panels.render(panels.qf_volatility_regime_html(_qf_sim))
             panels.render(panels.qf_drift_attribution_html(_qf_sim))
+            panels.render(panels.qf_plain_outlook_html(_qf_sim))
+            from core import qf_selfaudit
+            _qf_horizon_audit = qf_selfaudit.horizon_audit(store, _qf_horizon, m.spot.frames)
+            panels.render(panels.qf_horizon_audit_html(_qf_horizon_audit))
         panels.render(panels.qf_level_odds_html(_qf_sim))
         st.stop()
     else:
@@ -1509,6 +1517,7 @@ if screen == "qf":
             _qf_1d_sim = qf_horizons.build_horizon("1d", m, now_ms, _qf_plan)
             _qf_cache[_qf_1d_cache_key] = _qf_1d_sim
         _h1 = m.spot.frames.get("1h")
+        _qf_4h = m.spot.frames.get("4h")
         _flow = m.taker_flow.frames if getattr(m.taker_flow, "available", False) else {}
         _qf_problem = None
         try:
@@ -1535,6 +1544,10 @@ if screen == "qf":
                         render_qf_chart(_qf_plan, _h1, dark, height=380, signal=signal, now_ms=now_ms)
                     else:
                         render_qf_chart(_qf_plan, _h1, dark, height=560, signal=signal, now_ms=now_ms)
+                if _qf_4h is not None:
+                    st.caption("TradingView-style projected OHLC candlesticks")
+                    render_qf_projected_candles_chart(_qf_1d_sim, _qf_4h, dark, height=420,
+                                                      signal=signal, now_ms=now_ms)
         with _qf_side:
             from core import qf_selfaudit, qf_weekly
             try:
@@ -1555,6 +1568,9 @@ if screen == "qf":
             panels.render(panels.qf_volatility_regime_html(_qf_1d_sim))
             panels.render(panels.qf_drift_attribution_html(_qf_1d_sim))
             panels.render(panels.qf_level_odds_html(_qf_1d_sim))
+            panels.render(panels.qf_plain_outlook_html(_qf_1d_sim))
+            panels.render(panels.qf_horizon_audit_html(
+                qf_selfaudit.horizon_audit(store, "1d", m.spot.frames)))
         # the raw data and audit drawer, closed by default
         with st.expander("Raw data & audit (odds, record, levels, the lean, the schedule, the bot's messages, JSON payload)",
                          expanded=False):

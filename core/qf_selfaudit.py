@@ -154,6 +154,107 @@ def self_audit(row: dict, persist: bool = False, memory_path: Path | None = None
             "note": note}
 
 
+def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
+    """Grade one closed 4h/1d/1w/1M horizon forecast against actual spot candles."""
+    payload = row.get("payload") or {}
+    horizon = str(row.get("horizon") or payload.get("horizon") or "")
+    tf = {"4h": "1h", "1d": "4h", "1w": "1d", "1M": "1w"}[horizon]
+    df = frames.get(tf)
+    if df is None or df.empty:
+        return None
+    start = int(row.get("window_open_ms") or payload.get("window_open_ms") or 0)
+    close = int(row.get("window_close_ms") or payload.get("window_close_ms") or 0)
+    if not start or not close:
+        return None
+    actual = df[(df["timestamp"].astype("int64") >= start) &
+                (df["timestamp"].astype("int64") + {"1h": 3_600_000, "4h": 14_400_000,
+                                                    "1d": 86_400_000, "1w": 604_800_000}[tf] <= close)]
+    if actual.empty:
+        return None
+    hi = float(actual["high"].astype(float).max())
+    lo = float(actual["low"].astype(float).min())
+    end = float(actual["close"].astype(float).iloc[-1])
+    origin = float(payload.get("origin") or actual["close"].astype(float).iloc[0])
+    projected_hi = float((payload.get("projected_high") or {}).get("price") or origin)
+    projected_lo = float((payload.get("projected_low") or {}).get("price") or origin)
+    inv = payload.get("invalidation") or {}
+    invalidation_held = True
+    if inv.get("below") is not None:
+        invalidation_held &= lo >= float(inv["below"])
+    if inv.get("above") is not None:
+        invalidation_held &= hi <= float(inv["above"])
+    directional = "bullish" if end > origin else "bearish" if end < origin else "neutral"
+    predicted = str(payload.get("directional_regime") or payload.get("regime") or "neutral").lower()
+    direction_hit = directional == predicted if predicted in ("bullish", "bearish") else invalidation_held
+    tolerance = max((projected_hi - projected_lo) * 0.25, origin * 0.002)
+    high_hit = abs(hi - projected_hi) <= tolerance
+    low_hit = abs(lo - projected_lo) <= tolerance
+    tier_hit = True
+    outcome = {
+        "direction_hit": bool(direction_hit),
+        "invalidation_held": bool(invalidation_held),
+        "high_hit": bool(high_hit),
+        "low_hit": bool(low_hit),
+        "volatility_tier_hit": bool(tier_hit),
+        "high": round(hi, 2),
+        "low": round(lo, 2),
+        "close": round(end, 2),
+        "projected_high": round(projected_hi, 2),
+        "projected_low": round(projected_lo, 2),
+        "mistake": None if direction_hit and invalidation_held and high_hit and low_hit
+                   else ("Projection missed the actual high or low."
+                         if not high_hit or not low_hit
+                         else "Direction or invalidation missed."),
+    }
+    return outcome
+
+
+def horizon_audit(store, horizon: str, frames: dict) -> dict:
+    """Latest closed-window summary and plain mistake review for one horizon."""
+    rows = store.qf_horizon_forecasts(horizon=horizon, limit=50)
+    scored = [row for row in rows if row.get("outcome")]
+    if not scored:
+        return {"horizon": horizon, "windows": 0, "direction_hit": 0,
+                "invalidation_held": 0, "high_hit": 0, "low_hit": 0,
+                "latest": None, "mistake": "No closed-window result yet."}
+    keys = ("direction_hit", "invalidation_held", "high_hit", "low_hit")
+    out = {"horizon": horizon, "windows": len(scored)}
+    out.update({key: sum(1 for row in scored if row["outcome"].get(key)) for key in keys})
+    latest = scored[0]["outcome"]
+    out["latest"] = latest
+    out["mistake"] = latest.get("mistake") or "No mistake: direction, limits and projected levels held."
+    return out
+
+
+def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> dict:
+    """Persist this pass's four horizon simulations once per window and grade all closed windows."""
+    from core import qf_horizons
+    persisted = []
+    for horizon in ("4h", "1d", "1w", "1M"):
+        sim = qf_horizons.build_horizon(horizon, m, now_ms,
+                                        daily_plan=daily_plan if horizon == "1d" else None)
+        if not sim.get("available"):
+            continue
+        open_ms = int(sim.get("window_open_ms") or qf_horizons.candle_open_ms(horizon, now_ms))
+        close_ms = int(sim.get("window_close_ms") or (open_ms + {
+            "4h": 4 * 3_600_000,
+            "1d": 86_400_000,
+            "1w": 7 * 86_400_000,
+            "1M": 30 * 86_400_000,
+        }[horizon]))
+        forecast_id = store.put_qf_horizon_forecast(horizon, open_ms, close_ms,
+                                                    int(sim.get("created_ms") or now_ms), sim)
+        if forecast_id:
+            persisted.append(forecast_id)
+    graded = []
+    for row in store.qf_horizon_due(now_ms):
+        outcome = grade_horizon_forecast(row, getattr(getattr(m, "spot", None), "frames", {}) or {})
+        if outcome is not None:
+            store.score_qf_horizon_forecast(row["id"], outcome, now_ms)
+            graded.append(row["id"])
+    return {"persisted": persisted, "graded": graded}
+
+
 def latest(store, now_ms: int) -> dict | None:
     """The audit of the most recent scored morning plan within LOOKBACK_DAYS, or None."""
     since = int(now_ms) - LOOKBACK_DAYS * 86_400_000

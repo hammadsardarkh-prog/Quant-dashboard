@@ -57,6 +57,15 @@ def ledger(store, m, analyses: dict, now_ms: int, classification: str | None = N
             live_accuracy.score_due(store, m.spot.frames, now_ms, profile)
     except Exception as e:  # noqa: BLE001
         r.problems.append(f"accuracy: {type(e).__name__}: {e}")
+    try:
+        from core import qf_selfaudit
+        day = int(now_ms) - int(now_ms) % (24 * 3_600_000)
+        daily_rows = store.qf_plans(day)
+        active = next((row for row in reversed(daily_rows) if row["status"] == "active"), None)
+        qf_selfaudit.persist_and_grade(store, m, now_ms,
+                                       active["payload"] if active else None)
+    except Exception as e:  # noqa: BLE001
+        r.problems.append(f"horizon audit: {type(e).__name__}: {e}")
     return r
 
 
@@ -113,6 +122,12 @@ def market_alerts(store, m, analyses: dict, now_ms: int, secrets: dict, may_send
         from core.indicators.desk_derivs import gamma_for
         for e in qf_alerts.run(store, m, now_ms, gamma_for("intraday", m), weekly=analyses.get("weekly"),
                                weekly_gamma=gamma_for("weekly", m)):
+            store.add_market_alert(now_ms, e.kind, e.dedup_key, e.headline, e.price)
+        day = int(now_ms) - int(now_ms) % (24 * 3_600_000)
+        daily_rows = store.qf_plans(day)
+        active = next((row for row in reversed(daily_rows) if row["status"] == "active"), None)
+        for e in qf_alerts.scheduled_horizon_events(
+                store, m, now_ms, active["payload"] if active else None):
             store.add_market_alert(now_ms, e.kind, e.dedup_key, e.headline, e.price)
     except Exception as e:  # noqa: BLE001 - the forecast failing must not hold back the other alerts
         r.problems.append(f"quant forecast: {type(e).__name__}: {e}")

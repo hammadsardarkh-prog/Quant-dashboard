@@ -449,7 +449,7 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
                 "1w": 4 * 3_600_000,
                 "1M": 86_400_000,
             }.get(str(sim.get("horizon")), 3_600_000)
-            df = df[df["timestamp"].astype("int64") + bar_ms <= now_ms].tail(96)
+            df = df[df["timestamp"].astype("int64") + bar_ms <= now_ms].tail(30)
         candles = [
             {"time": int(row["timestamp"]) // 1000,
              "open": _f(row["open"]), "high": _f(row["high"]),
@@ -500,14 +500,38 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
         inv_values = [inv]
     lines += [{"price": float(v), "kind": "invalidation", "color": p["down"], "style": "solid"}
               for v in inv_values if v is not None]
+    if sim.get("sigma3_up") is not None:
+        lines.append({"price": float(sim["sigma3_up"]), "kind": "cascade", "color": p["down"], "style": "dotted"})
+    if sim.get("sigma3_dn") is not None:
+        lines.append({"price": float(sim["sigma3_dn"]), "kind": "cascade", "color": p["down"], "style": "dotted"})
 
     last_real = candles[-1]["time"] if candles else origin // 1000
     future = [x["time"] for x in path if x["time"] > last_real]
+    projected_candles = [
+        {"time": int(c["timestamp_ms"]) // 1000,
+         "open": float(c["open"]), "high": float(c["high"]),
+         "low": float(c["low"]), "close": float(c["close"]),
+         "bullish": bool(c["bullish"]),
+         "volLabel": str(c.get("vol_label") or ""),
+         "prime": bool(c.get("is_prime_window")),
+         "pivot": bool(c.get("is_pivot_window"))}
+        for c in (sim.get("projected_candles") or [])
+    ]
+    band95_h = [{"time": int(timestamps[i]) // 1000, "value": float(band95_hi[i])}
+                for i in range(min(len(timestamps), len(band95_hi)))]
+    band95_l = [{"time": int(timestamps[i]) // 1000, "value": float(band95_lo[i])}
+                for i in range(min(len(timestamps), len(band95_lo)))]
+    band997_h = [{"time": int(timestamps[i]) // 1000, "value": float((sim.get("band997_high") or band95_hi)[i])}
+                 for i in range(min(len(timestamps), len(sim.get("band997_high") or band95_hi)))]
+    band997_l = [{"time": int(timestamps[i]) // 1000, "value": float((sim.get("band997_low") or band95_lo)[i])}
+                 for i in range(min(len(timestamps), len(sim.get("band997_low") or band95_lo)))]
     return {"theme": {k: p[k] for k in ("panel", "border", "grid", "text", "muted", "accent", "up", "down", "now")},
             "candles": candles, "whitespace": [{"time": t} for t in future],
             "path": path, "proj": proj,
             "bandHigh": band68_h, "bandLow": band68_l,
             "band95High": band95_h, "band95Low": band95_l,
+            "band997High": band997_h, "band997Low": band997_l,
+            "projectedCandles": projected_candles,
             "boxes": [], "lines": lines,
             "now": int(now_ms or sim.get("created_ms") or origin) // 1000,
             "origin": origin // 1000}
@@ -524,4 +548,20 @@ def build_qf_horizon_chart_html(sim: dict, frame, dark: bool = True, height: int
 def render_qf_horizon_chart(sim: dict, frame, dark: bool = True, height: int = 520,
                             signal: bool = True, now_ms: int | None = None) -> None:
     components.html(build_qf_horizon_chart_html(sim, frame, dark, height, signal, now_ms),
+                    height=height + 6, scrolling=False)
+
+
+def build_qf_projected_candles_chart_html(sim: dict, frame, dark: bool = True, height: int = 420,
+                                          signal: bool = True, now_ms: int | None = None) -> str:
+    payload = qf_horizon_chart_payload(sim, frame, dark, signal, now_ms)
+    payload["projectedOnly"] = True
+    p = palette(True, True)
+    text = json.dumps(payload, separators=(",", ":"))
+    return (_QF_TEMPLATE.replace("__LIB__", LIGHTWEIGHT_CHARTS_URL).replace("__HEIGHT__", str(height))
+            .replace("__PANEL__", p["panel"]).replace("__PAYLOAD__", text))
+
+
+def render_qf_projected_candles_chart(sim: dict, frame, dark: bool = True, height: int = 420,
+                                      signal: bool = True, now_ms: int | None = None) -> None:
+    components.html(build_qf_projected_candles_chart_html(sim, frame, dark, height, signal, now_ms),
                     height=height + 6, scrolling=False)

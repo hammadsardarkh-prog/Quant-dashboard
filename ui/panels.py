@@ -2768,6 +2768,63 @@ def qf_level_odds_html(sim: dict) -> str:
     return card_html("Level-Touch Probabilities", body)
 
 
+def qf_plain_outlook_html(sim: dict) -> str:
+    """Plain-English candle, volatility and schedule summary for a Quant Forecast horizon."""
+    if not sim or not sim.get("available"):
+        return card_html("Plain outlook",
+                         "<p class='muted'>No plain outlook yet: candle history is incomplete.</p>")
+    candles = sim.get("projected_candles") or []
+    if candles:
+        final = candles[-1]
+        first = candles[0]
+        formation = ("Bullish Expansion" if final["close"] >= first["open"] and final["bullish"]
+                     else "Bearish Breakdown" if final["close"] < first["open"] and not final["bullish"]
+                     else "Choppy Inside Bar")
+    else:
+        formation = "Choppy Inside Bar"
+    tier = sim.get("volatility_tier") or sim.get("plain_volatility") or "Moderate"
+    squeeze = sim.get("squeeze_state") or "Choppy Range"
+    schedule = sim.get("volatility_schedule") or {}
+    body = ("<div class='ti-grid3'>"
+            + _kv("Expected candle formation", html.escape(formation))
+            + _kv("Squeeze state", html.escape(squeeze))
+            + _kv("Plain volatility", chip(html.escape(tier),
+                                           "warn" if tier in ("High", "Very High") else "neutral"))
+            + "</div>")
+    if schedule.get("kind") == "week":
+        body += "<p class='muted'>" + html.escape(" · ".join(schedule.get("plain") or [])) + "</p>"
+    elif schedule.get("prime_window"):
+        prime = schedule["prime_window"]
+        pivot = schedule.get("pivot_window") or {}
+        body += (f"<p>Prime volatility window: <strong>{html.escape(prime.get('text') or '—')}</strong></p>"
+                 f"<p>Expected reversal / pivot window: <strong>{html.escape(pivot.get('text') or '—')}</strong></p>")
+    return card_html("Plain-English Outlook", body,
+                     "up" if "Bullish" in formation else "down" if "Bearish" in formation else "neutral")
+
+
+def qf_horizon_audit_html(audit: dict) -> str:
+    """Horizon mistake review from completed forecast windows."""
+    windows = int(audit.get("windows") or 0)
+    if not windows:
+        return card_html("Horizon Self-Audit & Mistake Review",
+                         "<p class='muted'>No closed horizon window has been graded yet.</p>")
+    direction = int(audit.get("direction_hit") or 0)
+    invalid = int(audit.get("invalidation_held") or 0)
+    high = int(audit.get("high_hit") or 0)
+    low = int(audit.get("low_hit") or 0)
+    body = ("<div class='ti-grid3'>"
+            + _kv("Closed windows", str(windows))
+            + _kv("Direction hits", f"{direction}/{windows}")
+            + _kv("Invalidation held", f"{invalid}/{windows}")
+            + "</div><div class='ti-grid3'>"
+            + _kv("Projected high hits", f"{high}/{windows}")
+            + _kv("Projected low hits", f"{low}/{windows}")
+            + _kv("Latest review", html.escape(str(audit.get("mistake") or "—")))
+            + "</div>")
+    return card_html("Horizon Self-Audit & Mistake Review", body,
+                     "warn" if audit.get("mistake") else "neutral")
+
+
 def qf_horizon_overview_html(sim: dict) -> str:
     """Master overview for a dedicated 4h/1w/1M quantitative forecast page."""
     if not sim or not sim.get("available"):

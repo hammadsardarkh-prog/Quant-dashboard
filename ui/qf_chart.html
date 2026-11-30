@@ -30,7 +30,7 @@ const chart = LW.createChart(el, {
 const real = chart.addSeries(LW.CandlestickSeries, { upColor: T.panel, downColor: T.down, borderVisible: true, borderUpColor: T.up, borderDownColor: T.down, wickUpColor: T.up, wickDownColor: T.down, priceLineVisible: false, lastValueVisible: false });
 real.setData(P.candles.concat(P.whitespace));
 // Hollow projected candles are the median path, hour by hour; the envelope stays faint and dashed.
-if (P.proj && P.proj.length) {
+if (!P.projectedOnly && P.proj && P.proj.length) {
   const proj = chart.addSeries(LW.CandlestickSeries, {
     upColor: 'rgba(0,0,0,0)', downColor: 'rgba(0,0,0,0)', borderVisible: true,
     borderUpColor: rgba(T.accent, 0.8), borderDownColor: rgba(T.accent, 0.8),
@@ -41,6 +41,36 @@ if (P.proj && P.proj.length) {
     const s = chart.addSeries(LW.LineSeries, { color: rgba(T.up, 0.3), lineWidth: 1, lineStyle: LW.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
     s.setData(P[k]);
   });
+  if (P.band95High && P.band95Low) {
+    [['band95High','rgba(T.muted,0.22)','dashed'],['band95Low','rgba(T.muted,0.22)','dashed']].forEach(([k,c,style]) => {
+      const s = chart.addSeries(LW.LineSeries, { color: rgba(T.muted, 0.22), lineWidth: 1, lineStyle: LW.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+      s.setData(P[k]);
+    });
+  }
+  if (P.band997High && P.band997Low) {
+    [['band997High',T.down],['band997Low',T.down]].forEach(([k,c]) => {
+      const s = chart.addSeries(LW.LineSeries, { color: rgba(c, 0.38), lineWidth: 1, lineStyle: LW.LineStyle.Dotted, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
+      s.setData(P[k]);
+    });
+  }
+}
+// TradingView-style projected OHLC candlesticks, directly after the real history.
+if (P.projectedCandles && P.projectedCandles.length) {
+  const pc = chart.addSeries(LW.CandlestickSeries, {
+    upColor: 'rgba(70,150,120,0.28)', downColor: 'rgba(190,90,90,0.28)',
+    borderVisible: true, borderUpColor: 'rgba(110,190,160,0.95)', borderDownColor: 'rgba(220,120,120,0.95)',
+    wickUpColor: 'rgba(110,190,160,0.95)', wickDownColor: 'rgba(220,120,120,0.95)',
+    priceLineVisible: false, lastValueVisible: false });
+  pc.setData(P.projectedCandles.map(c => ({time:c.time, open:c.open, high:c.high, low:c.low, close:c.close})));
+  if (typeof pc.setMarkers === 'function') {
+    pc.setMarkers(P.projectedCandles.filter(c => c.prime || c.pivot).map(c => ({
+      time: c.time,
+      position: c.pivot ? 'belowBar' : 'aboveBar',
+      shape: c.pivot ? 'circle' : 'arrowDown',
+      color: c.pivot ? T.accent : T.down,
+      text: c.pivot ? 'Pivot' : 'Prime'
+    })));
+  }
 }
 // right-axis badges: the price lines carry no title, only their axis label. A price line does not stretch
 // the scale, so each badge also gets an invisible series across the forecast, which keeps it on screen.

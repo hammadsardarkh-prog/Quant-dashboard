@@ -525,6 +525,117 @@ def _shock_was_sent(a: dict, h: dict, now_ms: int) -> bool:
 
 # ---------- one pass ----------
 
+def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = None) -> list[Event]:
+    """Plain-English, strictly scheduled multi-horizon Discord outlook and outcome messages."""
+    from core import qf_horizons
+    from datetime import datetime, timezone
+
+    def in_window(target: int, tolerance_ms: int = 10 * 60_000) -> bool:
+        return target <= now_ms < target + tolerance_ms
+
+    def fmt_time(ms: int) -> str:
+        u = datetime.fromtimestamp(ms / 1000, timezone.utc)
+        k = datetime.fromtimestamp(ms / 1000 + 5 * 3600, timezone.utc)
+        return f"{u:%H:%M} UTC ({k:%H:%M} PKT)"
+
+    def outlook(sim: dict) -> str:
+        hi = (sim.get("projected_high") or {}).get("price")
+        lo = (sim.get("projected_low") or {}).get("price")
+        inv = sim.get("invalidation") or {}
+        inv_text = " / ".join(f"{side} ${float(v):,.0f}" for side, v in inv.items()) if inv else ""
+        direction = str(sim.get("directional_regime") or sim.get("regime") or "neutral").title()
+        tier = sim.get("volatility_tier") or sim.get("plain_volatility") or "Moderate"
+        schedule = sim.get("volatility_schedule") or {}
+        prime = (schedule.get("prime_window") or {}).get("text")
+        bits = [f"{direction}.",
+                f"High ${float(hi):,.0f}" if hi is not None else "",
+                f"Low ${float(lo):,.0f}" if lo is not None else "",
+                f"Volatility: {tier}" if tier else "",
+                f"Prime hour: {prime}" if prime else ""]
+        return " · ".join(x for x in bits if x) + (f" · Limits: {inv_text}" if inv_text else "")
+
+    events: list[Event] = []
+    for horizon in ("4h", "1d", "1w", "1M"):
+        sim = qf_horizons.build_horizon(horizon, m, now_ms,
+                                        daily_plan=daily_plan if horizon == "1d" else None)
+        if not sim.get("available"):
+            continue
+        if horizon == "4h":
+            open_ms = now_ms - now_ms % (4 * HOUR_MS)
+            close_ms = open_ms + 4 * HOUR_MS
+            if in_window(open_ms):
+                schedule = sim.get("volatility_schedule") or {}
+                prime = (schedule.get("prime_window") or {}).get("text")
+                tier = sim.get("volatility_tier") or "Moderate"
+                headline = f"4-HOUR OUTLOOK · {outlook(sim)}"
+                if prime:
+                    headline += f"\nPrime hour: {prime}"
+                key = f"qf-horizon:4h:{open_ms}:open"
+                events.append(Event("qf_horizon_4h", key, headline, sim["origin"]))
+            if in_window(close_ms - 10 * 60_000):
+                key = f"qf-horizon:4h:{open_ms}:closed"
+                events.append(Event("qf_horizon_4h_review",
+                                    key, f"4-HOUR REVIEW · BTC check at {fmt_time(close_ms)}", m.spot.last))
+
+        elif horizon == "1d":
+            day_start = now_ms - now_ms % qf.DAY_MS
+            if in_window(day_start):
+                key = f"qf-horizon:1d:{day_start}:open"
+                events.append(Event("qf_horizon_1d", key,
+                                    f"1-DAY OUTLOOK · {outlook(sim)}", sim["origin"]))
+            for hour in (8, 12):
+                mid = day_start + hour * HOUR_MS
+                if in_window(mid):
+                    tier = sim.get("volatility_tier") or "Moderate"
+                    regime = str(sim.get("directional_regime") or sim.get("regime") or "Neutral").title()
+                    key = f"qf-horizon:1d:{day_start}:mid-{hour}"
+                    events.append(Event("qf_horizon_1d_update", key,
+                                        f"1-DAY UPDATE · {regime} outlook; Volatility: {tier}", sim["origin"]))
+                    break
+            if in_window(day_start + qf.DAY_MS - 5 * 60_000):
+                key = f"qf-horizon:1d:{day_start}:review"
+                events.append(Event("qf_horizon_1d_review", key,
+                                    f"1-DAY REVIEW · End of day at {fmt_time(day_start + qf.DAY_MS)}",
+                                    m.spot.last))
+
+        elif horizon == "1w":
+            epoch_monday = 4 * qf.DAY_MS
+            monday = now_ms - (now_ms - epoch_monday) % (7 * qf.DAY_MS)
+            sunday = monday + 7 * qf.DAY_MS - 5 * 60_000
+            if in_window(monday + 5 * 60_000):
+                schedule = sim.get("volatility_schedule") or {}
+                lines = "; ".join(schedule.get("plain") or [])
+                key = f"qf-horizon:1w:{monday}:open"
+                events.append(Event("qf_horizon_1w", key,
+                                    f"1-WEEK OUTLOOK · {outlook(sim)}\n{lines}", sim["origin"]))
+            if in_window(sunday):
+                key = f"qf-horizon:1w:{monday}:review"
+                events.append(Event("qf_horizon_1w_review", key,
+                                    f"1-WEEK REVIEW · Week closes at {fmt_time(sunday)}", m.spot.last))
+
+        elif horizon == "1M":
+            d = datetime.fromtimestamp(now_ms / 1000, timezone.utc)
+            month_open = int(datetime(d.year, d.month, 1, tzinfo=timezone.utc).timestamp() * 1000)
+            if d.month == 12:
+                next_month = datetime(d.year + 1, 1, 1, tzinfo=timezone.utc)
+            else:
+                next_month = datetime(d.year, d.month + 1, 1, tzinfo=timezone.utc)
+            month_last = int(next_month.timestamp() * 1000) - 5 * 60_000
+            if in_window(month_open + 10 * 60_000):
+                schedule = sim.get("volatility_schedule") or {}
+                lines = "; ".join(schedule.get("plain") or [])
+                guard = sim.get("sigma3_up"), sim.get("sigma3_dn")
+                guard_text = (f" ±3σ guardrails: ${float(guard[1]):,.0f}–${float(guard[0]):,.0f}"
+                              if guard[0] is not None and guard[1] is not None else "")
+                key = f"qf-horizon:1M:{month_open}:open"
+                events.append(Event("qf_horizon_1M", key,
+                                    f"1-MONTH OUTLOOK · {outlook(sim)}\n{lines}{guard_text}", sim["origin"]))
+            if in_window(month_last):
+                key = f"qf-horizon:1M:{month_open}:review"
+                events.append(Event("qf_horizon_1M_review", key,
+                                    f"1-MONTH REVIEW · Month closes at {fmt_time(month_last)}", m.spot.last))
+    return events
+
 def live_record(store, n: int = 10) -> dict:
     """The morning plans' live record over the last n scored days."""
     rows = [r for r in store.qf_plans(limit=200) if r["version"] == 0 and r.get("outcome")]
