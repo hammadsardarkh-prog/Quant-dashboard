@@ -110,7 +110,7 @@ def test_the_judges_get_the_same_cascade_the_desk_shows():
 def test_each_desk_has_a_bias_one_step_above_its_anchor():
     from core.agents.recon_profiles import PROFILES
     assert {k: p.cascade for k, p in PROFILES.items()} == {
-        "live": ("1d", "4h", ("15m", "1h")), "intraday": ("1w", "1d", ("1h", "4h")),
+        "live": ("1d", "4h", ("15m", "1h")), "intraday": ("1w", "1d", ("4h", "12h")),
         "weekly": ("1M", "1w", ("4h", "1d")), "monthly": ("3M", "1M", ("1d", "1w"))}
 
 

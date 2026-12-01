@@ -37,9 +37,10 @@ def test_state_carries_the_three_live_recon_timeframes_and_is_json_safe(market_a
     m, analyses = market_and_analyses
     state = lr.build_state(m, analyses)
     json.dumps(state)
-    # 1h and 4h are the Live and Intraday charts; no desk charts 15m, so its brief is built for the war room
-    assert set(state["categories"]) == {"15m", "live", "intraday"}
-    assert state["timeframes_read"] == {"15m": "15m", "live": "1h", "intraday": "4h"}
+    # 1h is the Live chart; no desk charts 15m or 4h (Intraday moved to 12h, 25 Nov), so their briefs are
+    # built for the war room
+    assert set(state["categories"]) == {"15m", "live", "4h"}
+    assert state["timeframes_read"] == {"15m": "15m", "live": "1h", "4h": "4h"}
     assert state["categories"]["15m"]["chart_tf"] == "15m" and state["categories"]["15m"]["direction"]
     assert state["spot"]["price"] and "macro_calendar" in state
     # his Section 5.3: the judges always get the anomaly-trap read by name, or the reason there is none
@@ -206,8 +207,8 @@ def test_weekly_state_reads_the_weekly_timeframes(market_and_analyses):
     json.dumps(st)
     assert set(st["smc"]) == set(st["liquidity"]) == {"4h", "1d", "1w"}
     assert set(st["liquidity"]["4h"]["open_interest"]) == {"4h", "1d", "1w"}
-    assert set(st["categories"]) == {"intraday", "weekly", "monthly"}, "the analyses drawn on 4h, 1d and 1w"
-    assert st["timeframes_read"] == {"intraday": "4h", "weekly": "1d", "monthly": "1w"}
+    assert set(st["categories"]) == {"4h", "weekly", "monthly"}, "the analyses drawn on 1d and 1w, plus a 4h brief"
+    assert st["timeframes_read"] == {"4h": "4h", "weekly": "1d", "monthly": "1w"}
     assert st["horizon"] == "seven days"
 
 
@@ -366,8 +367,9 @@ def test_each_war_room_reads_gamma_from_its_own_expiries(market_and_analyses):
     assert m.options.gamma_by_desk, "the fixture chain gives every desk a profile"
     for key in PROFILES:
         d = lr.build_state(m, analyses, profile=PROFILES[key])["derivatives"]
-        assert d["options"]["gamma"] == m.options.gamma_by_desk[key], key
-        assert d["matched_window"]["gamma"] == m.options.gamma_by_desk[key], key
+        own = dict(m.options.gamma_by_desk[key], source=m.options.source)   # gamma_for names the feed
+        assert d["options"]["gamma"] == own, key
+        assert d["matched_window"]["gamma"] == own, key
 
 
 @pytest.mark.parametrize("spot_key, band_key", [("price", "sigma1_dn"), ("last", "sigma1_down")])
@@ -482,7 +484,7 @@ def test_the_state_carries_the_cascade_reads_as_briefs_beside_the_three_timefram
     assert set(st["cascade_reads"]["briefs"]) == {"3d", "0.5w"}
     for tf, brief in st["cascade_reads"]["briefs"].items():
         assert brief.get("available", True) is not False, f"the fixture carries {tf} candles, so the brief must be real"
-    assert set(st["categories"]) == {"intraday", "weekly", "monthly"}, "the questions' three timeframes are untouched"
+    assert set(st["categories"]) == {"4h", "weekly", "monthly"}, "the questions' three timeframes are untouched"
     live = lr.build_state(m, analyses)
     assert live["cascade_reads"] == {"order": ["15m", "1h", "4h"], "briefs": {}}
     # a desk whose derived candles are missing is told so, not left guessing

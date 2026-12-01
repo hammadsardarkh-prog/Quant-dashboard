@@ -38,7 +38,7 @@ def test_the_rule_names_15m_and_1h_and_nothing_longer():
 def test_only_the_live_desk_sees_short_horizon_traps():
     seen = {k: traps.desk_timeframes(k, p.timeframes) for k, p in PROFILES.items()}
     assert seen["live"] == ("15m", "1h", "4h"), "Live keeps all three"
-    assert seen["intraday"] == ("4h", "1d"), "Intraday reads the 1h candle but does not trade 1h traps"
+    assert seen["intraday"] == ("4h", "12h", "1d"), "Intraday reads the 1h candle but does not trade 1h traps"
     assert seen["weekly"] == ("4h", "1d", "1w") and seen["monthly"] == ("1d", "1w", "1M")
     rows = [row(id=1, timeframe="15m"), row(id=2, timeframe="1h"), row(id=3, timeframe="4h")]
     assert [r["id"] for r in traps.visible_to(rows, "live")] == [1, 2, 3]

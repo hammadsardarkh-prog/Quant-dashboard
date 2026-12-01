@@ -173,8 +173,8 @@ def test_a_desk_reads_its_own_gamma_and_falls_back_to_the_30_day_one():
     from core.indicators.desk_derivs import gamma_for
     own, old = {"regime": "negative", "available": True}, {"regime": "positive", "available": True}
     m = NS(options=NS(available=True, gamma=old, gamma_by_desk={"weekly": own}))
-    assert gamma_for("weekly", m) is own
-    assert gamma_for("live", m) is old and gamma_for(None, m) is old
+    assert gamma_for("weekly", m) == own          # a copy: gamma_for may add the feed's source
+    assert gamma_for("live", m) == old and gamma_for(None, m) == old
     assert gamma_for("weekly", NS(options=NS(available=False))) is None
 
 
