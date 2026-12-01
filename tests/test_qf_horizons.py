@@ -200,7 +200,7 @@ def test_exact_projected_candle_resolution_and_ohlc():
                 window_open + (index + 1) * interval,
                 qf_horizons.window_bounds(horizon, 1_700_100_000_000)[1])
             assert abs(candle_row["close"] - candle_row["open"]) >= (
-                0.25 * (candle_row["high"] - candle_row["low"]) - 0.02)
+                0.25 * (candle_row["high"] - candle_row["low"]) - 1e-9)
             assert candle_row["high"] > max(candle_row["open"], candle_row["close"])
             assert candle_row["low"] < min(candle_row["open"], candle_row["close"])
         assert candles[0]["open"] == round(sim["origin"], 2)
@@ -217,7 +217,7 @@ def test_exact_projected_candle_resolution_and_ohlc():
             month_open + (index + 1) * qf_horizons.HORIZONS["1M"].projected_candle_ms,
             month_close)
         assert abs(candle["close"] - candle["open"]) >= (
-            0.25 * (candle["high"] - candle["low"]) - 0.02)
+            0.25 * (candle["high"] - candle["low"]) - 1e-9)
     assert " · " in month["path_sequence"]["first_target"]["time_pkt"]
 
 
@@ -270,6 +270,60 @@ def test_horizon_sequence_chart_overlays_and_correlation():
         assert payload["projected_close"]["price"] == payload["projected_candles"][-1]["close"]
         expected_sr = "1d" if horizon in ("4h", "1d") else horizon
         assert payload["structural_zones"]["timeframe"] == expected_sr
+
+
+def test_horizon_chart_payload_keeps_projected_candles_future_only():
+    from ui.charts import build_qf_projected_candles_chart_html
+
+    m = _market()
+    now = 1_700_100_000_000
+    sim = qf_horizons.build_horizon("4h", m, now)
+    payload = qf_horizon_chart_payload(sim, m.spot.frames["1h"], now_ms=now)
+    last_closed_ms = max(int(candle["time"]) * 1000 + HOUR
+                         for candle in payload["candles"])
+
+    assert all(int(candle["time"]) * 1000 + HOUR <= now for candle in payload["candles"])
+    assert all(int(candle["time"]) * 1000 > max(now, last_closed_ms)
+               for candle in payload["projectedCandles"])
+    assert '"projectedOnly":true' in build_qf_projected_candles_chart_html(
+        sim, m.spot.frames["1h"], now_ms=now)
+    assert not payload["projectedOnly"]
+
+
+def test_store_creates_qf_logbooks_and_marks_daily_plan_graded():
+    from core.store import Store
+
+    store = Store(":memory:")
+    tables = {row["name"] for row in store._conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    assert {"qf_plans", "qf_horizon_plans", "qf_selfaudit"}.issubset(tables)
+    assert "target_hit_ms" in {row["name"] for row in store._conn.execute(
+        "PRAGMA table_info(qf_horizon_plans)").fetchall()}
+
+    plan_id = store.put_qf_plan({"day_ms": 1, "version": 0, "created_ms": 2,
+                                 "end_ms": 3, "regime": "neutral", "available": True})
+    assert store.score_qf_plan(plan_id, {"scored": True}, 4)
+    assert store.qf_plans(day_ms=1)[0]["status"] == "GRADED"
+    store.close()
+
+
+def test_persist_and_grade_closes_due_daily_rows(monkeypatch):
+    from core import qf_selfaudit, quant_forecast
+    from core.store import Store
+
+    store = Store(":memory:")
+    plan = _daily_plan()
+    plan_id = store.put_qf_plan(plan)
+    now = plan["end_ms"] + HOUR
+    monkeypatch.setattr(quant_forecast, "score_plan",
+                        lambda _plan, _frame, _until: {"scored": False, "reason": "missing bars"})
+    monkeypatch.setattr(qf_horizons, "build_horizon_bundle", lambda *args, **kwargs: {})
+
+    result = qf_selfaudit.persist_and_grade(store, _market(), now)
+
+    assert result["daily_graded"] == [plan_id]
+    assert store.qf_plans(day_ms=plan["day_ms"])[0]["status"] == "GRADED"
+    store.close()
 
 
 def test_all_horizon_payloads_are_json_safe_and_breakdowns_complete():
@@ -434,3 +488,137 @@ def test_horizon_self_audit_grades_closed_window():
     for key in ("direction_hit", "invalidation_held", "high_hit", "low_hit",
                 "volatility_tier_hit"):
         assert isinstance(outcome[key], bool)
+
+
+def test_horizon_grade_excludes_precreation_bars_and_uses_daily_monthly_candles():
+    from core.qf_selfaudit import grade_horizon_forecast
+
+    def frame(times, highs):
+        return pd.DataFrame({"timestamp": times, "open": [100.0] * len(times),
+                             "high": highs, "low": [90.0] * len(times),
+                             "close": [100.0] * len(times)})
+
+    hourly = frame([0, HOUR, 2 * HOUR, 3 * HOUR, 4 * HOUR, 5 * HOUR],
+                   [900.0, 800.0, 110.0, 120.0, 130.0, 9_999.0])
+    payload = {"created_ms": 2 * HOUR, "origin": 100.0, "regime": "neutral",
+               "projected_high": {"price": 130.0}, "projected_low": {"price": 90.0},
+               "invalidation": {"below": 80.0}}
+    outcome = grade_horizon_forecast({"horizon": "4h", "window_open_ms": 0,
+                                      "window_close_ms": 5 * HOUR, "created_ms": 2 * HOUR,
+                                      "payload": payload}, {"1h": hourly})
+    assert outcome["high"] == 130.0
+    assert outcome["actual_start_ms"] == 2 * HOUR
+    assert outcome["actual_end_ms"] == 5 * HOUR
+
+    daily_times = [i * DAY for i in range(7)]
+    daily = frame(daily_times, [900.0, 800.0, 110.0, 120.0, 130.0, 9_999.0, 8_888.0])
+    weekly = frame([0, 7 * DAY], [50_000.0, 60_000.0])
+    month_payload = {**payload, "created_ms": 2 * DAY}
+    month = grade_horizon_forecast({"horizon": "1M", "window_open_ms": 0,
+                                    "window_close_ms": 5 * DAY, "created_ms": 2 * DAY,
+                                    "payload": month_payload}, {"1d": daily, "1w": weekly})
+    assert month["high"] == 130.0
+    assert month["actual_start_ms"] == 2 * DAY
+    assert month["actual_end_ms"] == 5 * DAY
+
+
+def test_horizon_target_hit_status_is_permanent_after_pullback():
+    from core import qf_selfaudit
+    from core.store import Store
+
+    m = _market()
+    now = 1_700_100_000_000
+    open_ms, close_ms = qf_horizons.window_bounds("4h", now)
+    m.spot.frames["1h"] = pd.DataFrame({
+        "timestamp": [open_ms, open_ms + HOUR, open_ms + 2 * HOUR],
+        "open": [99.5, 100.0, 101.0], "high": [100.5, 102.0, 100.5],
+        "low": [99.0, 99.5, 99.5], "close": [100.0, 101.0, 100.0],
+    })
+    payload = {"available": True, "horizon": "4h", "created_ms": open_ms,
+               "origin": 100.0, "projected_high": {"price": 101.0},
+               "projected_low": {"price": 90.0}, "invalidation": {"below": 1.0}}
+    store = Store(":memory:")
+    store.put_qf_horizon_plan("4h", open_ms, close_ms, open_ms, 0, payload)
+    m.spot.last = 100.5
+
+    row, invalidated = qf_selfaudit.monitor_horizon_plan(store, m, "4h", open_ms + 3 * HOUR)
+    assert invalidated is None and row["status"] == "TARGET HIT"
+    target_hit_ms = row["target_hit_ms"]
+    assert target_hit_ms == open_ms + 2 * HOUR
+    m.spot.last = 100.0
+    row, _ = qf_selfaudit.monitor_horizon_plan(store, m, "4h", open_ms + 3 * HOUR)
+    assert row["status"] == "TARGET HIT" and row["target_hit_ms"] == target_hit_ms
+    stored = store.qf_horizon_plan("4h", open_ms)
+    assert stored["status"] == "TARGET HIT" and stored["target_hit_ms"] == target_hit_ms
+    store.close()
+
+
+def test_range_projected_close_is_interior_to_projected_extremes(monkeypatch):
+    plan = _daily_plan()
+    plan["regime"] = "neutral"
+    monkeypatch.setattr(
+        qf_horizons, "_projected_candle_close",
+        lambda *_args, **_kwargs: plan["projected_high"]["price"])
+
+    sim = qf_horizons.build_horizon("1d", _market(), plan["created_ms"], plan)
+
+    projected_close = sim["projected_close"]["price"]
+    assert projected_close == sim["projected_candles"][-1]["close"]
+    assert sim["projected_low"]["price"] < projected_close < sim["projected_high"]["price"]
+    assert projected_close not in (sim["projected_low"]["price"], sim["projected_high"]["price"])
+
+
+def test_horizon_grade_persists_scorecard_metrics_and_sequence(monkeypatch):
+    from core import qf_selfaudit
+    from core.store import Store
+
+    open_ms, close_ms = HOUR, 5 * HOUR
+    frame = pd.DataFrame({
+        "timestamp": [open_ms, 2 * HOUR, 3 * HOUR, 4 * HOUR],
+        "open": [100.0, 100.0, 102.0, 99.0],
+        "high": [104.0, 106.0, 103.0, 103.0],
+        "low": [99.0, 98.0, 94.0, 99.0],
+        "close": [100.0, 102.0, 99.0, 101.0],
+    })
+    payload = {
+        "available": True, "horizon": "4h", "created_ms": open_ms,
+        "origin": 100.0, "directional_regime": "neutral", "volatility_tier": "Low",
+        "projected_high": {"price": 105.0}, "projected_low": {"price": 95.0},
+        "projected_close": {"price": 102.0}, "range_68": [96.0, 104.0],
+        "invalidation": {"below": 90.0, "above": 110.0},
+        "path_sequence": {
+            "first_target": {"name": "projected_high", "price": 105.0},
+            "second_target": {"name": "projected_low", "price": 95.0},
+        },
+    }
+    store = Store(":memory:")
+    store.put_qf_horizon_plan("4h", open_ms, close_ms, open_ms, 0, payload)
+    m = _market()
+    m.spot.frames["1h"] = frame
+    monkeypatch.setattr(qf_selfaudit, "record_audit_lesson", lambda **_kwargs: None)
+    monkeypatch.setattr(qf_horizons, "build_horizon_bundle", lambda *_args, **_kwargs: {})
+
+    result = qf_selfaudit.persist_and_grade(store, m, close_ms + 1)
+
+    assert result["graded"]
+    row = store.qf_selfaudits(horizon="4h")[0]
+    outcome = row["outcome"]
+    expected = {
+        "direction_hit", "high_hit_0_5pct", "low_hit_0_5pct",
+        "high_error_usd", "high_error_pct", "low_error_usd", "low_error_pct",
+        "close_error_usd", "close_error_pct", "sequence_hit",
+        "volatility_tier_hit", "target_hit_ms", "lesson",
+    }
+    assert expected.issubset(outcome)
+    assert outcome["direction_hit"] is True
+    assert outcome["high_hit_0_5pct"] is True and outcome["low_hit_0_5pct"] is True
+    assert outcome["high_error_usd"] == 1.0 and outcome["low_error_usd"] == -1.0
+    assert outcome["close_error_usd"] == -1.0 and outcome["close_error_pct"] < 0
+    assert outcome["sequence_hit"] is True
+    assert outcome["first_target_touch_ms"] < outcome["second_target_touch_ms"]
+    assert outcome["target_hit_ms"] is not None
+    assert row["lesson"] == outcome["lesson"]
+    graded = store.qf_horizon_plan("4h", open_ms)
+    assert graded["status"] == "TARGET HIT"
+    assert graded["target_hit_ms"] == outcome["target_hit_ms"]
+    store.close()

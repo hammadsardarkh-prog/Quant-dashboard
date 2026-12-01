@@ -1449,7 +1449,7 @@ if screen == "macro":
 
 # ---------- Quant Forecast: the day's computed plan, made and audited by the pass above ----------
 if screen == "qf":
-    from core import qf_alerts, qf_horizons
+    from core import qf_alerts, qf_horizons, qf_selfaudit
     from ui.charts import (render_qf_chart, render_qf_horizon_chart,
                            render_qf_projected_candles_chart)
     panels.render(panels.engine_hero_html(
@@ -1466,6 +1466,14 @@ if screen == "qf":
     ) or "1-Day (24h)"
     _qf_horizon = {"4-Hour": "4h", "1-Day (24h)": "1d", "1-Week": "1w", "1-Month": "1M"}[_qf_horizon_label]
 
+    _qf_daily_rows = store.qf_plans(qf_alerts.qf.day_start(now_ms))
+    _qf_daily_active = next((row for row in reversed(_qf_daily_rows)
+                             if row.get("status") == "active"), None)
+    _qf_daily_context = _qf_daily_active.get("payload") if _qf_daily_active else None
+    try:
+        qf_selfaudit.persist_and_grade(store, m, now_ms, _qf_daily_context)
+    except Exception as _e:  # noqa: BLE001 - keep the forecast visible and surface the refresh failure
+        st.warning(f"Quant Forecast grading could not refresh ({type(_e).__name__}): {_e}")
     _qf_daily_rows = store.qf_plans(qf_alerts.qf.day_start(now_ms))
     _qf_daily_active = next((row for row in reversed(_qf_daily_rows)
                              if row.get("status") == "active"), None)

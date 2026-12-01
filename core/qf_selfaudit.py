@@ -85,6 +85,16 @@ def record_audit_lesson(
     return entry
 
 
+def _persist_qf_grade(store, *, source: str, horizon: str, window_open_ms: int,
+                      version: int, created_ms: int, outcome: dict, lesson: str,
+                      hit: bool, memory_path: Path | None = None) -> None:
+    inserted = (store.put_qf_selfaudit(source, horizon, window_open_ms, version,
+                                       created_ms, outcome, lesson)
+                if store is not None else True)
+    if inserted:
+        record_audit_lesson(summary=lesson, root_cause=lesson, hit=hit, path=memory_path)
+
+
 def calibration_text(plan: dict) -> str:
     """What the plan did to its multipliers, for the card: the sigma scale it was built with."""
     c = plan.get("calibration") or {}
@@ -94,7 +104,8 @@ def calibration_text(plan: dict) -> str:
             f"{c['ratio']:.2f}x the range the model expected, bounded {c['bounds'][0]}-{c['bounds'][1]})")
 
 
-def self_audit(row: dict, persist: bool = False, memory_path: Path | None = None) -> dict | None:
+def self_audit(row: dict, persist: bool = True, memory_path: Path | None = None,
+               store=None) -> dict | None:
     """The audit of one scored morning plan, or None when both levels landed inside tolerance or the day
     was not scored."""
     plan, o = row.get("payload") or {}, row.get("outcome") or {}
@@ -109,6 +120,15 @@ def self_audit(row: dict, persist: bool = False, memory_path: Path | None = None
         misses.append(("low", pl, float(o["low"]), (float(o["low"]) - pl) / pl * 100.0, o["low"] < pl,
                        plan["projected_low"]["t_ms"], o.get("low_ms")))
     if not misses:
+        if persist:
+            lesson = "The projected high and low both landed within tolerance."
+            _persist_qf_grade(
+                store, source="qf_plan", horizon="1d",
+                window_open_ms=int(plan.get("day_ms") or row.get("day_ms") or 0),
+                version=int(plan.get("version") or row.get("version") or 0),
+                created_ms=int(plan.get("created_ms") or row.get("created_ms") or 0),
+                outcome={"scored": True, **o}, lesson=lesson, hit=True,
+                memory_path=memory_path)
         return None
     side, projected, actual, pct, beyond, due_ms, at_ms = max(misses, key=lambda m: abs(m[3]))
     exp_range, act_range = ph - pl, float(o["high"]) - float(o["low"])
@@ -142,56 +162,116 @@ def self_audit(row: dict, persist: bool = False, memory_path: Path | None = None
 
     note = (f"🔍 SELF-AUDIT REPORT: {side.capitalize()} projection missed by {abs(pct):.1f}%. "
             f"Root cause: {root}. System multipliers: {calibration_text(plan)}.")
+    audit = {"day_ms": plan.get("day_ms"), "side": side, "missed_pct": round(abs(pct), 2),
+             "projected": projected, "actual": actual, "beyond": beyond,
+             "range_ratio": None if ratio is None else round(ratio, 2),
+             "root_cause": root, "calibration": calibration_text(plan), "note": note}
     if persist:
-        record_audit_lesson(
-            summary=note,
-            root_cause=root,
-            hit=False,
-            misleading_clues=misleading,
-            path=memory_path,
-        )
-    return {"day_ms": plan.get("day_ms"), "side": side, "missed_pct": round(abs(pct), 2), "projected": projected,
-            "actual": actual, "beyond": beyond, "range_ratio": None if ratio is None else round(ratio, 2),
-            "root_cause": root, "calibration": calibration_text(plan),
-            "note": note}
+        inserted = (store.put_qf_selfaudit(
+            "qf_plan", "1d", int(plan.get("day_ms") or row.get("day_ms") or 0),
+            int(plan.get("version") or row.get("version") or 0),
+            int(plan.get("created_ms") or row.get("created_ms") or 0),
+            {"scored": True, **o, "audit": audit}, note) if store is not None else True)
+        if inserted:
+            record_audit_lesson(summary=note, root_cause=root, hit=False,
+                                misleading_clues=misleading, path=memory_path)
+    return audit
 
 
 def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     """Grade one closed 4h/1d/1w/1M horizon forecast against actual spot candles."""
     payload = row.get("payload") or {}
     horizon = str(row.get("horizon") or payload.get("horizon") or "")
-    tf = {"4h": "1h", "1d": "4h", "1w": "1d", "1M": "1w"}[horizon]
+    tf = {"4h": "1h", "1d": "4h", "1w": "1d", "1M": "1d"}[horizon]
     df = frames.get(tf)
     if df is None or df.empty:
         return None
-    start = int(row.get("window_open_ms") or payload.get("window_open_ms") or 0)
+    window_open = int(row.get("window_open_ms") or payload.get("window_open_ms") or 0)
+    created = int(row.get("created_ms") or payload.get("created_ms") or window_open)
+    start = max(window_open, created)
     close = int(row.get("window_close_ms") or payload.get("window_close_ms") or 0)
     if not start or not close:
         return None
     bar_ms = {"1h": 3_600_000, "4h": 14_400_000,
-              "1d": 86_400_000, "1w": 604_800_000}[tf]
+              "1d": 86_400_000}[tf]
     candle_start = df["timestamp"].astype("int64")
-    actual = df[(candle_start < close) & (candle_start + bar_ms > start)]
+    actual = df[(candle_start >= start) & (candle_start + bar_ms <= close)].sort_values("timestamp")
     if actual.empty:
         return None
     hi = float(actual["high"].astype(float).max())
     lo = float(actual["low"].astype(float).min())
     end = float(actual["close"].astype(float).iloc[-1])
     origin = float(payload.get("origin") or actual["close"].astype(float).iloc[0])
-    projected_hi = float((payload.get("projected_high") or {}).get("price") or origin)
-    projected_lo = float((payload.get("projected_low") or {}).get("price") or origin)
+    high_level = payload.get("projected_high") or {}
+    low_level = payload.get("projected_low") or {}
+    projected_hi = float(high_level.get("price", origin) if isinstance(high_level, dict) else high_level)
+    projected_lo = float(low_level.get("price", origin) if isinstance(low_level, dict) else low_level)
+    close_level = payload.get("projected_close")
+    projected_close = (float(close_level.get("price")) if isinstance(close_level, dict)
+                       and close_level.get("price") is not None
+                       else float(close_level) if close_level is not None else None)
     inv = payload.get("invalidation") or {}
     invalidation_held = True
     if inv.get("below") is not None:
         invalidation_held &= lo >= float(inv["below"])
     if inv.get("above") is not None:
         invalidation_held &= hi <= float(inv["above"])
-    directional = "bullish" if end > origin else "bearish" if end < origin else "neutral"
     predicted = str(payload.get("directional_regime") or payload.get("regime") or "neutral").lower()
-    direction_hit = directional == predicted if predicted in ("bullish", "bearish") else invalidation_held
-    tolerance = max((projected_hi - projected_lo) * 0.25, origin * 0.002)
-    high_hit = abs(hi - projected_hi) <= tolerance
-    low_hit = abs(lo - projected_lo) <= tolerance
+    range68 = payload.get("range_68") or ()
+    range_width = (max(0.0, float(range68[1]) - float(range68[0]))
+                   if isinstance(range68, (list, tuple)) and len(range68) >= 2 else 0.0)
+    actual_in_range = (projected_lo <= end <= projected_hi
+                       or (range_width > 0 and abs(end - origin) <= 0.5 * range_width))
+    actual_direction = ("RANGE" if actual_in_range else
+                        "BULLISH" if end > origin else "BEARISH")
+    if predicted in ("neutral", "range", "range-bound", "sideways"):
+        direction_hit = actual_in_range
+        predicted_direction = "RANGE"
+    else:
+        predicted_direction = predicted.upper()
+        direction_hit = actual_direction == predicted_direction
+    high_hit_0_5pct = hi >= projected_hi * 0.995
+    low_hit_0_5pct = lo <= projected_lo * 1.005
+
+    def error(actual_value: float, projected_value: float | None) -> tuple[float | None, float | None]:
+        if projected_value is None or projected_value == 0:
+            return None, None
+        delta = actual_value - projected_value
+        return round(delta, 2), round(delta / projected_value * 100.0, 4)
+
+    high_error_usd, high_error_pct = error(hi, projected_hi)
+    low_error_usd, low_error_pct = error(lo, projected_lo)
+    close_error_usd, close_error_pct = error(end, projected_close)
+
+    def target_touch_ms(target: dict) -> int | None:
+        if not isinstance(target, dict) or target.get("price") is None:
+            return None
+        target_price = float(target["price"])
+        name = str(target.get("name") or target.get("side") or "").lower()
+        is_high = ("high" in name or name in ("up", "upper", "bullish")
+                   or (not name and target_price >= origin))
+        touched = (actual["high"].astype(float) >= target_price if is_high
+                   else actual["low"].astype(float) <= target_price)
+        matches = actual.loc[touched]
+        if matches.empty:
+            return None
+        return int(matches["timestamp"].astype("int64").iloc[0]) + bar_ms
+
+    sequence = payload.get("path_sequence") or {}
+    first_target = sequence.get("first_target") or payload.get("first_target") or {}
+    second_target = sequence.get("second_target") or payload.get("second_target") or {}
+    first_target_touch_ms = target_touch_ms(first_target)
+    second_target_touch_ms = target_touch_ms(second_target)
+    sequence_evaluated = (first_target_touch_ms is not None and second_target_touch_ms is not None
+                          and first_target_touch_ms != second_target_touch_ms)
+    sequence_hit = bool(sequence_evaluated and first_target_touch_ms < second_target_touch_ms)
+
+    target_hits = actual[
+        (actual["high"].astype(float) >= projected_hi)
+        | (actual["low"].astype(float) <= projected_lo)
+    ]
+    target_hit_ms = (int(target_hits["timestamp"].astype("int64").iloc[0]) + bar_ms
+                     if not target_hits.empty else None)
     closes = actual["close"].astype(float).to_numpy()
     if len(closes) > 1:
         returns = np.diff(np.log(closes))
@@ -212,11 +292,46 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     predicted_tier = str(payload.get("volatility_tier") or "Moderate")
     actual_tier = tier(annualized)
     tier_hit = actual_tier == predicted_tier
+    issues = []
+    if not direction_hit:
+        issues.append(f"close did not match the predicted {predicted_direction.lower()} bias")
+    if not high_hit_0_5pct:
+        issues.append(f"high missed by {abs(high_error_pct):.2f}%")
+    if not low_hit_0_5pct:
+        issues.append(f"low missed by {abs(low_error_pct):.2f}%")
+    if close_error_pct is not None and abs(close_error_pct) > 0.5:
+        issues.append(f"close error was {abs(close_error_pct):.2f}%")
+    if not invalidation_held:
+        issues.append("price breached invalidation")
+    if sequence_evaluated and not sequence_hit:
+        issues.append("targets were touched out of order")
+    elif not sequence_evaluated:
+        issues.append("target sequence was not fully observed")
+    if not tier_hit:
+        issues.append(f"realized volatility was {actual_tier}, not {predicted_tier}")
+    lesson = (f"{horizon} forecast matched direction, levels, close, sequence and volatility."
+              if not issues else f"{horizon} forecast: " + "; ".join(issues) + ".")
     outcome = {
         "direction_hit": bool(direction_hit),
+        "predicted_direction": predicted_direction,
+        "actual_direction": actual_direction,
         "invalidation_held": bool(invalidation_held),
-        "high_hit": bool(high_hit),
-        "low_hit": bool(low_hit),
+        "high_hit": bool(high_hit_0_5pct),
+        "low_hit": bool(low_hit_0_5pct),
+        "high_hit_0_5pct": bool(high_hit_0_5pct),
+        "low_hit_0_5pct": bool(low_hit_0_5pct),
+        "high_error_usd": high_error_usd,
+        "high_error_pct": high_error_pct,
+        "low_error_usd": low_error_usd,
+        "low_error_pct": low_error_pct,
+        "close_error_usd": close_error_usd,
+        "close_error_pct": close_error_pct,
+        "projected_close": projected_close,
+        "sequence_hit": sequence_hit,
+        "sequence_evaluated": bool(sequence_evaluated),
+        "first_target_touch_ms": first_target_touch_ms,
+        "second_target_touch_ms": second_target_touch_ms,
+        "target_hit_ms": target_hit_ms,
         "volatility_tier_hit": bool(tier_hit),
         "predicted_volatility_tier": predicted_tier,
         "actual_volatility_tier": actual_tier,
@@ -225,12 +340,10 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         "close": round(end, 2),
         "projected_high": round(projected_hi, 2),
         "projected_low": round(projected_lo, 2),
-        "mistake": None if direction_hit and invalidation_held and high_hit and low_hit and tier_hit
-                   else ("Projection missed the actual high or low."
-                         if not high_hit or not low_hit
-                         else "Actual volatility tier differed from the forecast."
-                         if not tier_hit
-                         else "Direction or invalidation missed."),
+        "actual_start_ms": int(actual["timestamp"].astype("int64").iloc[0]),
+        "actual_end_ms": int(actual["timestamp"].astype("int64").iloc[-1]) + bar_ms,
+        "lesson": lesson,
+        "mistake": None if not issues else lesson,
     }
     return outcome
 
@@ -238,17 +351,19 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
 def horizon_audit(store, horizon: str, frames: dict) -> dict:
     """Latest closed-window summary and plain mistake review for one horizon."""
     rows = store.qf_horizon_plans(horizon=horizon, limit=50)
-    scored = [row for row in rows if row.get("outcome")]
+    scored = [row for row in rows if row.get("scored_ms") is not None and row.get("outcome")]
+    logbook = store.qf_selfaudits(horizon=horizon, limit=10)
     if not scored:
         return {"horizon": horizon, "windows": 0, "direction_hit": 0,
                 "invalidation_held": 0, "high_hit": 0, "low_hit": 0,
-                "latest": None, "mistake": "No closed-window result yet."}
+                "latest": None, "mistake": "No closed-window result yet.", "logbook": logbook}
     keys = ("direction_hit", "invalidation_held", "high_hit", "low_hit", "volatility_tier_hit")
     out = {"horizon": horizon, "windows": len(scored)}
     out.update({key: sum(1 for row in scored if row["outcome"].get(key)) for key in keys})
     latest = scored[0]["outcome"]
     out["latest"] = latest
     out["mistake"] = latest.get("mistake") or "No mistake: direction, limits and projected levels held."
+    out["logbook"] = logbook
     return out
 
 
@@ -288,8 +403,32 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
         return None, None
     if store is None:
         return row, None
+    if int(row.get("window_close_ms") or 0) <= int(now_ms):
+        return row, None
     payload = row.get("payload") or {}
+    if str(row.get("status") or "").upper() in ("INVALIDATED", "CLOSED", "GRADED"):
+        return row, None
     price = getattr(getattr(m, "spot", None), "last", None)
+    if not row.get("target_hit_ms"):
+        candle_tf = {"4h": "1h", "1d": "4h", "1w": "1d", "1M": "1d"}[horizon]
+        candle_ms = {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}[candle_tf]
+        candles = (getattr(getattr(m, "spot", None), "frames", None) or {}).get(candle_tf)
+        if candles is not None and not candles.empty:
+            ts = candles["timestamp"].astype("int64")
+            created = max(int(row["window_open_ms"]), int(row.get("created_ms") or row["window_open_ms"]))
+            observed = candles[(ts >= created) & (ts < min(int(now_ms), int(row["window_close_ms"])))]
+            high = (payload.get("projected_high") or {}).get("price")
+            low = (payload.get("projected_low") or {}).get("price")
+            hit_rows = observed[
+                ((observed["high"].astype(float) >= float(high)) if high is not None else False)
+                | ((observed["low"].astype(float) <= float(low)) if low is not None else False)
+            ]
+            if not hit_rows.empty:
+                hit_ms = min(int(hit_rows["timestamp"].astype("int64").iloc[0]) + candle_ms,
+                             int(now_ms), int(row["window_close_ms"]))
+                store.update_qf_horizon_plan(row["id"], "TARGET HIT", hit_ms,
+                                             target_hit_ms=hit_ms)
+                row["status"], row["target_hit_ms"] = "TARGET HIT", hit_ms
     if price is None:
         return row, None
     price = float(price)
@@ -328,13 +467,16 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
             return updated or row, "INVALIDATED"
         return row, "INVALIDATED"
 
+    if row.get("target_hit_ms") or row.get("status") == "TARGET HIT":
+        return row, None
     high = (payload.get("projected_high") or {}).get("price")
     low = (payload.get("projected_low") or {}).get("price")
-    status = "TARGET HIT" if (high is not None and price >= float(high)) or (
-        low is not None and price <= float(low)) else "ON-TRACK"
-    if status != row.get("status"):
-        store.update_qf_horizon_plan(row["id"], status, now_ms)
-        row["status"] = status
+    if (high is not None and price >= float(high)) or (low is not None and price <= float(low)):
+        store.update_qf_horizon_plan(row["id"], "TARGET HIT", now_ms, target_hit_ms=now_ms)
+        row["status"], row["target_hit_ms"] = "TARGET HIT", now_ms
+    elif row.get("status") != "ON-TRACK":
+        store.update_qf_horizon_plan(row["id"], "ON-TRACK", now_ms)
+        row["status"] = "ON-TRACK"
     return row, None
 
 
@@ -342,6 +484,15 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
     """Create pinned horizon plans once per window, then grade completed windows."""
     persisted = []
     from core import qf_horizons
+    from core import quant_forecast as qf
+    frames = getattr(getattr(m, "spot", None), "frames", {}) or {}
+    daily_graded = []
+    for row in store.qf_due(now_ms):
+        outcome = qf.score_plan(row["payload"], frames.get("1h"), row.get("closed_ms"))
+        if outcome is not None and store.score_qf_plan(row["id"], outcome, now_ms):
+            daily_graded.append(row["id"])
+            if outcome.get("scored"):
+                self_audit({**row, "outcome": outcome}, store=store)
     order = ("1M", "1w", "1d", "4h")
     existing = {}
     missing = []
@@ -361,13 +512,28 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
                                   prebuilt_payload=bundle.get(horizon))
         if row is not None and row.get("version") == 0:
             persisted.append(row["id"])
+        if row is not None and int(row.get("window_close_ms") or 0) > int(now_ms):
+            monitor_horizon_plan(store, m, horizon, now_ms, daily_plan)
     graded = []
     for row in store.qf_horizon_plan_due(now_ms):
-        outcome = grade_horizon_forecast(row, getattr(getattr(m, "spot", None), "frames", {}) or {})
+        outcome = grade_horizon_forecast(row, frames)
         if outcome is not None:
-            store.update_qf_horizon_plan(row["id"], "CLOSED", now_ms, outcome, score=True)
+            status = str(row.get("status") or "").upper()
+            final_status = ("INVALIDATED" if status == "INVALIDATED" else
+                            "TARGET HIT" if status == "TARGET HIT" or outcome.get("target_hit_ms")
+                            else "CLOSED")
+            store.update_qf_horizon_plan(row["id"], final_status, now_ms, outcome, score=True,
+                                         target_hit_ms=outcome.get("target_hit_ms"))
             graded.append(row["id"])
-    return {"persisted": persisted, "graded": graded}
+            lesson = outcome.get("lesson") or outcome.get("mistake") or \
+                "The forecast matched direction, levels, close, sequence and volatility."
+            inserted = store.put_qf_selfaudit(
+                "horizon", str(row.get("horizon") or ""), int(row.get("window_open_ms") or 0),
+                int(row.get("version") or 0), int(row.get("created_ms") or now_ms), outcome, lesson)
+            if inserted:
+                record_audit_lesson(summary=lesson, root_cause=lesson,
+                                    hit=outcome.get("mistake") is None)
+    return {"persisted": persisted, "graded": graded, "daily_graded": daily_graded}
 
 
 def latest(store, now_ms: int) -> dict | None:
@@ -375,5 +541,5 @@ def latest(store, now_ms: int) -> dict | None:
     since = int(now_ms) - LOOKBACK_DAYS * 86_400_000
     for row in store.qf_plans(limit=20):
         if row.get("version") == 0 and row.get("outcome") and int(row.get("day_ms") or 0) >= since:
-            return self_audit(row)
+            return self_audit(row, persist=hasattr(store, "put_qf_selfaudit"), store=store)
     return None

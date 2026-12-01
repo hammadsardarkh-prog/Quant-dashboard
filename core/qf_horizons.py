@@ -535,6 +535,43 @@ def _market_structure(origin: float, close: float, range68: list[float] | tuple[
     return "TRENDING (BULLISH)" if drift > 0 else "TRENDING (BEARISH)"
 
 
+def _finalize_projected_close(sim: dict, mean_revert_range: bool = True) -> dict | None:
+    candles = sim.get("projected_candles") or []
+    if not candles:
+        return None
+    last = candles[-1]
+    close = float(last.get("close") or sim.get("origin") or 0.0)
+    high = (sim.get("projected_high") or {}).get("price")
+    low = (sim.get("projected_low") or {}).get("price")
+    regime = str(sim.get("directional_regime") or sim.get("regime") or "neutral").lower()
+    range_mode = regime in ("neutral", "range", "range-bound")
+    if high is not None and low is not None and float(high) > float(low):
+        high, low = float(high), float(low)
+        width = high - low
+        if range_mode and mean_revert_range:
+            midpoint = (high + low) / 2.0
+            close += 0.25 * (midpoint - close)
+        margin = min(0.01, width * 0.25)
+        close = min(max(close, low + margin), high - margin)
+        rounded = round(close, 2)
+        close = rounded if low < rounded < high else (low + high) / 2.0
+
+    candle_open = float(last.get("open") or close)
+    candle_high = max(float(last.get("high") or close), candle_open, close)
+    candle_low = min(float(last.get("low") or close), candle_open, close)
+    last.update({
+        "close": close,
+        "high": candle_high,
+        "low": candle_low,
+        "bullish": close >= candle_open,
+        "formation": _candle_formation(candle_open, candle_high, candle_low, close),
+        "projected_close_label": f"Close ~${close:,.0f}",
+    })
+    projected_close = {"price": close, "t_ms": int(last.get("timestamp_ms") or 0)}
+    sim["projected_close"] = projected_close
+    return projected_close
+
+
 def _path_sequence(projected_high: dict, projected_low: dict, close: float,
                    horizon: str = "4h") -> dict:
     high = {"name": "projected_high", **projected_high}
@@ -698,18 +735,30 @@ def _anchor_projected_candle_times(horizon: str, candles: list[dict],
 def _realistic_ohlc(open_price: float, close_price: float, high: float, low: float
                     ) -> tuple[float, float, float, float, str]:
     open_r, close_r = round(open_price, 2), round(close_price, 2)
-    high_r = max(round(high, 2), open_r, close_r) + 0.01
-    low_r = min(round(low, 2), open_r, close_r) - 0.01
     if open_r == close_r:
         close_r = round(open_r + (0.01 if close_price >= open_price else -0.01), 2)
-        high_r, low_r = max(high_r, close_r), min(low_r, close_r)
+    high_r = max(round(high, 2), open_r, close_r)
+    low_r = min(round(low, 2), open_r, close_r)
     body = abs(close_r - open_r)
-    wick_total = max(0.0, high_r - max(open_r, close_r)) + max(
-        0.0, min(open_r, close_r) - low_r)
-    if body < 0.30 * (body + wick_total):
-        sign = 1 if close_r >= open_r else -1
-        close_r = round(open_r + sign * max(body, wick_total * 0.45), 2)
-        high_r, low_r = max(high_r, open_r, close_r) + 0.01, min(low_r, open_r, close_r) - 0.01
+    upper_wick = max(0.01, high_r - max(open_r, close_r))
+    lower_wick = max(0.01, min(open_r, close_r) - low_r)
+    wick_total = upper_wick + lower_wick
+    max_wicks = max(0.02, body * 3.0)
+    if wick_total > max_wicks and wick_total:
+        extra_total = max(0.0, upper_wick - 0.01) + max(0.0, lower_wick - 0.01)
+        extra_budget = max(0.0, max_wicks - 0.02)
+        scale = extra_budget / extra_total if extra_total else 0.0
+        upper_wick = 0.01 + max(0.0, upper_wick - 0.01) * scale
+        lower_wick = 0.01 + max(0.0, lower_wick - 0.01) * scale
+    high_r = round(max(open_r, close_r) + upper_wick, 2)
+    low_r = round(min(open_r, close_r) - lower_wick, 2)
+    while high_r - low_r > body * 4.0 and (upper_wick > 0.01 or lower_wick > 0.01):
+        if upper_wick >= lower_wick and upper_wick > 0.01:
+            high_r = round(high_r - 0.01, 2)
+            upper_wick = max(0.01, upper_wick - 0.01)
+        else:
+            low_r = round(low_r + 0.01, 2)
+            lower_wick = max(0.01, lower_wick - 0.01)
     return open_r, high_r, low_r, close_r, _candle_formation(open_r, high_r, low_r, close_r)
 
 
@@ -800,8 +849,10 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
     directions = {key: str(value.get("directional_regime") or "neutral").lower()
                   for key, value in bundle.items() if value.get("available")}
     arrows = {"bullish": "↑", "bearish": "↓", "neutral": "↔"}
-    correlation = " · ".join(f"{key.upper()} {arrows.get(directions.get(key, 'neutral'), '↔')}"
-                             for key in ("4h", "1d", "1w", "1M"))
+    correlation = " · ".join(
+        f"{key.upper()} {arrows.get(directions[key], '↔')}" if key in directions
+        else f"{key.upper()} unavailable"
+        for key in ("4h", "1d", "1w", "1M"))
     for sim in bundle.values():
         sim["cross_horizon_correlation"] = correlation
     for horizon, sim in bundle.items():
@@ -861,8 +912,8 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                 })
                 candle.pop("time_utc_pkt", None)
                 previous = close
-            sim["projected_close"] = {
-                "price": previous, "t_ms": int(candles[-1].get("timestamp_ms") or 0)}
+            _finalize_projected_close(sim, mean_revert_range=False)
+            previous = float(sim["projected_close"]["price"])
             sim["market_structure"] = _market_structure(
                 float(sim.get("origin") or previous), previous,
                 sim.get("range_68") or [previous, previous])
@@ -993,7 +1044,8 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
                               or abs(t_ms - int(sim["projected_low"]["t_ms"])) <= 4 * HOUR_MS})
             prev = close_r
         sim["projected_candles"] = projected
-        sim["projected_close"] = {"price": round(prev, 2), "t_ms": candle_times[-1]}
+        _finalize_projected_close(sim)
+        prev = float(sim["projected_close"]["price"])
         sim["path_sequence"] = _path_sequence(daily_high, daily_low, prev, "1d")
         sim["trade_zones"] = _trade_zones(
             daily_high, daily_low, sim.get("invalidation") or {}, daily_width)
@@ -1284,9 +1336,8 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         "liquidation_zones": liquidation_zones,
         "touch_probabilities": {lv["label"]: lv["p_touch"] for lv in levels},
     }
-    final_close = float(projected_candles[-1]["close"])
-    result["projected_close"] = {"price": round(final_close, 2),
-                                 "t_ms": int(projected_candles[-1]["timestamp_ms"])}
+    _finalize_projected_close(result)
+    final_close = float(result["projected_close"]["price"])
     result["path_sequence"] = _path_sequence(
         result["projected_high"], result["projected_low"], final_close, horizon)
     result["trade_zones"] = _trade_zones(
