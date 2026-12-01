@@ -30,7 +30,7 @@ def test_every_desk_has_two_views_and_live_opens_on_the_four_hour_chart():
         assert cat.chart_tf in (default, other), f"{key}: the desk's own candle is always one of the views"
         assert default in TF_LADDER and other in TF_LADDER and default != other
     assert CHART_VIEWS["live"][0] == "4h", "Live Recon opens on the 4-hour chart"
-    assert CHART_VIEWS == {"live": ("4h", "1h"), "intraday": ("4h", "1d"), "weekly": ("1d", "3d"), "monthly": ("1w", "2w")}
+    assert CHART_VIEWS == {"live": ("4h", "1h"), "intraday": ("12h", "1d"), "weekly": ("1d", "3d"), "monthly": ("1w", "2w")}
 
 
 def test_the_coarser_view_redraws_the_candles_but_keeps_the_desks_levels():

@@ -361,7 +361,7 @@ def test_one_pass_makes_the_day_plan_once_and_replaces_it_when_broken(tmp_path, 
     ev = qa.run(store, _M(later2, price=far), DAY0 + 8 * H + 60_000)
     assert [e.kind for e in ev] == ["qf_invalid"] and ev[0].headline.startswith(f"🔴 DAY PLAN OFF AGAIN · BTC ${far:,.0f}\n")
     assert ("That is the second time today, so there is no plan for the rest of the day: stand aside until "
-            "00:00 UTC (05:00 PKT).") in ev[0].headline
+            "05:00 PKT.") in ev[0].headline
     assert "Today's range so far: $" in ev[0].headline and "LOCKOUT" not in ev[0].headline
     rows = store.qf_plans(DAY0)
     assert rows[-1]["regime"] == "locked" and rows[-1]["status"] == "active" and rows[-1]["version"] == 2
@@ -440,7 +440,7 @@ def test_the_chart_and_panels_build_from_a_plan():
     assert all("title" not in ln for ln in payload["lines"])
     html_dark = build_qf_chart_html(p, df, dark=False, now_ms=DAY0)
     assert "__PAYLOAD__" not in html_dark and "#16181A" in html_dark, "the chart is the dark terminal in light mode too"
-    assert "fillText(b.label" not in html_dark and "title: ''" in html_dark
+    assert "fillText(b.label" not in html_dark and "title: l.title || ''" in html_dark
     assert "upColor: 'rgba(0,0,0,0)'" in html_dark and "borderUpColor: rgba(T.accent, 0.8)" in html_dark
     assert "P.proj" in html_dark and "glow" not in html_dark and "expansion" not in html_dark
     live = {"days": 0}
@@ -493,22 +493,22 @@ def test_the_wire_plan_carries_no_math_and_the_bot_message_matches_it():
     for banned in ("of 26", "alpha", "Hurst", "GARCH", "Written by", "0.6"):
         assert banned not in wire, banned
     assert "BULLISH EXPANSION | 60% Confidence" in wire and "Whole-day invalidation" in wire
-    assert "$79,600" in wire and "03:00 UTC (08:00 PKT)" in wire and "$80,800" in wire
+    assert "$79,600" in wire and "08:00 PKT" in wire and "$80,800" in wire
     assert "dips hold above $79,600" in wire.lower() and "Higher:" not in wire
     msg = qa.plan_headline(p)
     assert "direction right" not in msg and "\nDips hold above" in msg and "Directive:" not in msg
     lines = msg.splitlines()
     assert lines[0].startswith("📊 DAY PLAN · ") and lines[0].endswith(" · BTC $80,000")
     assert lines[1] == "Leaning higher · 60% confidence."
-    assert ("Expected range $79,600–$80,800 until 00:00 UTC (05:00 PKT), low near 03:00 UTC (08:00 PKT), "
-            "high near 14:00 UTC (19:00 PKT). Plan is off below $79,000.") in lines
+    assert ("Expected range $79,600–$80,800 until 05:00 PKT, low near 08:00 PKT, "
+            "high near 19:00 PKT. Plan is off below $79,000.") in lines
     assert lines[-1].startswith("Trade: LONG · entry ") and " · targets " in lines[-1] and "TP" not in lines[-1]
     for gone in ("Regime:", "Whole-day invalidation", "Low $79,600 at", "→", "Chop ", "Trap Agent", " | "):
         assert gone not in msg, gone
     assert qa.regime_line(p, "Trap Agent: Clear") == "BULLISH EXPANSION | 60% Confidence | Trap Agent: Clear", "the panel's line stands"
     # the low and high at the same hour: no times (5 Nov: 'Low at 13:00 → High at 13:00')
     same = {**p, "projected_low": {"price": 79_600.0, "t_ms": DAY0 + 3 * H}, "projected_high": {"price": 80_800.0, "t_ms": DAY0 + 3 * H + 20 * 60_000}}
-    assert "Expected range $79,600–$80,800 until 00:00 UTC (05:00 PKT). Plan is off below $79,000." in qa.plan_headline(same)
+    assert "Expected range $79,600–$80,800 until 05:00 PKT. Plan is off below $79,000." in qa.plan_headline(same)
     # the hit rate (message 5): the backtest's last 10 days until a live day has finished, then the live ones
     p["backtest"]["recent"] = {"direction_days": 10, "direction_right": 7, "range_days": 0, "range_held": 0}
     assert qa.regime_line(p) == "BULLISH EXPANSION | 60% Confidence | backtest: 7 of last 10 days"
@@ -526,7 +526,7 @@ def test_the_wire_plan_carries_no_math_and_the_bot_message_matches_it():
                                 {"phase": "expansion", "start_ms": DAY0 + 12 * H, "end_ms": DAY0 + 16 * H},
                                 {"phase": "expansion", "start_ms": DAY0 + 20 * H, "end_ms": DAY0 + 21 * H}]}
     w = qa.plan_headline(windows)
-    assert "Busiest hours today: 08:00–09:00 and 12:00–16:00 UTC (13:00–14:00 and 17:00–21:00 PKT)." in w
+    assert "Busiest hours today: 13:00–14:00 and 17:00–21:00 PKT." in w
     assert "20:00" not in w and "Chop" not in w and "03:00–04:00" not in w
     assert "Busiest hours" not in qa.plan_headline(p)
     assert "record 1 of last 3 days" in qa.plan_headline(p, live)
@@ -736,9 +736,9 @@ def test_the_timeline_tree_and_the_trade_directive_follow_the_clock_and_the_plan
     assert [n["state"] for n in n3] == ["COMPLETED_FADED", "ACTIVE_HIGHLIGHTED", "PENDING", "PENDING"]
     assert n3[0]["start_ms"] == DAY0 and n3[0]["end_ms"] == DAY0 + 6 * H and n3[2]["start_ms"] == DAY0 + 13 * H
     assert n3[0]["summary"].startswith("Quiet consolidation") and "push toward $80,800" in n3[2]["summary"]
-    assert qa.timeline_line(p3, DAY0 + 7 * H).startswith("Now ⚡ 06:00–13:00 UTC (11:00–18:00 PKT) normal")
-    assert "Next 🎯 13:00–16:00 UTC" in qa.timeline_line(p3, DAY0 + 7 * H) and "1 of 4 windows passed" in qa.timeline_line(p3, DAY0 + 7 * H)
-    assert qa.window_state(p3, DAY0 + 14 * H) == "13:00–16:00 UTC (18:00–21:00 PKT) expansion window"
+    assert qa.timeline_line(p3, DAY0 + 7 * H).startswith("Now ⚡ 11:00–18:00 PKT normal")
+    assert "Next 🎯 18:00–21:00 PKT" in qa.timeline_line(p3, DAY0 + 7 * H) and "1 of 4 windows passed" in qa.timeline_line(p3, DAY0 + 7 * H)
+    assert qa.window_state(p3, DAY0 + 14 * H) == "18:00–21:00 PKT expansion window"
     assert qf_tree.timeline_tree(qf.locked_plan(DAY0, DAY0 + qf.DAY_MS, 1.0, 2, None, None), DAY0) == []
     # a node's range is the window's own (the chart's box), not the day's cumulative band: 29 Oct the bot
     # read "chop $80,176–$82,912", a 3.4% "chop box", from the band at hour 16
@@ -828,7 +828,7 @@ def test_the_tier_messages_say_what_happened_and_that_the_plan_stands():
     text = qa.caution_headline(p, c)
     lines = text.splitlines()
     assert lines[0] == "⚠️ SHARP MOVE · BTC $79,500"
-    assert lines[1] == "A 15-minute candle moved 2.5x its usual size ($80,000 → $79,500) in the normal window (00:00–00:00 UTC, 05:00–05:00 PKT)."
+    assert lines[1] == "A 15-minute candle moved 2.5x its usual size ($80,000 → $79,500) in the normal window (05:00–05:00 PKT)."
     assert lines[2] == "The day plan still stands: it is only off below $79,000. Do nothing new; watch the next 15-minute close."
     assert lines[3].startswith("Now: normal, $")
     flow = qa.caution_headline(p, {**c, "why": "flow", "delta_btc": -300.0, "to": None}, price=79_800.0)
@@ -846,7 +846,7 @@ def test_the_tier_messages_say_what_happened_and_that_the_plan_stands():
     assert "price stayed inside $79,000–$81,000." in qa.held_headline(both, {"t_ms": DAY0 + H, "shock_ms": 0, "from": 1.0, "to": 2.0})
     hit = {"side": "below", "level": 79_000.0, "close": 78_900.0, "close_ms": DAY0 + 4 * H, "basis": "4-hour close"}
     assert qa.invalidated_headline(p, hit, None) == (
-        "🔴 DAY PLAN OFF · BTC $78,900\nA 4-hour candle closed at $78,900, below the $79,000 line at 04:00 UTC (09:00 PKT). "
+        "🔴 DAY PLAN OFF · BTC $78,900\nA 4-hour candle closed at $78,900, below the $79,000 line at 09:00 PKT. "
         "The morning plan is over; the replacement follows on the next pass.")
     two = {**hit, "basis": "2 hourly closes in a row"}
     assert "A second 1-hour candle in a row closed at $78,900, below the $79,000 line at " in qa.invalidated_headline(p, two, None)
@@ -854,12 +854,12 @@ def test_the_tier_messages_say_what_happened_and_that_the_plan_stands():
     b["scenario_a"], b["scenario_b"] = qf.scenarios(b)
     with_b = qa.invalidated_headline(p, hit, b)
     assert "The morning plan is over; here is the replacement.\n📊 PLAN B · " in with_b
-    assert "Plan B is off below $79,000." in with_b and "Expected range $79,600–$80,800 until 00:00 UTC (05:00 PKT)" in with_b
+    assert "Plan B is off below $79,000." in with_b and "Expected range $79,600–$80,800 until 05:00 PKT" in with_b
     locked = qf.locked_plan(DAY0 + 4 * H, DAY0 + qf.DAY_MS, 78_900.0, 2, 80_100.0, 78_800.0)
     lock = qa.invalidated_headline(p, hit, locked)
-    assert lock == ("🔴 DAY PLAN OFF AGAIN · BTC $78,900\nA 4-hour candle closed at $78,900, below the $79,000 line at 04:00 UTC "
-                    "(09:00 PKT). That is the second time today, so there is no plan for the rest of the day: stand aside "
-                    "until 00:00 UTC (05:00 PKT).\nToday's range so far: $78,800–$80,100.")
+    assert lock == ("🔴 DAY PLAN OFF AGAIN · BTC $78,900\nA 4-hour candle closed at $78,900, below the $79,000 line at 09:00 PKT. "
+                    "That is the second time today, so there is no plan for the rest of the day: stand aside "
+                    "until 05:00 PKT.\nToday's range so far: $78,800–$80,100.")
     for msg in (text, flow, held, with_b, lock, qa.plan_headline(p)):
         assert not [w for w in BANNED_WORDS if w in msg.lower()], msg
         assert "[" not in msg and "whole-day" not in msg.lower() and "baseline" not in msg.lower(), msg

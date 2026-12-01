@@ -13,7 +13,7 @@ def ms(*args) -> int:
 
 def test_every_category_has_a_profile_with_three_ascending_timeframes():
     assert set(rp.PROFILES) == {"live", "intraday", "weekly", "monthly"}
-    order = ["15m", "1h", "4h", "1d", "1w", "2w", "1M"]
+    order = ["15m", "1h", "4h", "12h", "1d", "1w", "2w", "1M"]
     for p in rp.PROFILES.values():
         assert len(p.timeframes) == 3
         idx = [order.index(tf) for tf in p.timeframes]
@@ -95,12 +95,12 @@ def test_no_template_placeholder_survives_formatting():
 def test_each_desk_charts_its_middle_timeframe_and_is_pinned_to_its_top_one():
     """The master framework: chart one candle size below the anchored candle, forecast across it."""
     from core.config import CATEGORIES, TF_MINUTES
-    expected = {"live": ("1h", "4h"), "intraday": ("4h", "1d"), "weekly": ("1d", "1w"), "monthly": ("1w", "1M")}
+    expected = {"live": ("1h", "4h"), "intraday": ("12h", "1d"), "weekly": ("1d", "1w"), "monthly": ("1w", "1M")}
     for key, (chart, anchor) in expected.items():
         p, c = rp.PROFILES[key], CATEGORIES[key]
         assert c.chart_tf == chart == p.timeframes[1], key
         assert p.timeframes[2] == anchor == p.window, key
-        # the forecast spans the anchored candle: 4 x 1h, 6 x 4h, 7 x 1d, 4 x 1w (a month, nominally)
+        # the forecast spans the anchored candle: 4 x 1h, 2 x 12h, 7 x 1d, 4 x 1w (a month, nominally)
         span = c.horizon_bars * TF_MINUTES[chart]
         if key == "monthly":   # four weeks against a calendar month of 28-31 days
             assert 28 * 1440 <= span <= TF_MINUTES[anchor], (key, span)

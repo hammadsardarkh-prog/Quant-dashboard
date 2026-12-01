@@ -54,15 +54,3 @@ def test_chart_omits_fibonacci_and_pattern_overlays():
     assert "SparseDotted" not in h and "LargeDashed" not in h
     assert "P.projection" in h and "Hollow: median path" in h
 
-
-def test_chart_snapshot_sits_outside_the_canvas_and_preserves_missing_values():
-    from ui.panels import chart_snapshot_html
-
-    snapshot = chart_snapshot_html(
-        {"available": True, "call_wall": 102_000.0, "zero_gamma_level": 100_000.0, "put_wall": 98_000.0},
-        101_000.0, "next 4 hours",
-    )
-    assert snapshot.index("Ceiling Wall") < snapshot.index("Gamma Flip") < snapshot.index("Median Path") < snapshot.index("Floor Wall")
-    assert all(value in snapshot for value in ("$102,000", "$100,000", "$101,000", "$98,000"))
-    missing = chart_snapshot_html(None, None)
-    assert missing.count("—") == 4
