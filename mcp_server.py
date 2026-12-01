@@ -154,7 +154,7 @@ def build(store: Store) -> MCPServer:
     @mcp.tool()
     def horizon_plans(horizon: str | None = None, limit: int = 20) -> dict:
         """The 4-horizon Quant Forecast's anchored plans (4h, 1d, 1w, 1M), newest window first, in brief: window,
-        status (ON-TRACK, INVALIDATED, CLOSED), origin, projected high / low / close with their clocks, 68% and
+        status (ON-TRACK, TARGET HIT, INVALIDATED, CLOSED), origin, projected high / low / close with their clocks, 68% and
         95% ranges, invalidation, volatility tier, market structure, the three-line directive, the trade zones,
         and the outcome once scored; `record` counts hits per horizon. `horizon` filters; `limit` up to 200."""
         return mcp_tools.horizon_plans(store, horizon, limit)
