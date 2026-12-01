@@ -400,6 +400,46 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
     return out
 
 
+def previous_window_verdict(store, horizon: str, now_ms: int) -> dict | None:
+    """Return the latest graded, expired window with accuracy figures for its verdict banner."""
+    rows = store.qf_horizon_plans(horizon=horizon, limit=100)
+    row = next((item for item in rows
+                if int(item.get("window_close_ms") or 0) <= int(now_ms)
+                and item.get("scored_ms") is not None and item.get("outcome")), None)
+    if row is None:
+        return None
+    outcome = row.get("outcome") or {}
+
+    def accuracy(key: str, projected_key: str, actual_key: str) -> float | None:
+        error = outcome.get(key)
+        if error is None:
+            projected, actual = outcome.get(projected_key), outcome.get(actual_key)
+            if projected in (None, 0) or actual is None:
+                return None
+            error = (float(actual) - float(projected)) / float(projected) * 100.0
+        return max(0.0, 100.0 - abs(float(error)))
+
+    high = accuracy("high_error_pct", "projected_high", "actual_high")
+    low = accuracy("low_error_pct", "projected_low", "actual_low")
+    close = accuracy("close_error_pct", "projected_close", "close")
+    met = bool(outcome.get("high_hit") and outcome.get("low_hit")
+               and close is not None and close >= 99.5)
+    payload = row.get("payload") or {}
+    return {
+        "horizon": horizon,
+        "window_open_ms": int(row.get("window_open_ms") or 0),
+        "window_close_ms": int(row.get("window_close_ms") or 0),
+        "met": met,
+        "high_accuracy_pct": high,
+        "low_accuracy_pct": low,
+        "close_accuracy_pct": close,
+        "summary": str(outcome.get("lesson") or outcome.get("mistake")
+                       or f"{horizon} forecast window closed"),
+        "projected_candles": payload.get("projected_candles") or [],
+        "outcome": outcome,
+    }
+
+
 def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
                         daily_plan: dict | None = None,
                         prebuilt_payload: dict | None = None) -> dict | None:
@@ -409,9 +449,29 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
     if store is not None:
         row = store.qf_horizon_plan(horizon, open_ms)
         if row is not None:
+            if horizon != "1d" or not (row.get("payload") or {}).get("delegated"):
+                return row
+            existing = {}
+            for other in ("1M", "1w", "4h"):
+                other_open, _ = qf_horizons.window_bounds(other, now_ms)
+                other_row = store.qf_horizon_plan(other, other_open)
+                if other_row is not None:
+                    existing[other] = other_row.get("payload") or {}
+            migrated = qf_horizons.build_horizon_bundle(
+                m, now_ms, daily_plan=daily_plan, existing_horizons=existing, store=store).get("1d")
+            if migrated and migrated.get("available"):
+                migrated = qf_horizons.json_safe_copy(migrated)
+                migrated["window_open_ms"], migrated["window_close_ms"] = open_ms, close_ms
+                version = int(row.get("version") or 0) + 1
+                store.update_qf_horizon_plan(row["id"], "SUPERSEDED", now_ms)
+                new_id = store.put_qf_horizon_plan(
+                    horizon, open_ms, close_ms, now_ms, version, migrated)
+                if new_id and row.get("target_hit_ms"):
+                    store.update_qf_horizon_plan(
+                        new_id, "TARGET HIT", int(row["target_hit_ms"]),
+                        target_hit_ms=int(row["target_hit_ms"]))
+                return store.qf_horizon_plan(horizon, open_ms)
             return row
-    if horizon == "1d" and daily_plan is None:
-        return None
     if prebuilt_payload is None:
         prebuilt_payload = qf_horizons.build_horizon_bundle(
             m, now_ms, daily_plan=daily_plan, store=store).get(horizon)
@@ -439,7 +499,7 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
     if int(row.get("window_close_ms") or 0) <= int(now_ms):
         return row, None
     payload = row.get("payload") or {}
-    if str(row.get("status") or "").upper() in ("INVALIDATED", "CLOSED", "GRADED"):
+    if str(row.get("status") or "").upper() in ("INVALIDATED", "CLOSED", "GRADED", "SUPERSEDED"):
         return row, None
     price = getattr(getattr(m, "spot", None), "last", None)
     if not row.get("target_hit_ms"):
@@ -530,8 +590,6 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
     existing = {}
     missing = []
     for horizon in order:
-        if horizon == "1d" and daily_plan is None:
-            continue
         open_ms, _ = qf_horizons.window_bounds(horizon, now_ms)
         row = store.qf_horizon_plan(horizon, open_ms)
         if row is None:
@@ -549,6 +607,8 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
             monitor_horizon_plan(store, m, horizon, now_ms, daily_plan)
     graded = []
     for row in store.qf_horizon_plan_due(now_ms):
+        if str(row.get("status") or "").upper() == "SUPERSEDED":
+            continue
         outcome = grade_horizon_forecast(row, frames)
         if outcome is not None:
             status = str(row.get("status") or "").upper()

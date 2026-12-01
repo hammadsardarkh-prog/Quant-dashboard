@@ -30,8 +30,8 @@ const rgba = (hex, a) => { const h = hex.replace('#', ''); const n = parseInt(h.
 legend.style.background = rgba(T.panel, 0.92); legend.style.color = T.text; legend.style.borderColor = T.border;
 const formations = [...new Set((P.projectedCandles || []).map(c => c.formation).filter(Boolean))];
 legend.textContent = P.projectedOnly
-  ? 'Projected OHLC · Green: bullish · Red: bearish · ◇ Prime · ● Pivot'
-  : 'Median trajectory · 68% (±1σ) · 95% (±2σ) · 99.7% (±3σ)';
+  ? 'Projected OHLC · Green: bullish · Red: bearish · ◇ Prime · ● Pivot · faded: previous window'
+  : 'Recent candles · Median path · shaded ±1σ (68%) · ±2σ (95%) · ±3σ (99.7%)';
 const chart = LW.createChart(el, {
   width: el.clientWidth, height: __HEIGHT__,
   layout: { background: { type: 'solid', color: T.panel }, textColor: T.text, fontFamily: 'Barlow, system-ui, sans-serif', attributionLogo: false },
@@ -43,17 +43,89 @@ const chart = LW.createChart(el, {
   crosshair: { mode: 0 }, handleScroll: { vertTouchDrag: false },
 });
 let real = null;
-if (P.projectedOnly) {
+if (P.candles && P.candles.length) {
   real = chart.addSeries(LW.CandlestickSeries, { upColor: T.panel, downColor: T.down, borderVisible: true,
     borderUpColor: T.up, borderDownColor: T.down, wickUpColor: T.up, wickDownColor: T.down,
     priceLineVisible: false, lastValueVisible: false });
   real.setData(P.candles.concat(P.whitespace));
+}
+if (P.projectedOnly && P.previousWindow && P.previousWindow.candles.length) {
+  const ghost = chart.addSeries(LW.CandlestickSeries, {
+    upColor: 'rgba(125,135,150,0.12)', downColor: 'rgba(170,105,105,0.12)',
+    borderVisible: true, borderUpColor: 'rgba(150,160,175,0.38)', borderDownColor: 'rgba(190,125,125,0.38)',
+    wickUpColor: 'rgba(150,160,175,0.36)', wickDownColor: 'rgba(190,125,125,0.36)',
+    priceLineVisible: false, lastValueVisible: false,
+  });
+  ghost.setData(P.previousWindow.candles);
+  const lastGhost = P.previousWindow.candles[P.previousWindow.candles.length - 1];
+  const closeTime = P.previousWindow.closeTime || lastGhost.time;
+  const closePrice = P.previousWindow.closePrice || lastGhost.close;
+  const verdictAnchor = chart.addSeries(LW.LineSeries, {
+    color: 'rgba(0,0,0,0)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false,
+    crosshairMarkerVisible: false
+  });
+  verdictAnchor.setData([{time: closeTime, value: closePrice}]);
+  if (typeof verdictAnchor.setMarkers === 'function') verdictAnchor.setMarkers([{
+    time: closeTime, position: 'aboveBar', shape: 'circle',
+    color: P.previousWindow.met ? T.up : 'rgba(190,110,110,0.72)',
+    text: P.previousWindow.label
+  }]);
 }
 // The secondary chart is a median line with probability envelopes, never another candle series.
 if (!P.projectedOnly && P.path && P.path.length) {
   const median = chart.addSeries(LW.LineSeries, { color: T.accent, lineWidth: 2,
     priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, title: 'Median trajectory' });
   median.setData(P.path);
+  class ConeRenderer {
+    constructor(bands) { this._bands = bands; }
+    draw(target) {
+      target.useBitmapCoordinateSpace(s => {
+        const ctx = s.context, hr = s.horizontalPixelRatio, vr = s.verticalPixelRatio;
+        this._bands.forEach(band => {
+          if (band.points.length < 2) return;
+          ctx.save(); ctx.fillStyle = rgba(band.color, band.alpha); ctx.beginPath();
+          band.points.forEach((point, index) => {
+            const x = point.x * hr, y = point.upper * vr;
+            if (index === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y);
+          });
+          for (let i = band.points.length - 1; i >= 0; i--)
+            ctx.lineTo(band.points[i].x * hr, band.points[i].lower * vr);
+          ctx.closePath(); ctx.fill(); ctx.restore();
+        });
+      });
+    }
+  }
+  class ConeView {
+    constructor(src) { this._src = src; this._bands = []; }
+    update() {
+      const src = this._src, ts = src._chart.timeScale();
+      this._bands = src._series.map(band => ({
+        color: band.color, alpha: band.alpha,
+        points: band.high.map((point, i) => {
+          const low = band.low[i];
+          return low ? {x: ts.timeToCoordinate(point.time),
+            upper: src._median.priceToCoordinate(point.value),
+            lower: src._median.priceToCoordinate(low.value)} : null;
+        }).filter(point => point && point.x !== null && point.upper !== null && point.lower !== null)
+      }));
+    }
+    renderer() { return new ConeRenderer(this._bands); }
+    zOrder() { return 'bottom'; }
+  }
+  class Cone {
+    constructor(chart, median, bands) {
+      this._chart = chart; this._median = median; this._series = bands;
+      this._views = [new ConeView(this)];
+    }
+    attached(param) { this._chart = param.chart; this._median = param.series; }
+    updateAllViews() { this._views.forEach(view => view.update()); }
+    paneViews() { return this._views; }
+  }
+  median.attachPrimitive(new Cone(chart, median, [
+    {high: P.band997High || [], low: P.band997Low || [], color: T.down, alpha: 0.06},
+    {high: P.band95High || [], low: P.band95Low || [], color: T.muted, alpha: 0.09},
+    {high: P.bandHigh || [], low: P.bandLow || [], color: T.up, alpha: 0.12},
+  ]));
   [
     ['bandHigh', '68% (±1σ)', T.up, LW.LineStyle.Dashed, 0.45],
     ['band95High', '95% (±2σ)', T.muted, LW.LineStyle.Dashed, 0.60],
@@ -67,6 +139,10 @@ if (!P.projectedOnly && P.path && P.path.length) {
       crosshairMarkerVisible: false, title });
     series.setData(P[key] || []);
   });
+  (P.dealerLevels || []).forEach(level => real && real.createPriceLine({
+    price: level.price, color: level.color, lineWidth: 1, lineStyle: LW.LineStyle.Dotted,
+    priceLineVisible: true, axisLabelVisible: true, title: el.clientWidth < 640 ? '' : level.title
+  }));
 }
 // TradingView-style projected OHLC candlesticks, directly after the real history.
 if (P.projectedOnly && P.projectedCandles && P.projectedCandles.length) {
@@ -156,7 +232,7 @@ class VLine {
   updateAllViews() { this._views.forEach(v => v.update()); }
   paneViews() { return this._views; }
 }
-if (P.projectedOnly) real.attachPrimitive(new VLine(P.now, T.text, 'NOW'));
+if (real) real.attachPrimitive(new VLine(P.now, T.text, 'NOW'));
 const tooltip = document.getElementById('tooltip');
 if (P.projectedOnly) chart.subscribeCrosshairMove(param => {
   const candle = (P.projectedCandles || []).find(c => c.time === param.time);

@@ -410,13 +410,6 @@ report = st.session_state.get("trap_report")
 # settle the traps price has answered, score the war-room windows whose candle closed.
 classification = report.director.trap_classification if (report is not None and report.director is not None) else None
 st.session_state.setdefault("trap_sweep", None)
-_ledger = pipeline.ledger(store, m, analyses, now_ms, classification)
-verdicts = _ledger.verdicts
-for _t in _ledger.settled:
-    st.sidebar.caption(f"TRAP: {_t['side']} {_t['timeframe']} {_t['status'].replace('_', ' ')}")
-for _p in _ledger.problems:
-    st.warning(f"Ledger step unavailable this refresh ({_p}).")
-
 from core import qf_alerts, qf_horizons, qf_selfaudit
 
 _qf_daily_rows = store.qf_plans(qf_alerts.qf.day_start(now_ms))
@@ -424,9 +417,17 @@ _qf_daily_active = next((row for row in reversed(_qf_daily_rows)
                          if row.get("status") == "active"), None)
 _qf_daily_context = _qf_daily_active.get("payload") if _qf_daily_active else None
 try:
-    qf_selfaudit.persist_and_grade(store, m, now_ms, _qf_daily_context)
+    _qf_grade_result = qf_selfaudit.persist_and_grade(store, m, now_ms, _qf_daily_context)
 except Exception as _e:  # noqa: BLE001 - keep every app screen grading QF windows
+    _qf_grade_result = {}
     st.warning(f"Quant Forecast grading could not refresh ({type(_e).__name__}): {_e}")
+
+_ledger = pipeline.ledger(store, m, analyses, now_ms, classification)
+verdicts = _ledger.verdicts
+for _t in _ledger.settled:
+    st.sidebar.caption(f"TRAP: {_t['side']} {_t['timeframe']} {_t['status'].replace('_', ' ')}")
+for _p in _ledger.problems:
+    st.warning(f"Ledger step unavailable this refresh ({_p}).")
 
 if not (m.spot.last or analyses) and store.traps(status="active", limit=1):
     # silence here would leave anchored traps rendering as live with no hint that nothing is
@@ -1506,9 +1507,11 @@ if screen == "qf":
     if _qf_horizon != "1d":
         _qf_sim = _qf_bundle.get(
             _qf_horizon, {"available": False, "horizon": _qf_horizon})
+        _qf_sim["previous_window_verdict"] = qf_selfaudit.previous_window_verdict(
+            store, _qf_horizon, now_ms)
         if _qf_horizon in _qf_horizon_rows:
             _qf_sim["plan_status"] = _qf_horizon_rows[_qf_horizon]["status"]
-        _qf_main, _qf_side = st.columns([5, 3], gap="large")
+        _qf_main, _qf_side = st.columns([1.65, 1.35], gap="large")
         with _qf_main:
             _qf_frame_tf = {"4h": "1h", "1w": "1d", "1M": "1w"}[_qf_horizon]
             _qf_frame = m.spot.frames.get(_qf_frame_tf)
@@ -1546,6 +1549,8 @@ if screen == "qf":
         _qf_plan = _qf_active["payload"]
         _qf_1d_sim = _qf_bundle.get(
             "1d", {"available": False, "horizon": "1d"})
+        _qf_1d_sim["previous_window_verdict"] = qf_selfaudit.previous_window_verdict(
+            store, "1d", now_ms)
         if "1d" in _qf_horizon_rows:
             _qf_1d_sim["plan_status"] = _qf_horizon_rows["1d"]["status"]
         _h1 = m.spot.frames.get("1h")
@@ -1564,7 +1569,7 @@ if screen == "qf":
         # overview, the timeline tree and the trade directive on the side; on a phone the panels follow
         _qf_first = _qf_today[0]["payload"] if _qf_today else _qf_plan
         _qf_scenario_b = _qf_plan["version"] >= 1 and _qf_first is not _qf_plan
-        _qf_main, _qf_side = st.columns([5, 3], gap="large")
+        _qf_main, _qf_side = st.columns([1.65, 1.35], gap="large")
         with _qf_main:
             if _h1 is not None:
                 with st.container(key="ti_chart_qf"):

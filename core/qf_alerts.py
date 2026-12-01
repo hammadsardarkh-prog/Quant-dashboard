@@ -704,7 +704,8 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
                          f"Long ${float(long['low']):,.0f}-${float(long['high']):,.0f}")
         directive = payload.get("three_line_directive") or qf_horizons.three_line_directive(payload)
         return (f"{horizon} outlook · {direction(payload)} · High {price(hi)} · Low {price(lo)} · "
-                f"Invalidation {inv_text} · Volatility: {tier}{prime_text}{path_text}{zone_text}\n"
+            f"Invalidation {inv_text} · Volatility: {tier}{prime_text}{path_text}{zone_text}\n"
+            "3-Line Plain-English Directive:\n"
                 + "\n".join(directive))
 
     events: list[Event] = []
@@ -771,11 +772,27 @@ def live_record(store, n: int = 10) -> dict:
     return qf.record([r["outcome"] for r in rows[:n]])
 
 
-def _write_up(plan: dict, store) -> None:
+def _velocity_context(store, m, now_ms: int, plan: dict) -> dict | None:
+    """Use the same top-down horizon bundle for the AI write-up as the visible QF directive."""
+    from core import qf_horizons
+
+    existing = {}
+    for horizon in ("1M", "1w", "1d", "4h"):
+        window_open, _ = qf_horizons.window_bounds(horizon, now_ms)
+        row = store.qf_horizon_plan(horizon, window_open)
+        if row is not None:
+            existing[horizon] = row.get("payload") or {}
+    return qf_horizons.build_horizon_bundle(
+        m, now_ms, daily_plan=plan, existing_horizons=existing, store=store).get("1d")
+
+
+def _write_up(plan: dict, store, horizon_sim: dict | None = None) -> None:
     """Step 5: the AI's plain-English plan, checked against the numbers; kept on the plan when it passes,
     the reason kept when it does not (the code's own text is used then)."""
     from core import qf_writeup
     try:
+        if horizon_sim is not None and not plan.get("quantitative"):
+            plan["quantitative"] = horizon_sim
         w = qf_writeup.write(plan, live_record(store))
     except Exception as e:  # noqa: BLE001 - the plan goes out with the code's text
         w = {"rejected": f"{type(e).__name__}: {e}"}
@@ -789,14 +806,14 @@ def _publish(store, plan: dict) -> bool:
     pid = store.put_qf_plan(plan)
     if not pid:
         return False
-    _write_up(plan, store)
+    _write_up(plan, store, plan.get("quantitative"))
     if plan.get("writeup"):
         store.set_qf_payload(pid, plan)
     return True
 
 
 def _replacement(store, plans: list[dict], prev: dict, hit: dict, h1, price: float, now_ms: int,
-                 flow: dict, gamma: dict | None, pre: dict) -> dict | None:
+                 flow: dict, gamma: dict | None, pre: dict, m=None) -> dict | None:
     """The plan that follows an invalidated one: a fresh forecast, or the locked rest of the day once
     LOCK_AFTER_INVALIDATIONS plans have failed. None when it could not be built or was built elsewhere."""
     day, end = prev["day_ms"], prev["end_ms"]
@@ -815,6 +832,8 @@ def _replacement(store, plans: list[dict], prev: dict, hit: dict, h1, price: flo
         new["backtest"] = prev.get("backtest")
         new["preflight"] = pre
     new["replaces"] = {"version": prev["version"], "invalidation": hit}
+    if m is not None and new.get("regime") != "locked":
+        new["quantitative"] = _velocity_context(store, m, now_ms, new)
     return new if _publish(store, new) else None
 
 
@@ -852,6 +871,7 @@ def run(store, m, now_ms: int, gamma: dict | None = None, weekly=None, weekly_ga
             return events
         plan["backtest"] = qf.backtest(h1, now_ms)
         plan["preflight"] = pre
+        plan["quantitative"] = _velocity_context(store, m, now_ms, plan)
         if _publish(store, plan):
             events.append(Event("qf_plan", _key(plan, "plan"), plan_headline(plan, live_record(store)), plan["origin"]))
         plans = store.qf_plans(day)
@@ -867,7 +887,8 @@ def run(store, m, now_ms: int, gamma: dict | None = None, weekly=None, weekly_ga
             except ValueError:
                 hit = {"basis": "4-hour close", "close": last["payload"]["origin"], "side": "beyond",
                        "level": 0.0, "close_ms": last.get("closed_ms") or now_ms}
-            new = _replacement(store, plans, last["payload"], hit, h1, float(price), now_ms, flow, gamma, pre)
+            new = _replacement(store, plans, last["payload"], hit, h1, float(price), now_ms,
+                                flow, gamma, pre, m)
             if new is not None:
                 events.append(Event("qf_invalid", _key(last["payload"], "invalidated"),
                                     invalidated_headline(last["payload"], hit, new), hit.get("close")))

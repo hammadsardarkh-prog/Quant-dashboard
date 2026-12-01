@@ -2868,7 +2868,24 @@ def qf_horizon_overview_html(sim: dict) -> str:
     correlation = str(sim.get("cross_horizon_correlation") or sim.get("higher_tf_alignment")
                       or "Higher-horizon context unavailable")
     directive = sim.get("three_line_directive") or []
-    body = (f"<p class='ti-wire-head'><strong>{html.escape(sim.get('horizon_label') or 'Horizon')}</strong> "
+    body = "<div style='overflow-wrap: break-word; max-width: 100%;'>"
+    verdict = sim.get("previous_window_verdict") or {}
+    if verdict:
+        badge = ("<span class='ti-chip up'>✓ MET</span>" if verdict.get("met") else
+                 "<span class='ti-chip down' style='opacity:.58'>✗ MISSED</span>")
+
+        def accuracy_label(key: str) -> str:
+            value = verdict.get(key)
+            return f"{float(value):.2f}%" if value is not None else "—"
+
+        body += ("<div class='ti-qf-verdict' style='margin:0 0 10px;padding:8px 10px;"
+                 "border:1px solid currentColor;overflow-wrap:break-word;max-width:100%;'>"
+                 f"{badge}<strong>Previous window</strong> · "
+                 f"{html.escape(str(verdict.get('summary') or 'Forecast window graded'))}"
+                 f"<p class='muted'>High accuracy {accuracy_label('high_accuracy_pct')} · "
+                 f"Low accuracy {accuracy_label('low_accuracy_pct')} · "
+                 f"Close accuracy {accuracy_label('close_accuracy_pct')}</p></div>")
+    body += (f"<p class='ti-wire-head'><strong>{html.escape(sim.get('horizon_label') or 'Horizon')}</strong> "
             f"{chip(structure_label, tone)}</p>"
             f"<p class='muted'>Correlated: {html.escape(correlation)}</p>"
             + ("<div class='ti-wire-line'><strong>3-Line Plain-English Directive</strong><ol>" + "".join(
@@ -2898,7 +2915,8 @@ def qf_horizon_overview_html(sim: dict) -> str:
     zones = sim.get("trade_zones") or {}
     short_zone, long_zone = zones.get("short_zone") or {}, zones.get("long_zone") or {}
     if short_zone or long_zone:
-        body += ("<table><thead><tr><th>Reversal zone</th><th>Price band</th><th>Trigger</th></tr></thead><tbody>"
+        body += ("<table style='table-layout:fixed;width:100%;overflow-wrap:break-word'>"
+                 "<thead><tr><th>Reversal zone</th><th>Price band</th><th>Trigger</th></tr></thead><tbody>"
                  f"<tr><td>Short Zone</td><td>{money(short_zone.get('low'))}–{money(short_zone.get('high'))}</td>"
                  f"<td>{html.escape(short_zone.get('directive') or 'Resistance rejection')}</td></tr>"
                  f"<tr><td>Long Zone</td><td>{money(long_zone.get('low'))}–{money(long_zone.get('high'))}</td>"
@@ -2916,8 +2934,10 @@ def qf_horizon_overview_html(sim: dict) -> str:
     if rows:
         headings = ["Step · PKT", "Projected high", "Projected low", "Projected close",
                     "Candle type", "Volatility"]
-        body += ("<table><thead><tr>" + "".join(f"<th>{html.escape(item)}</th>" for item in headings) +
+        body += ("<table style='table-layout:fixed;width:100%;overflow-wrap:break-word'><thead><tr>"
+                 + "".join(f"<th>{html.escape(item)}</th>" for item in headings) +
                  "</tr></thead><tbody>" + "".join(rows) + "</tbody></table>")
+    body += "</div>"
     return card_html("Horizon master overview", body, tone)
 
 

@@ -45,6 +45,9 @@ Rules - a reply that breaks any of them is thrown away:
   times exactly as given, with both clocks (for example 14:00 UTC (19:00 PKT)). Never round, estimate or add
   a number of your own. The directive needs no numbers at all.
 - Keep the direction you are given. Do not hedge it into its opposite, and do not invent a new forecast.
+- When velocity_directive is present, commit to its side, sigma band and primary target in scenario_a; state
+  the velocity trigger for escalation and the single invalidation in scenario_b. Do not soften the call with
+  "if" language.
 - No trader jargon. Never use these words: gamma, CVD, RSI, Fibonacci, delta, option, VWAP, taker, EMA,
   liquidity, sweep, VAH, VAL, order flow, funding, open interest, squeeze. Say what they mean instead
   ("buyers were paying up", "more traders are piling in").
@@ -56,10 +59,11 @@ Return JSON only:
  "scenario_b": "one sentence: what happens if it fails"}"""
 
 
-def facts(plan: dict, live: dict | None, at) -> dict:
+def facts(plan: dict, live: dict | None, at, horizon_sim: dict | None = None) -> dict:
     """What the model is shown: the plan's numbers, already formatted the way they must be written."""
     from core.qf_alerts import regime_word, window_label
     money = lambda x: f"${x:,.0f}"  # noqa: E731
+    horizon_sim = horizon_sim or plan.get("quantitative") or {}
     out = {
         "direction": regime_word(plan),
         "price_now": money(plan["origin"]),
@@ -78,12 +82,27 @@ def facts(plan: dict, live: dict | None, at) -> dict:
         "draft_written_by_code": {"summary": qf.wire_line(plan), "scenario_a": plan["scenario_a"],
                                   "scenario_b": plan["scenario_b"]},
     }
+    if horizon_sim.get("velocity_ratio") is not None:
+        primary = horizon_sim.get("primary_target") or {}
+        secondary = horizon_sim.get("secondary_target") or {}
+        out["velocity_directive"] = {
+            "velocity_ratio": f"{float(horizon_sim['velocity_ratio']):.2f}x normal",
+            "velocity_side": horizon_sim.get("velocity_side"),
+            "active_sigma_band": horizon_sim.get("active_sigma_band"),
+            "higher_timeframe_bias": horizon_sim.get("higher_tf_alignment"),
+            "primary_target": (f"{money(primary['price'])} at {at(primary['t_ms'])}"
+                               if primary.get("price") is not None and primary.get("t_ms") is not None else None),
+            "secondary_rotation": (f"{money(secondary['price'])} at {at(secondary['t_ms'])}"
+                                  if secondary.get("price") is not None and secondary.get("t_ms") is not None else None),
+            "three_line_directive": horizon_sim.get("three_line_directive") or [],
+        }
     if plan.get("replaces"):
         out["note"] = "This replaces an earlier plan today that was cancelled when price broke its line."
     return out
 
 
-def _allowed(plan: dict, live: dict | None) -> tuple[list[float], set[str], set[int]]:
+def _allowed(plan: dict, live: dict | None,
+             horizon_sim: dict | None = None) -> tuple[list[float], set[str], set[int]]:
     from core.qf_alerts import _clock
     prices = [plan["origin"], plan["projected_high"]["price"], plan["projected_low"]["price"],
               *plan["invalidation"].values(), *(plan.get("range_68") or [])]
@@ -93,6 +112,17 @@ def _allowed(plan: dict, live: dict | None) -> tuple[list[float], set[str], set[
     times = {plan["created_ms"], plan["end_ms"], plan["projected_high"]["t_ms"], plan["projected_low"]["t_ms"]}
     times |= {w[k] for w in plan.get("windows") or [] for k in ("start_ms", "end_ms")}
     clocks = {c for t in times for c in _clock(int(t))}
+    horizon_sim = horizon_sim or plan.get("quantitative") or {}
+    for key in ("primary_target", "secondary_target", "projected_high", "projected_low"):
+        target = horizon_sim.get(key) or {}
+        if target.get("price") is not None:
+            prices.append(float(target["price"]))
+        if target.get("t_ms") is not None:
+            times.add(int(target["t_ms"]))
+    prices += [float(horizon_sim[key]) for key in ("sigma1_dn", "sigma1_up", "sigma2_dn",
+                                                    "sigma2_up", "sigma3_dn", "sigma3_up")
+               if horizon_sim.get(key) is not None]
+    prices += [float(value) for value in (horizon_sim.get("invalidation") or {}).values()]
     p = plan["p_scenario_a"]
     pcts = {round(p * 100), round((1 - p) * 100), 68}
     pcts |= {round(lv["p_touch"] * 100) for lv in plan.get("levels") or []}
@@ -106,9 +136,10 @@ OPPOSITE = {"bullish": ("bearish", "leans down"), "bearish": ("bullish", "leans 
             "neutral": ("bullish", "bearish")}
 
 
-def check(text: str, plan: dict, live: dict | None = None) -> list[str]:
+def check(text: str, plan: dict, live: dict | None = None,
+          horizon_sim: dict | None = None) -> list[str]:
     """Why this text may not be shown, or [] when it may."""
-    prices, clocks, pcts = _allowed(plan, live)
+    prices, clocks, pcts = _allowed(plan, live, horizon_sim)
     problems = []
     for num, k in PRICE_RE.findall(text):
         x = float(num.replace(",", "")) * (1000 if k else 1)
@@ -148,7 +179,8 @@ def _ask(settings, system: str, user: str) -> dict | None:
     return asyncio.run(go())
 
 
-def write(plan: dict, live: dict | None = None, settings=None, ask=None) -> dict | None:
+def write(plan: dict, live: dict | None = None, settings=None, ask=None,
+          horizon_sim: dict | None = None) -> dict | None:
     """The checked AI text for this plan: {"summary", "scenario_a", "scenario_b", "model"}, or a dict with
     "rejected" saying why the code's own text stands. None when there is nothing to ask (no key, offline,
     a locked day, an event-regime day: the code's sentence names the event and nothing may replace it).
@@ -166,7 +198,8 @@ def write(plan: dict, live: dict | None = None, settings=None, ask=None) -> dict
         if settings is None:
             return None
         ask = lambda s, u: _ask(settings, s, u)  # noqa: E731
-    user = "The computed plan:\n" + json.dumps(facts(plan, live, at_label), indent=1, ensure_ascii=False)
+    user = "The computed plan:\n" + json.dumps(
+        facts(plan, live, at_label, horizon_sim), indent=1, ensure_ascii=False)
     try:
         got = ask(SYSTEM, user)
     except Exception as e:  # noqa: BLE001 - the code's text stands; the plan is not held up
@@ -178,7 +211,7 @@ def write(plan: dict, live: dict | None = None, settings=None, ask=None) -> dict
         return {"rejected": "the reply was missing a part"}
     if len(out["summary"]) > MAX_SUMMARY_CHARS or max(len(out["scenario_a"]), len(out["scenario_b"])) > MAX_LINE_CHARS:
         return {"rejected": "the reply was too long"}
-    problems = check(" ".join(out.values()), plan, live)
+    problems = check(" ".join(out.values()), plan, live, horizon_sim)
     if problems:
         log.warning("quant forecast write-up rejected: %s", "; ".join(problems[:4]))
         return {"rejected": "; ".join(problems[:3])}

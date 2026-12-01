@@ -120,14 +120,15 @@ def test_all_horizon_specs_and_paths():
             assert 0.0 <= lv["p_touch"] <= 1.0
 
 
-def test_daily_horizon_delegates_without_replacing_store_plan():
+def test_daily_horizon_uses_unified_simulation_without_replacing_store_plan():
     m = _market()
     plan = _daily_plan()
     sim = qf_horizons.build_horizon("1d", m, plan["created_ms"] + 1000, plan)
     assert sim["available"]
-    assert sim["delegated"] is True
-    assert sim["daily_plan"]["origin"] == plan["origin"]
-    assert sim["projected_high"]["price"] == plan["projected_high"]["price"]
+    assert not sim.get("delegated")
+    assert sim["origin"] == round(m.spot.last, 2)
+    assert sim["projected_candle"] == "4h"
+    assert len(sim["projected_candles"]) == 6
     assert plan["version"] == 0
 
 
@@ -168,7 +169,8 @@ def test_daily_timeline_uses_pkt_only():
     horizon_sim = qf_horizons.build_horizon("4h", _market(), plan["created_ms"])
     rendered = panels.qf_timeline_html(plan, plan["created_ms"] + HOUR,
                                        horizon_sim=horizon_sim)
-    assert all(label in rendered for label in ("Range path:", "Sigma breakout:", "Strong trend:"))
+    assert all(label in rendered for label in (
+        "Primary Call:", "Velocity &amp; Sigma Escalation:", "Hard Invalidation:"))
     assert "Correlated:" in rendered
     assert "UTC" not in rendered
 
@@ -197,9 +199,9 @@ def test_exact_projected_candle_resolution_and_ohlc():
             assert candle_row["open"] != candle_row["close"]
             assert candle_row["projected_close_label"].startswith("Close ~$")
             assert candle_row["time_pkt"].endswith(" PKT") and "UTC" not in candle_row["time_pkt"]
+            expected_time = window_open + (index if horizon == "1d" else index + 1) * interval
             assert candle_row["timestamp_ms"] == min(
-                window_open + (index + 1) * interval,
-                qf_horizons.window_bounds(horizon, 1_700_100_000_000)[1])
+                expected_time, qf_horizons.window_bounds(horizon, 1_700_100_000_000)[1])
             assert abs(candle_row["close"] - candle_row["open"]) >= (
                 0.25 * (candle_row["high"] - candle_row["low"]) - 1e-9)
             assert candle_row["high"] > max(candle_row["open"], candle_row["close"])
@@ -234,7 +236,7 @@ def test_horizon_sequence_chart_overlays_and_correlation():
     assert sequence["first_target"]["t_ms"] <= sequence["second_target"]["t_ms"]
     for target in (sequence["first_target"], sequence["second_target"]):
         assert target["time_pkt"].endswith(" PKT") and "UTC" not in target["time_pkt"]
-    if sim["projected_high"]["t_ms"] < sim["projected_low"]["t_ms"]:
+    if sim["primary_target_side"] == "UP":
         assert sequence["first_target"]["name"] == "projected_high"
     else:
         assert sequence["first_target"]["name"] == "projected_low"
@@ -271,6 +273,137 @@ def test_horizon_sequence_chart_overlays_and_correlation():
         assert payload["projected_close"]["price"] == payload["projected_candles"][-1]["close"]
         expected_sr = "1d" if horizon in ("4h", "1d") else horizon
         assert payload["structural_zones"]["timeframe"] == expected_sr
+
+
+def test_velocity_selects_primary_sigma_and_decisive_directive(monkeypatch):
+    m = _market()
+    now = 1_700_100_000_000
+    for ratio, band, sigma_key in (
+        (1.14, "1σ", "sigma1_up"),
+        (1.15, "2σ", "sigma2_up"),
+        (1.65, "3σ", "sigma3_up"),
+    ):
+        monkeypatch.setattr(
+            qf_horizons, "_velocity_metrics",
+            lambda *_args, _ratio=ratio, _band=band: {
+                "velocity_ratio": _ratio, "velocity_side": "UP",
+                "live_step_velocity": 0.02, "expected_step_sigma": 0.01,
+                "active_sigma_band": _band, "velocity_expansion_factor": 1.0,
+            })
+        sim = qf_horizons.build_horizon("4h", m, now)
+        assert sim["active_sigma_band"] == band
+        assert sim["projected_high"]["price"] == sim[sigma_key]
+        assert abs(sim["projected_close"]["price"] - sim[sigma_key]) <= 0.02
+        primary, escalation, invalidation = sim["three_line_directive"]
+        assert "Primary Call: BULLISH" in primary
+        assert f"±{band}" in primary and " PKT" in primary
+        assert f"{ratio:.2f}x normal" in escalation
+        assert "accelerates into" in escalation
+        assert "Hard Invalidation:" in invalidation and "$" in invalidation
+        first, second = sim["path_sequence"]["first_target"], sim["path_sequence"]["second_target"]
+        assert first["t_ms"] != second["t_ms"]
+        assert second["t_ms"] - first["t_ms"] >= qf_horizons.HORIZONS["4h"].projected_candle_ms
+
+
+def test_path_sequence_separates_equal_target_timestamps():
+    stamp = 1_700_100_000_000
+    sequence = qf_horizons._path_sequence(
+        {"price": 105_000, "t_ms": stamp},
+        {"price": 95_000, "t_ms": stamp},
+        101_000, "1d")
+    assert sequence["second_target"]["t_ms"] - sequence["first_target"]["t_ms"] >= 4 * HOUR
+
+
+def test_daily_horizon_is_unified_six_step_cascade_and_top_down_aligned():
+    m = _market()
+    now = 1_700_100_000_000
+    bundle = qf_horizons.build_horizon_bundle(m, now, _daily_plan())
+    daily = bundle["1d"]
+    assert len(daily["projected_candles"]) == 6
+    expected_pkt_starts = ["05:00", "09:00", "13:00", "17:00", "21:00", "01:00"]
+    assert [row["time_pkt"][:5] for row in daily["projected_candles"]] == expected_pkt_starts
+    higher = bundle["1M"].get("directional_regime")
+    if daily.get("scenario_b") != "Counter-trend pullback" and higher in ("bullish", "bearish"):
+        assert daily["directional_regime"] == higher
+
+
+def test_legacy_daily_horizon_row_is_superseded_by_unified_cascade():
+    from core.qf_selfaudit import ensure_horizon_plan
+    from core.store import Store
+
+    m = _market()
+    now = 1_700_100_000_000
+    opened, closed = qf_horizons.window_bounds("1d", now)
+    store = Store(":memory:")
+    store.put_qf_horizon_plan(
+        "1d", opened, closed, now, 0,
+        {"available": True, "horizon": "1d", "delegated": True})
+
+    row = ensure_horizon_plan(store, m, "1d", now, _daily_plan())
+
+    assert row["version"] == 1
+    assert not row["payload"].get("delegated")
+    assert len(row["payload"]["projected_candles"]) == 6
+    assert store.qf_horizon_plan("1d", opened)["version"] == 1
+    assert store.qf_horizon_plans("1d", 5)[-1]["status"] == "SUPERSEDED"
+    store.close()
+
+
+def test_secondary_chart_payload_has_history_and_three_sigma_cones():
+    from ui.charts import build_qf_horizon_chart_html
+
+    m = _market()
+    now = 1_700_100_000_000
+    sim = qf_horizons.build_horizon("4h", m, now)
+    payload = qf_horizon_chart_payload(sim, m.spot.frames["1h"], now_ms=now)
+    chart_html = build_qf_horizon_chart_html(sim, m.spot.frames["1h"], now_ms=now)
+    assert payload["projectedOnly"] is False
+    assert payload["candles"]
+    assert payload["path"]
+    assert payload["bandHigh"] and payload["band95High"] and payload["band997High"]
+    assert "CandlestickSeries" in chart_html
+    assert "median.attachPrimitive(new Cone" in chart_html
+
+
+def test_primary_chart_includes_faded_previous_window_candles_and_verdict():
+    from ui.charts import build_qf_projected_candles_chart_html
+
+    m = _market()
+    now = 1_700_100_000_000
+    sim = qf_horizons.build_horizon("4h", m, now)
+    sim["previous_window_verdict"] = {
+        "met": True, "window_close_ms": now - HOUR,
+        "projected_candles": [{
+            "timestamp_ms": now - 2 * HOUR, "open": 100_000, "high": 101_000,
+            "low": 99_000, "close": 100_500,
+        }],
+        "outcome": {"close": 100_400},
+    }
+
+    payload = qf_horizon_chart_payload(sim, m.spot.frames["1h"], now_ms=now)
+    rendered = build_qf_projected_candles_chart_html(
+        sim, m.spot.frames["1h"], now_ms=now)
+
+    assert payload["projectedOnly"] is False
+    assert payload["previousWindow"]["candles"][0]["close"] == 100_500
+    assert payload["previousWindow"]["label"] == "✓ MET"
+    assert "faded: previous window" in rendered
+    assert "rgba(125,135,150,0.12)" in rendered
+
+
+def test_horizon_overview_shows_previous_window_verdict_banner():
+    sim = qf_horizons.build_horizon("4h", _market(), 1_700_100_000_000)
+    sim["previous_window_verdict"] = {
+        "met": False, "summary": "Prior range overshot",
+        "high_accuracy_pct": 98.42, "low_accuracy_pct": 96.75,
+        "close_accuracy_pct": 99.12,
+    }
+    rendered = panels.qf_horizon_overview_html(sim)
+    assert "✗ MISSED" in rendered
+    assert "Previous window" in rendered
+    assert "98.42%" in rendered and "96.75%" in rendered and "99.12%" in rendered
+    sim["previous_window_verdict"]["met"] = True
+    assert "✓ MET" in panels.qf_horizon_overview_html(sim)
 
 
 def test_horizon_chart_payload_keeps_projected_candles_future_only():
@@ -352,7 +485,8 @@ def test_all_horizon_payloads_are_json_safe_and_breakdowns_complete():
                                            "Friday", "Saturday", "Sunday"))
     assert "Projected high" in overview and "Projected low" in overview
     assert "Expected sequence" in overview and "Short Zone" in overview and "Long Zone" in overview
-    assert all(label in overview for label in ("Range path:", "Sigma breakout:", "Strong trend:"))
+    assert all(label in overview for label in (
+        "Primary Call:", "Velocity &amp; Sigma Escalation:", "Hard Invalidation:"))
     assert "UTC" not in overview
 
 
@@ -406,7 +540,7 @@ def test_open_alerts_use_unique_store_keys_for_all_horizons():
         assert ("Trending" in event.headline or "Choppy" in event.headline)
         assert "First hit" in event.headline and "Short $" in event.headline and "Long $" in event.headline
         assert "UTC" not in event.headline and " PKT" in event.headline
-        assert "1. Range path:" in event.headline and "3. Strong trend:" in event.headline
+        assert "1. Primary Call:" in event.headline and "3. Hard Invalidation:" in event.headline
         assert "alpha" not in event.headline.lower() and "beta" not in event.headline.lower()
         assert store.add_market_alert(fire_at, event.kind, event.dedup_key, event.headline) is not None
         assert store.add_market_alert(fire_at, event.kind, event.dedup_key, event.headline) is None

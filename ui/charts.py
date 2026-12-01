@@ -543,6 +543,14 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
         for c in (sim.get("projected_candles") or [])
         if int(c.get("timestamp_ms") or 0) > projection_start_ms
     ]
+    previous_verdict = sim.get("previous_window_verdict") or {}
+    previous_candles = [
+        {"time": int(candle["timestamp_ms"]) // 1000,
+         "open": float(candle["open"]), "high": float(candle["high"]),
+         "low": float(candle["low"]), "close": float(candle["close"])}
+        for candle in (previous_verdict.get("projected_candles") or [])
+        if candle.get("timestamp_ms") is not None
+    ]
     boxes = []
     trade_zones = sim.get("trade_zones") or {}
     structure = str(sim.get("market_structure") or "")
@@ -576,6 +584,13 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
         lines.append({"price": magnet_price, "kind": "primaryLiqMagnet",
                       "color": p["down"], "style": "dotted",
                       "title": f"Primary Liq Magnet ${magnet_price:,.0f}"})
+    dealer_levels = [
+        {"price": float(level["price"]), "title": str(level.get("label") or "Dealer level"),
+         "color": p["down"] if level.get("side") == "above" else p["up"]}
+        for level in (sim.get("level_odds") or [])
+        if level.get("label") in ("Call Wall", "Put Wall", "Zero Gamma Flip")
+        and level.get("price") is not None
+    ][:3]
     return {"theme": {k: p[k] for k in ("panel", "border", "grid", "text", "muted", "accent", "up", "down", "now")},
             "horizon": horizon,
             "candles": candles, "whitespace": [{"time": t} for t in future],
@@ -584,6 +599,14 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
             "band95High": band95_h, "band95Low": band95_l,
             "band997High": band997_h, "band997Low": band997_l,
             "projectedCandles": projected_candles,
+            "previousWindow": {
+                "candles": previous_candles,
+                "met": bool(previous_verdict.get("met")),
+                "label": "✓ MET" if previous_verdict.get("met") else "✗ MISSED",
+                "closeTime": int(previous_verdict.get("window_close_ms") or 0) // 1000,
+                "closePrice": (previous_verdict.get("outcome") or {}).get("close"),
+            } if previous_candles else None,
+            "dealerLevels": dealer_levels,
             "boxes": boxes, "lines": lines,
             "projectedOnly": False,
             "now": cutoff_ms // 1000 if cutoff_ms else projection_start,
