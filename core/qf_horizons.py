@@ -711,7 +711,9 @@ def _three_line_directive(sim: dict) -> list[str]:
     money = lambda value: f"${float(value):,.0f}" if value is not None else "—"
     return [
         f"1. Range path: First touches {money(first.get('price'))} around {first_time}, "
-        f"then moves to {money(second.get('price'))} by {second_time} (closing near {money(close)}).",
+        f"then moves to {money(second.get('price'))} by {second_time} (closing near {money(close)})."
+        + (f" · Correlated: {sim.get('cross_horizon_correlation') or sim.get('higher_tf_alignment')}"
+           if sim.get("cross_horizon_correlation") or sim.get("higher_tf_alignment") else ""),
         f"2. Sigma breakout: If volatility pierces the range, expect expansion into the ±2σ/±3σ band "
         f"({money(sigma_down)} – {money(sigma_up)}) before reverting.",
         f"3. Strong trend: If momentum holds beyond {money(breakout)}, price will not pull back—it will "
@@ -832,7 +834,8 @@ def _higher_tf_alignment(horizon: str, net_score: float,
 
 
 def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
-                         existing_horizons: dict[str, dict] | None = None) -> dict[str, dict]:
+                         existing_horizons: dict[str, dict] | None = None,
+                         store=None) -> dict[str, dict]:
     """Build the four QF horizons in high-to-low order so lower views inherit higher-timeframe bias."""
     bundle: dict[str, dict] = {}
     for horizon in ("1M", "1w", "1d", "4h"):
@@ -844,7 +847,7 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
             continue
         context = {key: bundle[key] for key in ("1M", "1w", "1d") if key in bundle}
         sim = build_horizon(horizon, m, now_ms, daily_plan=daily_plan,
-                            higher_tf_context=context)
+                            higher_tf_context=context, store=store)
         bundle[horizon] = sim
     directions = {key: str(value.get("directional_regime") or "neutral").lower()
                   for key, value in bundle.items() if value.get("available")}
@@ -852,7 +855,7 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
     correlation = " · ".join(
         f"{key.upper()} {arrows.get(directions[key], '↔')}" if key in directions
         else f"{key.upper()} unavailable"
-        for key in ("4h", "1d", "1w", "1M"))
+        for key in ("1M", "1w", "1d", "4h"))
     for sim in bundle.values():
         sim["cross_horizon_correlation"] = correlation
     for horizon, sim in bundle.items():
@@ -920,21 +923,42 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
             sim["path_sequence"] = _path_sequence(
                 sim.get("projected_high") or {}, sim.get("projected_low") or {}, previous,
                 horizon)
-            sim["three_line_directive"] = _three_line_directive(sim)
             sim["step_breakdown"] = _step_breakdown(
                 horizon, candles, sim.get("volatility_schedule") or {})
+        sim["three_line_directive"] = _three_line_directive(sim)
     return bundle
 
 
 def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
-                  higher_tf_context: dict[str, dict] | None = None) -> dict:
+                  higher_tf_context: dict[str, dict] | None = None, store=None) -> dict:
     """Build one independent horizon forecast.  1d delegates to the existing live plan."""
     if horizon not in HORIZONS:
         raise KeyError(f"unknown horizon {horizon}")
+    from core.qf_selfaudit import get_calibrated_sigma_multiplier
+    calibration_multiplier = get_calibrated_sigma_multiplier(store, horizon)
     if horizon == "1d":
         if daily_plan is None:
             return {"available": False, "horizon": "1d", "reason": "no active 05:00 PKT daily plan"}
-        sim = _daily_simulation(daily_plan, daily_plan, higher_tf_context)
+        calibrated_daily_plan = json_safe_copy(daily_plan)
+        origin = float(calibrated_daily_plan.get("origin") or 0.0)
+
+        def scale_about_origin(value: float) -> float:
+            return round(origin + (float(value) - origin) * calibration_multiplier, 2)
+
+        for key in ("projected_high", "projected_low"):
+            level = calibrated_daily_plan.get(key) or {}
+            if level.get("price") is not None:
+                level["price"] = scale_about_origin(level["price"])
+        for key in ("range_68", "range_95", "range95", "range997"):
+            values = calibrated_daily_plan.get(key)
+            if isinstance(values, (list, tuple)):
+                calibrated_daily_plan[key] = [scale_about_origin(value) for value in values]
+        for hour in calibrated_daily_plan.get("hours") or []:
+            for key in ("median", "band_low", "band_high"):
+                if hour.get(key) is not None:
+                    hour[key] = scale_about_origin(hour[key])
+        sim = _daily_simulation(calibrated_daily_plan, calibrated_daily_plan, higher_tf_context)
+        sim["sigma_calibration_multiplier"] = calibration_multiplier
         iv_atm, iv_skew = _iv_from_m(m)
         iv_ann = iv_atm / 100.0 if iv_atm is not None else None
         garch_meta = (daily_plan or {}).get("garch") or {}
@@ -982,7 +1006,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         sim["higher_tf_drift_scale"] = drift_scale
         sim["range_95"] = sim["range_95"]
         sim["gamma"] = _gamma(m, "intraday")
-        sim["daily_plan"] = enrich_daily_plan(daily_plan)
+        sim["daily_plan"] = enrich_daily_plan(calibrated_daily_plan)
         r68 = sim.get("range_68") or [float(sim["origin"]), float(sim["origin"])]
         r95 = sim.get("range95") or sim.get("range_95") or r68
         spread68 = max(0.0, float(r68[1]) - float(r68[0])) / 2.0
@@ -1084,7 +1108,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     gamma = _gamma(m, spec.gamma_desk)
     gamma_scale = 0.88 if gamma.get("available") and gamma.get("regime") == "positive" else \
                   1.12 if gamma.get("available") and gamma.get("regime") == "negative" else 1.0
-    sigmas = [s * gamma_scale for s in sigmas]
+    sigmas = [s * gamma_scale * calibration_multiplier for s in sigmas]
 
     skew_tail = _clip((iv_skew or 0.0) / 40.0, -0.25, 0.25)
     terminal_sigma = math.sqrt(sum(s * s for s in sigmas))
@@ -1299,6 +1323,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         "iv_weight": spec.iv_weight,
         "gamma_regime": gamma.get("regime"),
         "gamma_scale": gamma_scale,
+        "sigma_calibration_multiplier": calibration_multiplier,
         "gamma": gamma,
         "sigma_per_bar": [round(s, 8) for s in sigmas],
         "trajectory": [round(float(v), 2) for v in trajectory],

@@ -2810,9 +2810,19 @@ def qf_plain_outlook_html(sim: dict) -> str:
 def qf_horizon_audit_html(audit: dict) -> str:
     """Horizon mistake review from completed forecast windows."""
     windows = int(audit.get("windows") or 0)
+    logbook = audit.get("logbook") or []
+    multiplier = float(audit.get("calibration_multiplier") or 1.0)
     if not windows:
-        return card_html("Horizon Self-Audit & Mistake Review",
-                         "<p class='muted'>No closed horizon window has been graded yet.</p>")
+        body = ("<div class='ti-grid3'>"
+                + _kv("Graded windows", "0")
+                + _kv("Direction hits", "0/0")
+                + _kv("Active sigma multiplier", f"×{multiplier:.2f}")
+                + "</div><p class='muted'>No closed horizon window has been graded yet.</p>")
+        if logbook:
+            body += "<p class='muted'>Persisted audit history</p><ul>" + "".join(
+                f"<li>{html.escape(str(item.get('lesson') or 'Graded outcome saved'))}</li>"
+                for item in logbook[:5]) + "</ul>"
+        return card_html("Horizon Self-Audit & Mistake Review", body)
     direction = int(audit.get("direction_hit") or 0)
     invalid = int(audit.get("invalidation_held") or 0)
     high = int(audit.get("high_hit") or 0)
@@ -2821,13 +2831,18 @@ def qf_horizon_audit_html(audit: dict) -> str:
     body = ("<div class='ti-grid3'>"
             + _kv("Closed windows", str(windows))
             + _kv("Direction hits", f"{direction}/{windows}")
-            + _kv("Invalidation held", f"{invalid}/{windows}")
+            + _kv("Active sigma multiplier", f"×{multiplier:.2f}")
             + "</div><div class='ti-grid3'>"
+            + _kv("Invalidation held", f"{invalid}/{windows}")
             + _kv("Projected high hits", f"{high}/{windows}")
             + _kv("Projected low hits", f"{low}/{windows}")
             + _kv("Volatility tier hits", f"{tier}/{windows}")
             + "</div>")
     body += f"<p class='muted'>{html.escape(str(audit.get('mistake') or '—'))}</p>"
+    if logbook:
+        body += "<p class='muted'>Persisted audit history</p><ul>" + "".join(
+            f"<li>{html.escape(str(item.get('lesson') or 'Graded outcome saved'))}</li>"
+            for item in logbook[:5]) + "</ul>"
     return card_html("Horizon Self-Audit & Mistake Review", body,
                      "warn" if audit.get("mistake") else "neutral")
 
@@ -2850,11 +2865,17 @@ def qf_horizon_overview_html(sim: dict) -> str:
                        f"TRENDING {regime}" if regime in ("BULLISH", "BEARISH") else "CHOPPY RANGE")
     tone = "up" if "BULLISH" in structure_label else "down" if "BEARISH" in structure_label else "neutral"
     inv_text = " / ".join(f"{side} {money(value)}" for side, value in inv.items()) or "—"
-    correlation = str(sim.get("cross_horizon_correlation") or sim.get("higher_tf_alignment") or "Not available")
+    correlation = str(sim.get("cross_horizon_correlation") or sim.get("higher_tf_alignment")
+                      or "Higher-horizon context unavailable")
+    directive = sim.get("three_line_directive") or []
     body = (f"<p class='ti-wire-head'><strong>{html.escape(sim.get('horizon_label') or 'Horizon')}</strong> "
             f"{chip(structure_label, tone)}</p>"
             f"<p class='muted'>Correlated: {html.escape(correlation)}</p>"
-            "<div class='ti-grid3'>"
+            + ("<div class='ti-wire-line'><strong>3-Line Plain-English Directive</strong><ol>" + "".join(
+                f"<li>{html.escape(str(line).split(' · Correlated:', 1)[0].split('. ', 1)[-1])}</li>"
+                for line in directive
+            ) + "</ol></div>" if directive else "")
+            + "<div class='ti-grid3'>"
             + _kv("Projected high", f"{money(hi.get('price'))} "
                   f"<span class='muted'>{html.escape(at_label(hi.get('t_ms'), include_date) if hi.get('t_ms') else '—')}</span>")
             + _kv("Projected low", f"{money(lo.get('price'))} "
@@ -2874,11 +2895,6 @@ def qf_horizon_overview_html(sim: dict) -> str:
                  f"1st: Hit {money(first.get('price'))} at {html.escape(first_time)} "
                  f"→ 2nd: Move to {money(second.get('price'))} at {html.escape(second_time)} "
                  f"→ Close ~{money(close_price)}</p>")
-    directive = sim.get("three_line_directive") or []
-    if directive:
-        body += "<div class='ti-wire-line'><strong>Path &amp; sigma outlook</strong><ol>" + "".join(
-            f"<li>{html.escape(str(line).split('. ', 1)[-1])}</li>" for line in directive
-        ) + "</ol></div>"
     zones = sim.get("trade_zones") or {}
     short_zone, long_zone = zones.get("short_zone") or {}, zones.get("long_zone") or {}
     if short_zone or long_zone:
@@ -2978,9 +2994,14 @@ def qf_timeline_html(plan: dict, now_ms: int, h1=None, horizon_sim: dict | None 
     cls = {"COMPLETED_FADED": "done", "ACTIVE_HIGHLIGHTED": "active", "PENDING": "pending"}
     body = ""
     directive = (horizon_sim or {}).get("three_line_directive") or plan.get("three_line_directive") or []
+    correlation = (horizon_sim or {}).get("cross_horizon_correlation") or \
+        (horizon_sim or {}).get("higher_tf_alignment")
+    if correlation:
+        body += f"<p class='muted'>Correlated: {html.escape(str(correlation))}</p>"
     if directive:
-        body += "<div class='ti-wire-line'><strong>Path &amp; sigma outlook</strong><ol>" + "".join(
-            f"<li>{html.escape(str(line).split('. ', 1)[-1])}</li>" for line in directive
+        body += "<div class='ti-wire-line'><strong>3-Line Plain-English Directive</strong><ol>" + "".join(
+            f"<li>{html.escape(str(line).split(' · Correlated:', 1)[0].split('. ', 1)[-1])}</li>"
+            for line in directive
         ) + "</ol></div>"
     for n in nodes:
         (_, ks), (_, ke) = _clock(n["start_ms"]), _clock(n["end_ms"])

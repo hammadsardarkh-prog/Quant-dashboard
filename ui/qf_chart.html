@@ -12,63 +12,64 @@ const P = __PAYLOAD__;
 // is written over the candles.
 const T = P.theme, LW = LightweightCharts, el = document.getElementById('chart');
 const legend = document.getElementById('legend');
-// Quant Forecast timestamps are displayed in Pakistan Standard Time (UTC+5).
+// Quant Forecast timestamps are displayed in Pakistan Standard Time.
 const pad = n => String(n).padStart(2, '0');
 const DAYS = ['Sun','Mon','Tue','Wed','Thu','Fri','Sat'];
+const MONS = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
 const pktDate = t => new Date(t * 1000 + 5 * 3600 * 1000);
 const hm = d => pad(d.getUTCHours()) + ':' + pad(d.getUTCMinutes());
 const full = t => { const k = pktDate(t);
-  const date = P.horizon === '1w' || P.horizon === '1M' ? DAYS[k.getUTCDay()] + ' ' + pad(k.getUTCDate()) + ' · ' : '';
+  const date = P.horizon === '1w' || P.horizon === '1M'
+    ? DAYS[k.getUTCDay()] + ' ' + pad(k.getUTCDate()) + ' ' + MONS[k.getUTCMonth()] + ' ' + k.getUTCFullYear() + ' · ' : '';
   return date + hm(k) + ' PKT'; };
 const tick = t => { const k = pktDate(t);
-  const date = P.horizon === '1w' || P.horizon === '1M' ? DAYS[k.getUTCDay()] + ' ' + pad(k.getUTCDate()) + ' · ' : '';
+  const date = P.horizon === '1w' || P.horizon === '1M' ? DAYS[k.getUTCDay()] + ' ' : '';
   return date + hm(k) + ' PKT'; };
 const rgba = (hex, a) => { const h = hex.replace('#', ''); const n = parseInt(h.length === 3 ? h.split('').map(c => c + c).join('') : h, 16);
   return 'rgba(' + (n >> 16 & 255) + ',' + (n >> 8 & 255) + ',' + (n & 255) + ',' + a + ')'; };
 legend.style.background = rgba(T.panel, 0.92); legend.style.color = T.text; legend.style.borderColor = T.border;
 const formations = [...new Set((P.projectedCandles || []).map(c => c.formation).filter(Boolean))];
-legend.textContent = 'Projected candles · Green: bullish · Red: bearish · ◇ Prime volatility · ● Pivot / reversal' +
-  ' · Lines: projected high/low · ±3σ cascade · invalidation' +
-  (formations.length ? ' · ' + formations.join(' / ') : '');
+legend.textContent = P.projectedOnly
+  ? 'Projected OHLC · Green: bullish · Red: bearish · ◇ Prime · ● Pivot'
+  : 'Median trajectory · 68% (±1σ) · 95% (±2σ) · 99.7% (±3σ)';
 const chart = LW.createChart(el, {
   width: el.clientWidth, height: __HEIGHT__,
   layout: { background: { type: 'solid', color: T.panel }, textColor: T.text, fontFamily: 'Barlow, system-ui, sans-serif', attributionLogo: false },
   grid: { vertLines: { visible: false }, horzLines: { color: T.grid } },
   rightPriceScale: { borderColor: T.border, scaleMargins: { top: 0.08, bottom: 0.08 } },
   timeScale: { borderColor: T.border, timeVisible: true, secondsVisible: false, rightOffset: 4,
-    barSpacing: 14, minBarSpacing: 10, tickMarkFormatter: tick },
+    barSpacing: 32, minBarSpacing: 28, tickMarkFormatter: tick },
   localization: { timeFormatter: full },
   crosshair: { mode: 0 }, handleScroll: { vertTouchDrag: false },
 });
-const real = chart.addSeries(LW.CandlestickSeries, { upColor: T.panel, downColor: T.down, borderVisible: true, borderUpColor: T.up, borderDownColor: T.down, wickUpColor: T.up, wickDownColor: T.down, priceLineVisible: false, lastValueVisible: false });
-real.setData(P.candles.concat(P.whitespace));
-// Hollow projected candles are the median path, hour by hour; the envelope stays faint and dashed.
-if (!P.projectedOnly && P.proj && P.proj.length) {
-  const proj = chart.addSeries(LW.CandlestickSeries, {
-    upColor: 'rgba(0,0,0,0)', downColor: 'rgba(0,0,0,0)', borderVisible: true,
-    borderUpColor: rgba(T.accent, 0.8), borderDownColor: rgba(T.accent, 0.8),
-    wickUpColor: rgba(T.accent, 0.7), wickDownColor: rgba(T.accent, 0.7),
+let real = null;
+if (P.projectedOnly) {
+  real = chart.addSeries(LW.CandlestickSeries, { upColor: T.panel, downColor: T.down, borderVisible: true,
+    borderUpColor: T.up, borderDownColor: T.down, wickUpColor: T.up, wickDownColor: T.down,
     priceLineVisible: false, lastValueVisible: false });
-  proj.setData(P.proj);
-  ['bandHigh', 'bandLow'].forEach(k => {
-    const s = chart.addSeries(LW.LineSeries, { color: rgba(T.up, 0.3), lineWidth: 1, lineStyle: LW.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
-    s.setData(P[k]);
+  real.setData(P.candles.concat(P.whitespace));
+}
+// The secondary chart is a median line with probability envelopes, never another candle series.
+if (!P.projectedOnly && P.path && P.path.length) {
+  const median = chart.addSeries(LW.LineSeries, { color: T.accent, lineWidth: 2,
+    priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false, title: 'Median trajectory' });
+  median.setData(P.path);
+  [
+    ['bandHigh', '68% (±1σ)', T.up, LW.LineStyle.Dashed, 0.45],
+    ['band95High', '95% (±2σ)', T.muted, LW.LineStyle.Dashed, 0.60],
+    ['band997High', '99.7% (±3σ)', T.down, LW.LineStyle.Dotted, 0.65],
+    ['bandLow', '68% (±1σ)', T.up, LW.LineStyle.Dashed, 0.45],
+    ['band95Low', '95% (±2σ)', T.muted, LW.LineStyle.Dashed, 0.60],
+    ['band997Low', '99.7% (±3σ)', T.down, LW.LineStyle.Dotted, 0.65],
+  ].forEach(([key, title, color, style, alpha]) => {
+    const series = chart.addSeries(LW.LineSeries, { color: rgba(color, alpha), lineWidth: 1,
+      lineStyle: style, priceLineVisible: false, lastValueVisible: false,
+      crosshairMarkerVisible: false, title });
+    series.setData(P[key] || []);
   });
-  if (P.band95High && P.band95Low) {
-    [['band95High','rgba(T.muted,0.22)','dashed'],['band95Low','rgba(T.muted,0.22)','dashed']].forEach(([k,c,style]) => {
-      const s = chart.addSeries(LW.LineSeries, { color: rgba(T.muted, 0.22), lineWidth: 1, lineStyle: LW.LineStyle.Dashed, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
-      s.setData(P[k]);
-    });
-  }
-  if (P.band997High && P.band997Low) {
-    [['band997High',T.down],['band997Low',T.down]].forEach(([k,c]) => {
-      const s = chart.addSeries(LW.LineSeries, { color: rgba(c, 0.38), lineWidth: 1, lineStyle: LW.LineStyle.Dotted, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
-      s.setData(P[k]);
-    });
-  }
 }
 // TradingView-style projected OHLC candlesticks, directly after the real history.
-if (P.projectedCandles && P.projectedCandles.length) {
+if (P.projectedOnly && P.projectedCandles && P.projectedCandles.length) {
   const pc = chart.addSeries(LW.CandlestickSeries, {
     upColor: 'rgba(70,150,120,0.28)', downColor: 'rgba(190,90,90,0.28)',
     borderVisible: true, borderUpColor: 'rgba(110,190,160,0.95)', borderDownColor: 'rgba(220,120,120,0.95)',
@@ -88,7 +89,7 @@ if (P.projectedCandles && P.projectedCandles.length) {
 // right-axis badges: the price lines carry no title, only their axis label. A price line does not stretch
 // the scale, so each badge also gets an invisible series across the forecast, which keeps it on screen.
 const lastT = P.whitespace.length ? P.whitespace[P.whitespace.length - 1].time : (P.candles.length ? P.candles[P.candles.length - 1].time : P.origin);
-P.lines.forEach(l => {
+if (P.projectedOnly) P.lines.forEach(l => {
   real.createPriceLine({ price: l.price, color: l.color, lineWidth: l.style === 'solid' ? 2 : 1,
     lineStyle: l.style === 'solid' ? LW.LineStyle.Solid : LW.LineStyle.Dotted,
     axisLabelVisible: true, title: l.title || '' });
@@ -126,7 +127,7 @@ class Box {
   updateAllViews() { this._views.forEach(v => v.update()); }
   paneViews() { return this._views; }
 }
-P.boxes.forEach(b => real.attachPrimitive(new Box(b)));
+if (P.projectedOnly) P.boxes.forEach(b => real.attachPrimitive(new Box(b)));
 // the "now" anchor: one vertical line, labelled at its head, where the candles end and the forecast begins
 class VLineRenderer {
   constructor(x, color, label) { this._x = x; this._color = color; this._label = label; }
@@ -155,9 +156,9 @@ class VLine {
   updateAllViews() { this._views.forEach(v => v.update()); }
   paneViews() { return this._views; }
 }
-real.attachPrimitive(new VLine(P.now, T.text, 'NOW'));
+if (P.projectedOnly) real.attachPrimitive(new VLine(P.now, T.text, 'NOW'));
 const tooltip = document.getElementById('tooltip');
-chart.subscribeCrosshairMove(param => {
+if (P.projectedOnly) chart.subscribeCrosshairMove(param => {
   const candle = (P.projectedCandles || []).find(c => c.time === param.time);
   if (!candle || param.point === undefined || param.point === null) {
     tooltip.style.display = 'none'; return;

@@ -169,6 +169,7 @@ def test_daily_timeline_uses_pkt_only():
     rendered = panels.qf_timeline_html(plan, plan["created_ms"] + HOUR,
                                        horizon_sim=horizon_sim)
     assert all(label in rendered for label in ("Range path:", "Sigma breakout:", "Strong trend:"))
+    assert "Correlated:" in rendered
     assert "UTC" not in rendered
 
 
@@ -550,6 +551,93 @@ def test_horizon_target_hit_status_is_permanent_after_pullback():
     assert row["status"] == "TARGET HIT" and row["target_hit_ms"] == target_hit_ms
     stored = store.qf_horizon_plan("4h", open_ms)
     assert stored["status"] == "TARGET HIT" and stored["target_hit_ms"] == target_hit_ms
+    store.close()
+
+
+def test_global_refresh_grades_and_latches_target_hit(monkeypatch):
+    from core import qf_selfaudit
+    from core.store import Store
+
+    m = _market()
+    now = 1_700_100_000_000
+    open_ms, close_ms = qf_horizons.window_bounds("4h", now)
+    m.spot.frames["1h"] = pd.DataFrame({
+        "timestamp": [open_ms, open_ms + HOUR, open_ms + 2 * HOUR],
+        "open": [99.5, 100.0, 101.0], "high": [100.5, 102.0, 100.5],
+        "low": [99.0, 99.5, 99.5], "close": [100.0, 101.0, 100.0],
+    })
+    m.spot.last = 100.5
+    store = Store(":memory:")
+    store.put_qf_horizon_plan(
+        "4h", open_ms, close_ms, open_ms, 0,
+        {"available": True, "horizon": "4h", "created_ms": open_ms,
+         "origin": 100.0, "projected_high": {"price": 101.0},
+         "projected_low": {"price": 90.0}, "invalidation": {"below": 1.0}})
+    monkeypatch.setattr(qf_horizons, "build_horizon_bundle", lambda *args, **kwargs: {})
+
+    qf_selfaudit.persist_and_grade(store, m, open_ms + 3 * HOUR)
+
+    row = store.qf_horizon_plan("4h", open_ms)
+    assert row["status"] == "TARGET HIT"
+    assert row["target_hit_ms"] == open_ms + 2 * HOUR
+    store.close()
+
+
+def test_calibrated_sigma_multiplier_adapts_and_stays_bounded():
+    from core.qf_selfaudit import get_calibrated_sigma_multiplier
+    from core.store import Store
+
+    store = Store(":memory:")
+
+    def add_rows(horizon, ratios):
+        for index, ratio in enumerate(ratios):
+            store.put_qf_selfaudit(
+                "horizon", horizon, index + 1, 0, index + 1,
+                {"actual_high": 100 + 50 * ratio, "actual_low": 100 - 50 * ratio,
+                 "projected_high": 150, "projected_low": 50}, "graded")
+
+    add_rows("4h", [1.1, 1.2, 1.3])
+    add_rows("1d", [0.5, 0.6])
+    add_rows("1w", [2.0, 1.8, 1.6])
+
+    assert get_calibrated_sigma_multiplier(store, "4h") == 1.2
+    assert get_calibrated_sigma_multiplier(store, "1d") == 1.0
+    assert get_calibrated_sigma_multiplier(store, "1w") == 1.35
+    store.close()
+
+
+def test_horizon_bundle_uses_calibration_and_pkt_projected_closes():
+    from core.qf_selfaudit import get_calibrated_sigma_multiplier
+    from core.store import Store
+
+    store = Store(":memory:")
+    for horizon in ("4h", "1d", "1w", "1M"):
+        for index in range(3):
+            store.put_qf_selfaudit(
+                "horizon", horizon, index + 1, 0, index + 1,
+                {"actual_high": 160.0, "actual_low": 40.0,
+                 "projected_high": 150.0, "projected_low": 50.0}, "graded")
+
+    bundle = qf_horizons.build_horizon_bundle(
+        _market(), 1_700_100_000_000, _daily_plan(), store=store)
+
+    assert set(bundle) == {"4h", "1d", "1w", "1M"}
+    for horizon, sim in bundle.items():
+        assert sim["sigma_calibration_multiplier"] == get_calibrated_sigma_multiplier(store, horizon)
+        assert sim["sigma_calibration_multiplier"] == 1.2
+        assert sim["projected_close"]["price"] == sim["projected_candles"][-1]["close"]
+        assert sim["projected_close"]["price"] > sim["projected_low"]["price"]
+        assert sim["projected_close"]["price"] < sim["projected_high"]["price"]
+        assert sim["projected_close"]["price"] > 0
+        assert all("UTC" not in row["step"] and "PKT" in row["step"]
+                   for row in sim["step_breakdown"])
+    audit_html = panels.qf_horizon_audit_html({
+        "windows": 3, "direction_hit": 2, "invalidation_held": 2,
+        "high_hit": 1, "low_hit": 2, "volatility_tier_hit": 2,
+        "calibration_multiplier": 1.2,
+    })
+    assert "Active sigma multiplier" in audit_html and "×1.20" in audit_html
+    assert "Direction hits" in audit_html and "2/3" in audit_html
     store.close()
 
 

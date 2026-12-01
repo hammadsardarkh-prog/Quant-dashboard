@@ -337,6 +337,8 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         "actual_volatility_tier": actual_tier,
         "high": round(hi, 2),
         "low": round(lo, 2),
+        "actual_high": round(hi, 2),
+        "actual_low": round(lo, 2),
         "close": round(end, 2),
         "projected_high": round(projected_hi, 2),
         "projected_low": round(projected_lo, 2),
@@ -348,6 +350,35 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     return outcome
 
 
+def get_calibrated_sigma_multiplier(store, horizon: str) -> float:
+    """Scale future sigma bands by the mean realized/projected range of recent graded windows."""
+    if store is None:
+        return 1.0
+    ratios = []
+    for row in store.qf_selfaudits(horizon=horizon, limit=1000):
+        if row.get("source") != "horizon":
+            continue
+        outcome = row.get("outcome") or {}
+        actual_high = outcome.get("actual_high", outcome.get("high"))
+        actual_low = outcome.get("actual_low", outcome.get("low"))
+        projected_high = outcome.get("projected_high")
+        projected_low = outcome.get("projected_low")
+        try:
+            actual_range = float(actual_high) - float(actual_low)
+            projected_range = float(projected_high) - float(projected_low)
+        except (TypeError, ValueError):
+            continue
+        if (not math.isfinite(actual_range) or not math.isfinite(projected_range)
+                or actual_range <= 0 or projected_range <= 0):
+            continue
+        ratios.append(actual_range / projected_range)
+        if len(ratios) == 10:
+            break
+    if len(ratios) < 3:
+        return 1.0
+    return max(0.80, min(1.35, sum(ratios) / len(ratios)))
+
+
 def horizon_audit(store, horizon: str, frames: dict) -> dict:
     """Latest closed-window summary and plain mistake review for one horizon."""
     rows = store.qf_horizon_plans(horizon=horizon, limit=50)
@@ -356,7 +387,8 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
     if not scored:
         return {"horizon": horizon, "windows": 0, "direction_hit": 0,
                 "invalidation_held": 0, "high_hit": 0, "low_hit": 0,
-                "latest": None, "mistake": "No closed-window result yet.", "logbook": logbook}
+                "latest": None, "mistake": "No closed-window result yet.", "logbook": logbook,
+                "calibration_multiplier": get_calibrated_sigma_multiplier(store, horizon)}
     keys = ("direction_hit", "invalidation_held", "high_hit", "low_hit", "volatility_tier_hit")
     out = {"horizon": horizon, "windows": len(scored)}
     out.update({key: sum(1 for row in scored if row["outcome"].get(key)) for key in keys})
@@ -364,6 +396,7 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
     out["latest"] = latest
     out["mistake"] = latest.get("mistake") or "No mistake: direction, limits and projected levels held."
     out["logbook"] = logbook
+    out["calibration_multiplier"] = get_calibrated_sigma_multiplier(store, horizon)
     return out
 
 
@@ -381,7 +414,7 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
         return None
     if prebuilt_payload is None:
         prebuilt_payload = qf_horizons.build_horizon_bundle(
-            m, now_ms, daily_plan=daily_plan).get(horizon)
+            m, now_ms, daily_plan=daily_plan, store=store).get(horizon)
     payload = prebuilt_payload or {}
     if not payload.get("available"):
         return None
@@ -443,7 +476,7 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
                    "direction": regime, "mistake": "The anchored invalidation level was breached."}
         store.update_qf_horizon_plan(row["id"], "INVALIDATED", now_ms, outcome)
         new_payload = qf_horizons.build_horizon_bundle(
-            m, now_ms, daily_plan=daily_plan).get(horizon) or {}
+            m, now_ms, daily_plan=daily_plan, store=store).get(horizon) or {}
         if new_payload.get("available"):
             if horizon == "1d":
                 shift = price - float(new_payload.get("origin") or price)
@@ -506,7 +539,7 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
         else:
             existing[horizon] = row.get("payload") or {}
     bundle = (qf_horizons.build_horizon_bundle(
-        m, now_ms, daily_plan=daily_plan, existing_horizons=existing) if missing else {})
+        m, now_ms, daily_plan=daily_plan, existing_horizons=existing, store=store) if missing else {})
     for horizon in order:
         row = ensure_horizon_plan(store, m, horizon, now_ms, daily_plan,
                                   prebuilt_payload=bundle.get(horizon))

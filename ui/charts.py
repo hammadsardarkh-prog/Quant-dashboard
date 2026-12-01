@@ -438,18 +438,21 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
                              now_ms: int | None = None) -> dict:
     """Serialise a multi-horizon simulation for the existing QF chart shell."""
     p = palette(dark, signal)
+    horizon = str(sim.get("horizon") or "")
+    bar_ms = {
+        "4h": 3_600_000,
+        "1d": 4 * 3_600_000,
+        "1w": 86_400_000,
+        "1M": 7 * 86_400_000,
+    }.get(horizon, 3_600_000)
+    cutoff_ms = int(now_ms or sim.get("created_ms") or 0)
     if frame is None or getattr(frame, "empty", True):
         candles = []
     else:
         df = frame.copy()
-        if now_ms is not None:
-            bar_ms = {
-                "4h": 3_600_000,
-                "1d": 4 * 3_600_000,
-                "1w": 86_400_000,
-                "1M": 7 * 86_400_000,
-            }.get(str(sim.get("horizon")), 3_600_000)
-            df = df[df["timestamp"].astype("int64") + bar_ms <= now_ms].tail(30)
+        if cutoff_ms:
+            df = df[df["timestamp"].astype("int64") + bar_ms <= cutoff_ms]
+        df = df.tail(30)
         candles = [
             {"time": int(row["timestamp"]) // 1000,
              "open": _f(row["open"]), "high": _f(row["high"]),
@@ -457,19 +460,32 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
             for _, row in df.iterrows()
         ]
 
-    origin = int(candles[-1]["time"] * 1000) if candles else int(sim.get("created_ms") or now_ms or 0)
+    last_real_ms = int(candles[-1]["time"] * 1000) if candles else 0
+    last_closed_ms = last_real_ms + bar_ms if last_real_ms else 0
+    projection_start_ms = max(cutoff_ms, last_closed_ms)
+    if not projection_start_ms:
+        projection_start_ms = int(sim.get("created_ms") or 0)
+    projection_start = projection_start_ms // 1000
     trajectory = sim.get("trajectory") or []
     timestamps = sim.get("timestamps") or []
     band68_lo = sim.get("band68_low") or []
     band68_hi = sim.get("band68_high") or []
     band95_lo = sim.get("band95_low") or []
     band95_hi = sim.get("band95_high") or []
-    path = [{"time": origin // 1000, "value": sim["origin"]}]
-    band68_h, band68_l, band95_h, band95_l = [], [], [], []
-    proj = []
-    previous = float(sim["origin"])
+    band997_lo = sim.get("band997_low") or []
+    band997_hi = sim.get("band997_high") or []
+    origin_price = float(sim["origin"])
+    path = [{"time": projection_start, "value": origin_price}]
+    band68_h = [{"time": projection_start, "value": origin_price}]
+    band68_l = [{"time": projection_start, "value": origin_price}]
+    band95_h = [{"time": projection_start, "value": origin_price}]
+    band95_l = [{"time": projection_start, "value": origin_price}]
+    band997_h = [{"time": projection_start, "value": origin_price}]
+    band997_l = [{"time": projection_start, "value": origin_price}]
     for i, value in enumerate(trajectory):
-        t_ms = int(timestamps[i]) if i < len(timestamps) else origin
+        t_ms = int(timestamps[i]) if i < len(timestamps) else projection_start_ms
+        if t_ms <= projection_start_ms:
+            continue
         t = t_ms // 1000
         path.append({"time": t, "value": float(value)})
         if i < len(band68_hi):
@@ -480,11 +496,10 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
             band95_h.append({"time": t, "value": float(band95_hi[i])})
         if i < len(band95_lo):
             band95_l.append({"time": t, "value": float(band95_lo[i])})
-        hi = float(band95_hi[i]) if i < len(band95_hi) else float(value)
-        lo = float(band95_lo[i]) if i < len(band95_lo) else float(value)
-        proj.append({"time": t, "open": previous, "high": max(previous, value, hi),
-                     "low": min(previous, value, lo), "close": float(value)})
-        previous = float(value)
+        if i < len(band997_hi):
+            band997_h.append({"time": t, "value": float(band997_hi[i])})
+        if i < len(band997_lo):
+            band997_l.append({"time": t, "value": float(band997_lo[i])})
 
     lines = []
     high = sim.get("projected_high") or {}
@@ -512,7 +527,7 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
     if sim.get("sigma3_dn") is not None:
         lines.append({"price": float(sim["sigma3_dn"]), "kind": "cascade", "color": p["down"], "style": "dotted"})
 
-    last_real = candles[-1]["time"] if candles else origin // 1000
+    last_real = candles[-1]["time"] if candles else projection_start
     future = [x["time"] for x in path if x["time"] > last_real]
     projected_candles = [
         {"time": int(c["timestamp_ms"]) // 1000,
@@ -526,15 +541,8 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
          "prime": bool(c.get("is_prime_window")),
          "pivot": bool(c.get("is_pivot_window"))}
         for c in (sim.get("projected_candles") or [])
+        if int(c.get("timestamp_ms") or 0) > projection_start_ms
     ]
-    band95_h = [{"time": int(timestamps[i]) // 1000, "value": float(band95_hi[i])}
-                for i in range(min(len(timestamps), len(band95_hi)))]
-    band95_l = [{"time": int(timestamps[i]) // 1000, "value": float(band95_lo[i])}
-                for i in range(min(len(timestamps), len(band95_lo)))]
-    band997_h = [{"time": int(timestamps[i]) // 1000, "value": float((sim.get("band997_high") or band95_hi)[i])}
-                 for i in range(min(len(timestamps), len(sim.get("band997_high") or band95_hi)))]
-    band997_l = [{"time": int(timestamps[i]) // 1000, "value": float((sim.get("band997_low") or band95_lo)[i])}
-                 for i in range(min(len(timestamps), len(sim.get("band997_low") or band95_lo)))]
     boxes = []
     trade_zones = sim.get("trade_zones") or {}
     structure = str(sim.get("market_structure") or "")
@@ -550,8 +558,8 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
         zone_low, zone_high = float(zone.get("low") or 0), float(zone.get("high") or 0)
     if zone_low > 0 and zone_high >= zone_low:
         end_time = (projected_candles[-1]["time"] if projected_candles else
-                    (future[-1] if future else origin // 1000))
-        boxes.append({"t1": origin // 1000, "t2": end_time,
+                    (future[-1] if future else projection_start))
+        boxes.append({"t1": projection_start, "t2": end_time,
                       "p1": zone_low, "p2": zone_high, "kind": zone_key})
     spot_price = float(sim.get("origin") or 0)
     liq_candidates = [
@@ -565,26 +573,21 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
                      key=lambda z: abs((float(z["low"]) + float(z["high"])) / 2 -
                                        float(sim.get("origin") or 0)))
         magnet_price = (float(magnet["low"]) + float(magnet["high"])) / 2
-        half_band = max((float(magnet["high"]) - float(magnet["low"])) / 2,
-                        magnet_price * 0.0005)
-        boxes.append({"t1": origin // 1000,
-                      "t2": projected_candles[-1]["time"] if projected_candles else origin // 1000,
-                      "p1": magnet_price - half_band, "p2": magnet_price + half_band,
-                      "kind": "liq", "label": "Primary Liq Magnet"})
         lines.append({"price": magnet_price, "kind": "primaryLiqMagnet",
                       "color": p["down"], "style": "dotted",
                       "title": f"Primary Liq Magnet ${magnet_price:,.0f}"})
     return {"theme": {k: p[k] for k in ("panel", "border", "grid", "text", "muted", "accent", "up", "down", "now")},
-            "horizon": str(sim.get("horizon") or ""),
+            "horizon": horizon,
             "candles": candles, "whitespace": [{"time": t} for t in future],
-            "path": path, "proj": proj,
+            "path": path,
             "bandHigh": band68_h, "bandLow": band68_l,
             "band95High": band95_h, "band95Low": band95_l,
             "band997High": band997_h, "band997Low": band997_l,
             "projectedCandles": projected_candles,
             "boxes": boxes, "lines": lines,
-            "now": int(now_ms or sim.get("created_ms") or origin) // 1000,
-            "origin": origin // 1000}
+            "projectedOnly": False,
+            "now": cutoff_ms // 1000 if cutoff_ms else projection_start,
+            "origin": projection_start}
 
 
 def build_qf_horizon_chart_html(sim: dict, frame, dark: bool = True, height: int = 520,

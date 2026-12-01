@@ -416,6 +416,18 @@ for _t in _ledger.settled:
     st.sidebar.caption(f"TRAP: {_t['side']} {_t['timeframe']} {_t['status'].replace('_', ' ')}")
 for _p in _ledger.problems:
     st.warning(f"Ledger step unavailable this refresh ({_p}).")
+
+from core import qf_alerts, qf_horizons, qf_selfaudit
+
+_qf_daily_rows = store.qf_plans(qf_alerts.qf.day_start(now_ms))
+_qf_daily_active = next((row for row in reversed(_qf_daily_rows)
+                         if row.get("status") == "active"), None)
+_qf_daily_context = _qf_daily_active.get("payload") if _qf_daily_active else None
+try:
+    qf_selfaudit.persist_and_grade(store, m, now_ms, _qf_daily_context)
+except Exception as _e:  # noqa: BLE001 - keep every app screen grading QF windows
+    st.warning(f"Quant Forecast grading could not refresh ({type(_e).__name__}): {_e}")
+
 if not (m.spot.last or analyses) and store.traps(status="active", limit=1):
     # silence here would leave anchored traps rendering as live with no hint that nothing is
     # checking them against price any more
@@ -1449,9 +1461,7 @@ if screen == "macro":
 
 # ---------- Quant Forecast: the day's computed plan, made and audited by the pass above ----------
 if screen == "qf":
-    from core import qf_alerts, qf_horizons, qf_selfaudit
-    from ui.charts import (render_qf_chart, render_qf_horizon_chart,
-                           render_qf_projected_candles_chart)
+    from ui.charts import render_qf_horizon_chart, render_qf_projected_candles_chart
     panels.render(panels.engine_hero_html(
         9, "Quant Forecast",
         "The day's plan anchored at 05:00 PKT: direction or range, the one-line directive, the low and high "
@@ -1466,18 +1476,6 @@ if screen == "qf":
     ) or "1-Day (24h)"
     _qf_horizon = {"4-Hour": "4h", "1-Day (24h)": "1d", "1-Week": "1w", "1-Month": "1M"}[_qf_horizon_label]
 
-    _qf_daily_rows = store.qf_plans(qf_alerts.qf.day_start(now_ms))
-    _qf_daily_active = next((row for row in reversed(_qf_daily_rows)
-                             if row.get("status") == "active"), None)
-    _qf_daily_context = _qf_daily_active.get("payload") if _qf_daily_active else None
-    try:
-        qf_selfaudit.persist_and_grade(store, m, now_ms, _qf_daily_context)
-    except Exception as _e:  # noqa: BLE001 - keep the forecast visible and surface the refresh failure
-        st.warning(f"Quant Forecast grading could not refresh ({type(_e).__name__}): {_e}")
-    _qf_daily_rows = store.qf_plans(qf_alerts.qf.day_start(now_ms))
-    _qf_daily_active = next((row for row in reversed(_qf_daily_rows)
-                             if row.get("status") == "active"), None)
-    _qf_daily_context = _qf_daily_active.get("payload") if _qf_daily_active else None
     _qf_existing_horizons = {}
     _qf_horizon_rows = {}
     for _existing_horizon in ("1M", "1w", "1d", "4h"):
@@ -1488,6 +1486,7 @@ if screen == "qf":
             _qf_existing_horizons[_existing_horizon] = _existing_row.get("payload") or {}
     _qf_bundle_key = (
         round(float(m.spot.last or 0.0)),
+        int(now_ms // 60_000),
         int((_qf_daily_context or {}).get("version") or 0),
         tuple((horizon, row.get("version"), row.get("status"))
               for horizon, row in sorted(_qf_horizon_rows.items())),
@@ -1499,7 +1498,7 @@ if screen == "qf":
     if _qf_bundle is None:
         _qf_bundle = qf_horizons.build_horizon_bundle(
             m, now_ms, daily_plan=_qf_daily_context,
-            existing_horizons=_qf_existing_horizons)
+            existing_horizons=_qf_existing_horizons, store=store)
         _qf_bundle_cache[_qf_bundle_key] = _qf_bundle
         if len(_qf_bundle_cache) > 8:
             _qf_bundle_cache.pop(next(iter(_qf_bundle_cache)))
@@ -1576,11 +1575,11 @@ if screen == "qf":
                     if _qf_scenario_b:
                         st.caption(f"Scenario A · plan #{_qf_first['version']} · voided "
                                    f"{qf_alerts.at_label(_qf_today[0].get('closed_ms') or now_ms)}")
-                        render_qf_chart(_qf_first, _h1, dark, height=320, signal=signal, now_ms=now_ms)
                         st.caption(f"Scenario B · plan #{_qf_plan['version']} · active")
-                        render_qf_chart(_qf_plan, _h1, dark, height=320, signal=signal, now_ms=now_ms)
                     else:
-                        render_qf_chart(_qf_plan, _h1, dark, height=380, signal=signal, now_ms=now_ms)
+                        st.caption("Forecast path and volatility envelope")
+                    render_qf_horizon_chart(_qf_1d_sim, _qf_4h, dark, height=420,
+                                            signal=signal, now_ms=now_ms)
         with _qf_side:
             from core import qf_selfaudit, qf_weekly
             try:
