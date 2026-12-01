@@ -49,9 +49,12 @@ log = logging.getLogger("mcp_server")
 
 
 def open_store(path: str | None = None) -> Store:
-    """The store, read-only. A path (or QUANT_MCP_STORE) names a file; otherwise the usual store settings."""
+    """The store, read-only. With TURSO_* set it talks to Turso directly (no replica: the worker stopped
+    keeping one on 23 Nov, so the replica file this server used to read froze at that day; and a replica
+    of its own would spend the sync budget that blocked the account). Every tool call is then a few
+    metered reads, nothing is pulled. Without TURSO_*, a path (or QUANT_MCP_STORE) names a local file."""
     p = path or os.environ.get(STORE_ENV, "").strip() or None
-    return Store(p, readonly=True)
+    return Store(p, readonly=True, direct=True)
 
 
 def _guide() -> str:
@@ -242,7 +245,7 @@ def main(argv: list[str] | None = None) -> int:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s",
                         stream=sys.stderr)
     store = open_store(a.store)
-    log.info("store %s (%s), read-only", store.path, store.backend)
+    log.info("store %s (%s%s), read-only", store.path, store.backend, ", direct" if store.direct else "")
     mcp = build(store)
     if not a.http:
         mcp.run(transport="stdio")

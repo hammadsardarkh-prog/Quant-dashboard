@@ -251,3 +251,20 @@ def test_readonly_store_reads_turso_cased_columns(tmp_path):
     assert row["plan"]["desk"] == "weekly" and "PLAN" not in row, "names come back lowercase, once"
     tj = mcp_tools.trade_journal(ro, now_ms=NOW)["trades"]
     assert tj[0]["plan"]["master"] is True and tj[0]["plan"]["targets"][0]["price"] == 62_713.0
+
+
+def test_the_server_opens_the_store_direct_so_it_never_reads_a_frozen_replica(monkeypatch):
+    """1 Dec: the MCP answered with 23 Nov data for a week. It read the worker's replica file as plain SQLite,
+    and the worker, direct to Turso since 23 Nov, never touched that file again. The server now opens the
+    store direct itself; on a machine without TURSO_* that is still the local file."""
+    import mcp_server
+    seen = {}
+
+    class Rec:
+        def __init__(self, path=None, readonly=False, direct=False):
+            seen.update(path=path, readonly=readonly, direct=direct)
+
+    monkeypatch.setattr(mcp_server, "Store", Rec)
+    monkeypatch.setenv("QUANT_MCP_STORE", "/opt/quant/data/trap_intel.turso.db")
+    mcp_server.open_store()
+    assert seen == {"path": "/opt/quant/data/trap_intel.turso.db", "readonly": True, "direct": True}

@@ -178,7 +178,7 @@ if (P.projection && P.projection.length) {
   projectedTag.style.setProperty('--c', T.accent);
   projectedTag.textContent = 'Hollow: median path · dashed: 68% range';
   legend.appendChild(projectedTag);
-});
+}
 const rsi = chart.addSeries(LW.LineSeries, { color: T.accent, lineWidth: 1, priceLineVisible: false, lastValueVisible: true, title: 'RSI 14' }, 1);
 rsi.setData(P.rsi.data);
 [70, 30].forEach(v => rsi.createPriceLine({ price: v, color: T.muted, lineWidth: 1, lineStyle: LW.LineStyle.Dotted, axisLabelVisible: false }));
