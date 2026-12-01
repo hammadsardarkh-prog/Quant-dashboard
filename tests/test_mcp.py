@@ -65,6 +65,20 @@ def seeded(tmp_path):
     assert store.add_side_note(w0, w0 + 2 * H, "TRAP", "trap:1", "TRAP desk: bull trap anchored at 80,425.", category="live")
     assert store.put_recon_score("live", w0, w0 + 4 * H, 80_100.0, 79_900.0, -0.25, "FLAT", "BULL TRAP RISK", True,
                                  "BULL_TRAP", False, 0.3, 0.08)
+    # the 4-horizon forecast (Hammad, 30 Nov): a closed and scored 4h window, the live 4h window, a 1d window
+    hp = {"origin": 80_000.0, "projected_high": {"price": 80_600.0, "t_ms": NOW - 3 * H}, "projected_low": {"price": 79_500.0, "t_ms": NOW - H},
+          "projected_close": {"price": 79_600.0, "t_ms": NOW}, "range_68": [79_400.0, 80_700.0], "range_95": [79_000.0, 81_000.0],
+          "invalidation": {"below": 78_900.0, "above": 81_200.0}, "volatility_tier": "Moderate", "market_structure": "CHOPPY / RANGE-BOUND",
+          "directional_regime": "neutral", "three_line_directive": ["1. Range path: first $80,600 then $79,500.", "2. Sigma breakout.", "3. Strong trend."],
+          "trade_zones": {"short_zone": {"low": 80_500.0, "high": 80_700.0}}, "path_sequence": {"sequence_text": "First rallies to $80,600, then $79,500."},
+          "projected_candles": [{"open": 80_000.0, "close": 80_200.0}], "trajectory": [80_200.0, 79_600.0]}
+    hid = store.put_qf_horizon_plan("4h", NOW - 4 * H, NOW, NOW - 4 * H, 0, hp)
+    assert hid and store.update_qf_horizon_plan(hid, "CLOSED", NOW, {"direction_hit": True, "invalidation_held": True, "high_hit": True,
+                                                                     "low_hit": False, "volatility_tier_hit": False, "high": 80_650.0,
+                                                                     "low": 79_700.0, "close": 79_650.0, "mistake": "Projection missed the low."},
+                                                score=True)
+    assert store.put_qf_horizon_plan("4h", NOW, NOW + 4 * H, NOW + 1_000, 0, {**hp, "origin": 79_650.0})
+    assert store.put_qf_horizon_plan("1d", DAY0, DAY0 + 24 * H, NOW, 0, {**hp, "volatility_tier": "High"})
     return store, plan
 
 
@@ -152,6 +166,39 @@ def test_the_rest_of_the_dashboard_reads_back_reports_calls_traps_trades_book_an
     assert ro.called <= set(mcp_tools.READS), ro.called - set(mcp_tools.READS)
     for name in ("trap_reports", "trap_report", "desk_calls", "traps", "trade_journal", "order_book", "recon_windows"):
         json.dumps(mcp_tools.TOOLS[name](ro, now_ms=NOW))
+
+
+def test_the_horizon_plans_come_back_in_brief_with_their_record_and_one_in_full(seeded):
+    store, plan = seeded
+    ro = _ReadsOnly(store)
+    out = mcp_tools.horizon_plans(ro, now_ms=NOW + 3 * H)
+    assert [(p["horizon"], p["status"]) for p in out["plans"]] == [("4h", "ON-TRACK"), ("1d", "ON-TRACK"), ("4h", "CLOSED")], "newest window first"
+    live = out["plans"][0]
+    assert live["origin"] == 79_650.0 and live["window_open_utc"] == mcp_tools._iso(NOW) and live["window_close_utc"] == mcp_tools._iso(NOW + 4 * H)
+    assert live["projected_high"]["price"] == 80_600.0 and live["projected_high"]["time_utc"] == mcp_tools._iso(NOW - 3 * H)
+    assert live["range_68"] == [79_400.0, 80_700.0] and live["invalidation"] == {"below": 78_900.0, "above": 81_200.0}
+    assert live["three_line_directive"][0].startswith("1. Range path") and live["trade_zones"]["short_zone"]["low"] == 80_500.0
+    assert live["outcome"] is None and "projected_candles" not in live and "trajectory" not in live, "the brief carries no arrays"
+    done = out["plans"][2]
+    assert done["outcome"]["direction_hit"] is True and done["outcome"]["mistake"] == "Projection missed the low." and done["scored_utc"]
+    assert out["record"] == {"4h": {"plans": 2, "scored": 1, "direction_hits": 1, "high_hits": 1, "low_hits": 0, "invalidation_held": 1,
+                                    "volatility_tier_hits": 0},
+                             "1d": {"plans": 1, "scored": 0, "direction_hits": 0, "high_hits": 0, "low_hits": 0, "invalidation_held": 0,
+                                    "volatility_tier_hits": 0}}
+    assert [p["horizon"] for p in mcp_tools.horizon_plans(ro, "1d", now_ms=NOW)["plans"]] == ["1d"]
+    assert len(mcp_tools.horizon_plans(ro, "4h", limit=1, now_ms=NOW)["plans"]) == 1
+    assert mcp_tools.horizon_plans(ro, "1w", now_ms=NOW)["plans"] == [] and mcp_tools.horizon_plans(ro, "1w", now_ms=NOW)["record"] == {}
+    one = mcp_tools.horizon_plan(ro, "4h", now_ms=NOW + 3 * H)
+    assert one["available"] and one["status"] == "ON-TRACK" and one["window_open_utc"] == mcp_tools._iso(NOW), "the window that holds now"
+    assert one["plan"]["projected_candles"] == [{"open": 80_000.0, "close": 80_200.0}] and one["plan"]["origin"] == 79_650.0, "in full"
+    past = mcp_tools.horizon_plan(ro, "4h", now_ms=NOW - H)
+    assert past["status"] == "CLOSED" and past["outcome"]["high_hit"] is True
+    none = mcp_tools.horizon_plan(ro, "1M", now_ms=NOW)
+    assert none["available"] is False and "1M" in none["reason"]
+    assert mcp_tools.horizon_plan(ro, "2h", now_ms=NOW)["available"] is False, "an unknown horizon is said plainly"
+    assert ro.called <= set(mcp_tools.READS), ro.called - set(mcp_tools.READS)
+    json.dumps(out)
+    json.dumps(one)
 
 
 def test_a_day_without_a_plan_and_a_past_day_are_said_plainly(seeded):
