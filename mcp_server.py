@@ -1,7 +1,7 @@
 """The dashboard's MCP server: read-only tools so an AI assistant (Claude, ChatGPT, Cursor) can read the
 day's plan, its status, the record, the desks and the alerts, and talk about them in Hammad's framework.
 
-Thirteen tools, all reads of the shared store (core.mcp_tools), and the reader's guide (docs/mcp-guide.md),
+Fifteen tools, all reads of the shared store (core.mcp_tools), and the reader's guide (docs/mcp-guide.md),
 which tells the assistant how to read every number; the guide is both a tool (how_to_read, because chat
 connectors give the model tools and not resources) and a resource (guide://how-to-read). No tool writes,
 fetches an exchange or runs a model: the assistant reads what the worker produced.
@@ -41,10 +41,11 @@ GUIDE = HERE / "docs" / "mcp-guide.md"
 TOKEN_ENV = "QUANT_MCP_TOKEN"
 STORE_ENV = "QUANT_MCP_STORE"
 INSTRUCTIONS = ("Read-only access to a BTC Trap Intelligence dashboard: the day's Quant Forecast plan, its live status "
-                "and alerts, the forecast record, the four desks' anchors, calls and reasoning, the Trap Intelligence "
-                "reports, the declared traps, the trade journal, the order book and the week's Monday plan. Call how_to_read "
-                "first: it explains every field and the house rules. Quote only numbers "
-                "a tool returned; never extrapolate a forecast of your own. Times are UTC unless a field says PKT.")
+                "and alerts, the 4-horizon plans (4h, 1d, 1w, 1M) and their record, the forecast record, the four desks' "
+                "anchors, calls and reasoning, the Trap Intelligence reports, the declared traps, the trade journal, the "
+                "order book and the week's Monday plan. Call how_to_read first: it explains every field and the house "
+                "rules. Quote only numbers a tool returned; never extrapolate a forecast of your own. Times are UTC "
+                "unless a field says PKT.")
 log = logging.getLogger("mcp_server")
 
 
@@ -149,6 +150,21 @@ def build(store: Store) -> MCPServer:
         """A desk's last anchored windows with the full reasoning: bias, margin, bull and bear points by
         domain and item, trap probabilities, the handshake, side notes and the window's score."""
         return mcp_tools.recon_windows(store, desk, limit)
+
+    @mcp.tool()
+    def horizon_plans(horizon: str | None = None, limit: int = 20) -> dict:
+        """The 4-horizon Quant Forecast's anchored plans (4h, 1d, 1w, 1M), newest window first, in brief: window,
+        status (ON-TRACK, INVALIDATED, CLOSED), origin, projected high / low / close with their clocks, 68% and
+        95% ranges, invalidation, volatility tier, market structure, the three-line directive, the trade zones,
+        and the outcome once scored; `record` counts hits per horizon. `horizon` filters; `limit` up to 200."""
+        return mcp_tools.horizon_plans(store, horizon, limit)
+
+    @mcp.tool()
+    def horizon_plan(horizon: str = "4h") -> dict:
+        """One horizon's plan in full for the window that holds now (else the newest written): the whole stored
+        payload - projected candles, trajectory and bands, GARCH and IV inputs, gamma, level odds, factor
+        attribution, step breakdown - with its outcome once scored. `horizon`: 4h, 1d, 1w or 1M."""
+        return mcp_tools.horizon_plan(store, horizon)
 
     @mcp.tool()
     def how_to_read() -> str:

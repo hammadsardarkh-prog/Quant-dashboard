@@ -19,7 +19,14 @@ from core.quant_forecast import DAY_MS, day_start
 
 READS = frozenset({"qf_plans", "qf_week", "market_alerts_keyed", "market_alerts_recent", "book_report", "get_anchor",
                    "anchor_log", "calls", "reports", "report_body", "traps", "trades", "trade_events", "live_anchors",
-                   "get_live_anchor", "side_notes", "recon_scores"})
+                   "get_live_anchor", "side_notes", "recon_scores", "qf_horizon_plans"})
+HORIZONS = ("4h", "1d", "1w", "1M")                     # the 4-horizon Quant Forecast (Hammad, 30 Nov)
+HORIZON_BRIEF = ("origin", "range_68", "range_95", "invalidation", "volatility_tier", "squeeze_state", "market_structure",
+                 "directional_regime", "net_drift", "higher_tf_alignment", "cross_horizon_correlation", "three_line_directive",
+                 "trade_zones", "path_sequence", "structural_zones", "liquidation_zones")
+HORIZON_TIMED = ("projected_high", "projected_low", "projected_close")
+HORIZON_HITS = {"direction_hits": "direction_hit", "high_hits": "high_hit", "low_hits": "low_hit",
+                "invalidation_held": "invalidation_held", "volatility_tier_hits": "volatility_tier_hit"}
 RECORD_DAYS = 30
 ALERT_LIMIT = 20
 
@@ -391,8 +398,68 @@ def recon_windows(store, desk: str = "live", limit: int = 5, now_ms: int | None 
                                   "window open and scored once at its close; side notes are what changed meanwhile"})
 
 
+def _timed(v) -> dict | None:
+    """A {price, t_ms} point with its clock spelled out."""
+    if not isinstance(v, dict):
+        return None
+    return {"price": v.get("price"), "time_utc": _iso(v.get("t_ms"))}
+
+
+def _horizon_row(r: dict, brief: bool) -> dict:
+    p = r.get("payload") or {}
+    out = {"id": r.get("id"), "horizon": r.get("horizon"), "version": r.get("version"), "status": r.get("status"),
+           "window_open_utc": _iso(r.get("window_open_ms")), "window_close_utc": _iso(r.get("window_close_ms")),
+           "written_utc": _iso(r.get("created_ms")), "scored_utc": _iso(r.get("scored_ms")), "outcome": r.get("outcome")}
+    if brief:
+        out.update({k: p.get(k) for k in HORIZON_BRIEF if k in p})
+        out.update({k: _timed(p.get(k)) for k in HORIZON_TIMED if k in p})
+    else:
+        out["plan"] = p
+    return out
+
+
+def horizon_plans(store, horizon: str | None = None, limit: int = 20, now_ms: int | None = None) -> dict:
+    """The 4-horizon Quant Forecast's anchored plans (4h, 1d, 1w, 1M), newest window first, in brief: the
+    window, status, origin, projected high / low / close with their clocks, the 68% and 95% ranges, the
+    invalidation, volatility tier, market structure, the three-line directive and the trade zones; the
+    outcome once the window is scored. `record` counts the scored plans per horizon."""
+    now = _now(now_ms)
+    hz = str(horizon).strip() if horizon else None
+    rows = store.qf_horizon_plans(horizon=hz, limit=_limit(limit, 200))
+    record: dict[str, dict] = {}
+    for r in rows:
+        rec = record.setdefault(r["horizon"], {"plans": 0, "scored": 0, **{k: 0 for k in HORIZON_HITS}})
+        rec["plans"] += 1
+        if r.get("scored_ms"):
+            rec["scored"] += 1
+            o = r.get("outcome") or {}
+            for key, field in HORIZON_HITS.items():
+                rec[key] += 1 if o.get(field) is True else 0
+    return _clean({"as_of_utc": _iso(now), "horizons": list(HORIZONS), "plans": [_horizon_row(r, brief=True) for r in rows],
+                   "record": record, "how_to_read": "one row per anchored window and version (a re-forecast is a higher version); "
+                   "the record counts rows scored after their window closed, so quote it with its sample size"})
+
+
+def horizon_plan(store, horizon: str = "4h", now_ms: int | None = None) -> dict:
+    """One horizon's plan in full for the window that holds `now` (its newest version), or, when no window
+    covers now, the newest written: the whole payload the worker stored - projected candles, the
+    trajectory and bands, the GARCH and IV inputs, gamma, level odds, factor attribution - with the
+    outcome once scored."""
+    now = _now(now_ms)
+    hz = str(horizon).strip()
+    if hz not in HORIZONS:
+        return {"available": False, "horizon": hz, "reason": f"unknown horizon {hz!r}; one of {', '.join(HORIZONS)}"}
+    rows = store.qf_horizon_plans(horizon=hz, limit=50)
+    if not rows:
+        return {"available": False, "horizon": hz, "reason": f"no {hz} plan written yet"}
+    covering = [r for r in rows if int(r["window_open_ms"]) <= now < int(r["window_close_ms"])]
+    row = covering[0] if covering else rows[0]        # rows come newest window first, highest version first
+    return _clean({"available": True, "as_of_utc": _iso(now), "covers_now": bool(covering), **_horizon_row(row, brief=False)})
+
+
 TOOLS = {"todays_plan": todays_plan, "plan_status": plan_status, "forecast_record": forecast_record,
          "desk_anchors": desk_anchors, "recent_alerts": recent_alerts, "monday_plan": monday_plan,
          "trap_reports": trap_reports, "trap_report": trap_report, "desk_calls": desk_calls, "traps": traps,
-         "trade_journal": trade_journal, "order_book": order_book, "recon_windows": recon_windows}
+         "trade_journal": trade_journal, "order_book": order_book, "recon_windows": recon_windows,
+         "horizon_plans": horizon_plans, "horizon_plan": horizon_plan}
 __all__ = ["TOOLS", "READS", "DAY_MS", *TOOLS]
