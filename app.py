@@ -90,7 +90,7 @@ def _context():
 # Streamlit Cloud reloads the script on deploy but keeps cached resources, so a Store built from the
 # previous revision survives and is missing whatever that revision did not have. Keying the cache on a
 # version makes a deploy that changes core.store hand back a fresh Store instead of a stale one.
-STORE_VERSION = 10   # bump whenever core.store gains tables or methods, or changes how it matches rows
+STORE_VERSION = 11   # bump whenever core.store gains tables or methods, or changes how it matches rows
 
 
 def _turso_secrets() -> dict[str, str]:

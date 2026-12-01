@@ -124,10 +124,21 @@ CREATE TABLE IF NOT EXISTS qf_horizon_plans (
     created_ms INTEGER NOT NULL,
     version INTEGER NOT NULL DEFAULT 0,
     status TEXT NOT NULL DEFAULT 'ON-TRACK',
+    target_hit_ms INTEGER,
     payload TEXT NOT NULL,
     outcome TEXT,
     scored_ms INTEGER,
     UNIQUE (horizon, window_open_ms, version));
+CREATE TABLE IF NOT EXISTS qf_selfaudit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source TEXT NOT NULL,
+    horizon TEXT NOT NULL,
+    window_open_ms INTEGER NOT NULL,
+    version INTEGER NOT NULL DEFAULT 0,
+    created_ms INTEGER NOT NULL,
+    outcome TEXT NOT NULL,
+    lesson TEXT NOT NULL,
+    UNIQUE (source, horizon, window_open_ms, version));
 CREATE TABLE IF NOT EXISTS book_reports (
     ts_ms INTEGER PRIMARY KEY, payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_calls_open ON calls (scored_ms, ts_ms);
@@ -343,6 +354,7 @@ class Store:
         "cascade_states": {"since_ms": "INTEGER", "prior_state": "TEXT"},
         "reports": {"mode": "TEXT NOT NULL DEFAULT '15-agent'", "snapshot_id": "TEXT", "plan": "TEXT",
                     "plan_outcome": "TEXT", "plan_scored_ms": "INTEGER", "payload": "TEXT"},
+        "qf_horizon_plans": {"target_hit_ms": "INTEGER"},
     }
 
     def _add_missing_columns(self) -> None:
@@ -1181,16 +1193,47 @@ class Store:
         return rows
 
     def update_qf_horizon_plan(self, plan_id: int, status: str, now_ms: int,
-                               outcome: dict | None = None, score: bool = False) -> bool:
+                               outcome: dict | None = None, score: bool = False,
+                               target_hit_ms: int | None = None) -> bool:
         with self._lock:
             rows = _rows(self._conn.execute(
-                "UPDATE qf_horizon_plans SET status=?, "
+                "UPDATE qf_horizon_plans SET status=CASE "
+                "WHEN (target_hit_ms IS NOT NULL OR status='TARGET HIT') AND ?='ON-TRACK' "
+                "THEN status ELSE ? END, "
+                "target_hit_ms=COALESCE(target_hit_ms, ?), "
                 "outcome=COALESCE(?, outcome), scored_ms=CASE WHEN ? THEN ? ELSE scored_ms END "
                 "WHERE id=? RETURNING id",
-                (str(status), _qf_json(outcome) if outcome is not None else None,
+                (str(status), str(status), int(target_hit_ms) if target_hit_ms is not None else None,
+                 _qf_json(outcome) if outcome is not None else None,
                  int(score), int(now_ms), int(plan_id))))
             self._conn.commit()
         return bool(rows)
+
+    def put_qf_selfaudit(self, source: str, horizon: str, window_open_ms: int,
+                         version: int, created_ms: int, outcome: dict, lesson: str) -> bool:
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "INSERT OR IGNORE INTO qf_selfaudit "
+                "(source, horizon, window_open_ms, version, created_ms, outcome, lesson) "
+                "VALUES (?,?,?,?,?,?,?) RETURNING id",
+                (str(source), str(horizon), int(window_open_ms), int(version), int(created_ms),
+                 _qf_json(outcome), str(lesson))))
+            self._conn.commit()
+        return bool(rows)
+
+    def qf_selfaudits(self, horizon: str | None = None, limit: int = 100) -> list[dict]:
+        query = "SELECT * FROM qf_selfaudit"
+        args: tuple = ()
+        if horizon is not None:
+            query += " WHERE horizon=?"
+            args = (str(horizon),)
+        query += " ORDER BY window_open_ms DESC, version DESC LIMIT ?"
+        args += (int(limit),)
+        with self._lock:
+            rows = _rows(self._conn.execute(query, args))
+        for row in rows:
+            row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else {}
+        return rows
 
     def qf_horizon_forecasts(self, horizon: str | None = None, limit: int = 100) -> list[dict]:
         with self._lock:
@@ -1247,7 +1290,9 @@ class Store:
     def score_qf_plan(self, plan_id: int, outcome: dict, now_ms: int) -> bool:
         with self._lock:
             rows = _rows(self._conn.execute(
-                "UPDATE qf_plans SET scored_ms=?, outcome=? WHERE id=? AND scored_ms IS NULL RETURNING id",
+                "UPDATE qf_plans SET scored_ms=?, outcome=?, "
+                "status=CASE WHEN status='active' THEN 'GRADED' ELSE status END "
+                "WHERE id=? AND scored_ms IS NULL RETURNING id",
                 (int(now_ms), json.dumps(outcome), int(plan_id))))
             self._conn.commit()
         return bool(rows)
