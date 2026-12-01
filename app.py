@@ -417,6 +417,7 @@ _qf_daily_active = next((row for row in reversed(_qf_daily_rows)
                          if row.get("status") == "active"), None)
 _qf_daily_context = _qf_daily_active.get("payload") if _qf_daily_active else None
 try:
+    # QF grades expired horizon windows before it persists anchors for the new PKT windows.
     _qf_grade_result = qf_selfaudit.persist_and_grade(store, m, now_ms, _qf_daily_context)
 except Exception as _e:  # noqa: BLE001 - keep every app screen grading QF windows
     _qf_grade_result = {}

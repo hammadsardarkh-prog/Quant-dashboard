@@ -46,8 +46,9 @@ Rules - a reply that breaks any of them is thrown away:
   a number of your own. The directive needs no numbers at all.
 - Keep the direction you are given. Do not hedge it into its opposite, and do not invent a new forecast.
 - When velocity_directive is present, commit to its side, sigma band and primary target in scenario_a; state
-  the velocity trigger for escalation and the single invalidation in scenario_b. Do not soften the call with
-  "if" language.
+  the second rotation, expected close, velocity trigger, single invalidation, and next refresh anchor across
+  scenario_a and scenario_b. Use PKT-only times for this horizon summary and do not soften the call with
+  "if" language. The supplied three_part_execution_summary is the exact numerical source of truth.
 - No trader jargon. Never use these words: gamma, CVD, RSI, Fibonacci, delta, option, VWAP, taker, EMA,
   liquidity, sweep, VAH, VAL, order flow, funding, open interest, squeeze. Say what they mean instead
   ("buyers were paying up", "more traders are piling in").
@@ -83,18 +84,30 @@ def facts(plan: dict, live: dict | None, at, horizon_sim: dict | None = None) ->
                                   "scenario_b": plan["scenario_b"]},
     }
     if horizon_sim.get("velocity_ratio") is not None:
+        from core.qf_horizons import _pkt_time
+
         primary = horizon_sim.get("primary_target") or {}
         secondary = horizon_sim.get("secondary_target") or {}
+        close = horizon_sim.get("projected_close") or {}
+        invalidation = horizon_sim.get("invalidation") or {}
+        refresh_ms = horizon_sim.get("window_close_ms")
+        include_date = horizon_sim.get("horizon") in ("1w", "1M")
         out["velocity_directive"] = {
             "velocity_ratio": f"{float(horizon_sim['velocity_ratio']):.2f}x normal",
             "velocity_side": horizon_sim.get("velocity_side"),
             "active_sigma_band": horizon_sim.get("active_sigma_band"),
-            "higher_timeframe_bias": horizon_sim.get("higher_tf_alignment"),
+            "higher_timeframe_bias": horizon_sim.get("higher_timeframe_bias"),
+            "higher_timeframe_alignment": horizon_sim.get("higher_tf_alignment"),
+            "committed_bias": str(horizon_sim.get("directional_regime") or "neutral").upper(),
             "primary_target": (f"{money(primary['price'])} at {at(primary['t_ms'])}"
                                if primary.get("price") is not None and primary.get("t_ms") is not None else None),
             "secondary_rotation": (f"{money(secondary['price'])} at {at(secondary['t_ms'])}"
                                   if secondary.get("price") is not None and secondary.get("t_ms") is not None else None),
-            "three_line_directive": horizon_sim.get("three_line_directive") or [],
+            "expected_close": money(close.get("price")) if close.get("price") is not None else None,
+            "hard_invalidation": {side: money(value) for side, value in invalidation.items()},
+            "next_refresh_anchor": (_pkt_time(int(refresh_ms), include_date)
+                                    if refresh_ms else None),
+            "three_part_execution_summary": horizon_sim.get("three_line_directive") or [],
         }
     if plan.get("replaces"):
         out["note"] = "This replaces an earlier plan today that was cancelled when price broke its line."

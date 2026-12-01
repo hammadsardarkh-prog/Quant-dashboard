@@ -1,9 +1,4 @@
-"""Separate multi-horizon quantitative forecasts for the Quant Forecast sub-pages.
-
-The existing 00:00 UTC plan remains the source of truth for the 1-Day page.  This module
-adds GARCH/IV Monte Carlo views for 4h, 1w and 1M, and an enriched quantitative card
-view for the existing 1d plan.
-"""
+"""Unified multi-horizon Monte Carlo forecasts for the Quant Forecast sub-pages."""
 from __future__ import annotations
 
 import math
@@ -123,7 +118,7 @@ def candle_open_ms(horizon: str, now_ms: int) -> int:
 
 
 def window_bounds(horizon: str, now_ms: int) -> tuple[int, int]:
-    """Exact UTC anchor and close for a persisted horizon plan."""
+    """Return the PKT-defined anchor and close as UTC epoch milliseconds."""
     start = candle_open_ms(horizon, now_ms)
     if horizon == "1M":
         d = datetime.fromtimestamp(start / 1000, timezone.utc)
@@ -308,8 +303,15 @@ def _velocity_metrics(df: pd.DataFrame, spec: HorizonSpec, rv_ann: float | None,
     }
 
 
-def _higher_bias_direction(context: dict[str, dict] | None) -> str | None:
-    for horizon in ("1M", "1w", "1d"):
+def _higher_bias_direction(context: dict[str, dict] | None,
+                            horizon: str | None = None) -> str | None:
+    nearest_first = {
+        "4h": ("1d", "1w", "1M"),
+        "1d": ("1w", "1M"),
+        "1w": ("1M",),
+        "1M": (),
+    }.get(horizon, ("1M", "1w", "1d"))
+    for horizon in nearest_first:
         payload = (context or {}).get(horizon) or {}
         if payload.get("available"):
             direction = str(payload.get("directional_regime") or "neutral").lower()
@@ -751,7 +753,9 @@ def _three_line_directive(sim: dict) -> list[str]:
     side = str(sim.get("primary_target_side") or sim.get("velocity_side") or
                ("UP" if str(sim.get("directional_regime") or "").lower() == "bullish" else "DOWN"))
     bullish = side == "UP"
-    direction = "BULLISH" if bullish else "BEARISH"
+    regime = str(sim.get("directional_regime") or "neutral").lower()
+    direction = "RANGE" if regime not in ("bullish", "bearish") else (
+        "BULLISH" if bullish else "BEARISH")
     band = str(sim.get("active_sigma_band") or "1σ")
     target = sim.get("primary_target") or {}
     secondary = sim.get("secondary_target") or {}
@@ -760,8 +764,17 @@ def _three_line_directive(sim: dict) -> list[str]:
     secondary_price = secondary.get("price", second.get("price"))
     secondary_time = secondary.get("t_ms", second.get("t_ms"))
     include_date = horizon in ("1w", "1M")
-    first_time = _pkt_time(int(primary_time), include_date) if primary_time else "—"
-    second_time = _pkt_time(int(secondary_time), include_date) if secondary_time else "—"
+
+    def directive_time(timestamp_ms: int | None) -> str:
+        if timestamp_ms is None:
+            return "—"
+        if not include_date:
+            return _pkt_time(int(timestamp_ms))
+        pkt = datetime.fromtimestamp(int(timestamp_ms) / 1000 + 5 * 60 * 60, timezone.utc)
+        return f"{pkt:%Y-%m-%d %H:%M} PKT"
+
+    first_time = directive_time(int(primary_time)) if primary_time else "—"
+    second_time = directive_time(int(secondary_time)) if secondary_time else "—"
     trigger_band = "2σ" if band == "1σ" else "3σ"
     trigger_price = (sim.get("sigma2_up" if bullish else "sigma2_dn") if band == "1σ" else
                      sim.get("sigma3_up" if bullish else "sigma3_dn"))
@@ -774,16 +787,23 @@ def _three_line_directive(sim: dict) -> list[str]:
     velocity = float(sim.get("velocity_ratio") or 0.0)
     velocity_label = ("Aggressive Breakout" if velocity >= 1.65 else
                       "High Velocity" if velocity >= 1.15 else "Normal Velocity")
-    higher_bias = str(sim.get("higher_tf_alignment") or "unavailable")
+    higher_bias = str(sim.get("higher_timeframe_bias") or "unavailable").upper()
+    alignment = str(sim.get("higher_tf_alignment") or "unavailable")
     money = lambda value: f"${float(value):,.0f}" if value is not None else "—"
+    close = (sim.get("projected_close") or {}).get("price")
+    if close is None:
+        close = sequence.get("final_close", sim.get("origin"))
+    refresh_ms = sim.get("window_close_ms")
+    refresh = directive_time(int(refresh_ms)) if refresh_ms else "— PKT"
+    invalidation_side = "below" if bullish else "above"
     return [
-        f"1. Primary Call: {direction} ±{band} target {money(primary_price)} at {first_time}; "
-        f"secondary rotation {money(secondary_price)} at {second_time}. HTF bias: {higher_bias}.",
+        f"1. Primary Call: {direction} ±{band}; first touch {money(primary_price)} around "
+        f"{first_time}; second rotation {money(secondary_price)} by {second_time}; "
+        f"expected close {money(close)}. HTF bias: {higher_bias} ({alignment}).",
         f"2. Velocity & Sigma Escalation: {velocity:.2f}x normal — {velocity_label}; "
-        f"a break of {money(trigger_price)} accelerates into ±{trigger_band} "
-        "(outer bands ±2σ/±3σ).",
-        f"3. Hard Invalidation: The thesis fails {'below' if bullish else 'above'} "
-        f"{money(invalidation_price)}.",
+        f"{money(trigger_price)} triggers continuation into ±{trigger_band}.",
+        f"3. Hard Invalidation & Refresh Anchor: thesis fails {invalidation_side} "
+        f"{money(invalidation_price)}; anchor refreshes at {refresh}.",
     ]
 
 
@@ -1003,7 +1023,9 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     if horizon not in HORIZONS:
         raise KeyError(f"unknown horizon {horizon}")
     from core.qf_selfaudit import get_calibrated_sigma_multiplier
-    calibration_multiplier = get_calibrated_sigma_multiplier(store, horizon)
+    calibration = get_calibrated_sigma_multiplier(store, horizon)
+    calibration_multiplier = float(calibration["sigma_multiplier"])
+    drift_bias_adjustment = float(calibration["drift_bias_adjustment"])
     spec = HORIZONS[horizon]
     df = _frame(m, horizon)
     if df is None or len(df) < 3:
@@ -1038,15 +1060,19 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     factors = _factor_scores(df, m, spec, iv_skew, vp)
     net_score = sum(f["contribution"] for f in factors.values())
     net_score = _clip(net_score)
-    higher_bias = _higher_bias_direction(higher_tf_context)
+    net_score = _clip(net_score + drift_bias_adjustment)
+    higher_bias = _higher_bias_direction(higher_tf_context, horizon)
     velocity_direction = "bullish" if velocity["velocity_side"] == "UP" else "bearish"
     counter_trend_pullback = (
-        horizon == "1d" and higher_bias is not None
+        horizon != "1M" and higher_bias is not None
         and velocity_direction != higher_bias
-        and velocity["velocity_ratio"] >= 1.15
+        and velocity["velocity_ratio"] > 1.5
     )
-    if horizon == "1d" and higher_bias is not None and not counter_trend_pullback:
+    if higher_bias is not None and not counter_trend_pullback:
         net_score = math.copysign(max(abs(net_score), 0.20), 1.0 if higher_bias == "bullish" else -1.0)
+    elif counter_trend_pullback:
+        net_score = math.copysign(max(abs(net_score), 0.20),
+                                  1.0 if velocity_direction == "bullish" else -1.0)
     elif velocity["velocity_ratio"] >= 1.15:
         net_score = math.copysign(max(abs(net_score), 0.20),
                                   1.0 if velocity_direction == "bullish" else -1.0)
@@ -1238,7 +1264,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         "3σ": (end_low997, end_high997),
     }
     primary_side = velocity["velocity_side"]
-    if horizon == "1d" and higher_bias is not None and not counter_trend_pullback:
+    if higher_bias is not None and not counter_trend_pullback:
         primary_side = "UP" if higher_bias == "bullish" else "DOWN"
     active_sigma = velocity["active_sigma_band"]
     active_low, active_high = sigma_prices[active_sigma]
@@ -1258,6 +1284,27 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             "formation": final_formation,
             "projected_close_label": f"Close ~${final_close:,.0f}",
         })
+    inherited_payload = None
+    inherited_source = None
+    for parent_name in {"4h": ("1d", "1w", "1M"), "1d": ("1w", "1M"),
+                        "1w": ("1M",), "1M": ()}[horizon]:
+        parent = (higher_tf_context or {}).get(parent_name) or {}
+        if parent.get("available"):
+            inherited_payload = parent
+            inherited_source = parent_name
+            break
+    inherited_levels = {}
+    if inherited_payload is not None:
+        for key in ("projected_high", "projected_low", "projected_close"):
+            level = inherited_payload.get(key) or {}
+            if level.get("price") is not None:
+                inherited_levels[key] = round(float(level["price"]), 2)
+        for key, label in (("projected_high", "High"), ("projected_low", "Low")):
+            level = inherited_levels.get(key)
+            if level is not None and abs(level - spot) > 0.01:
+                levels.append(_level_odds(
+                    f"{inherited_source.upper()} Projected {label}", level, spot,
+                    running_high, running_low))
     result = {
         "available": True,
         "horizon": horizon,
@@ -1286,6 +1333,8 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         "gamma_regime": gamma.get("regime"),
         "gamma_scale": gamma_scale,
         "sigma_calibration_multiplier": calibration_multiplier,
+        "drift_bias_adjustment": drift_bias_adjustment,
+        "higher_timeframe_levels": inherited_levels,
         "gamma": gamma,
         **velocity,
         "primary_target_side": primary_side,
@@ -1316,6 +1365,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         "net_drift": round(net_score, 3),
         "directional_regime": regime,
         "higher_tf_alignment": alignment,
+        "higher_timeframe_bias": higher_bias or "neutral",
         "higher_tf_drift_scale": drift_scale,
         "factor_attribution": {
             "net_score": round(net_score, 3),

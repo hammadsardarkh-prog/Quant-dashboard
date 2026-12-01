@@ -2812,11 +2812,13 @@ def qf_horizon_audit_html(audit: dict) -> str:
     windows = int(audit.get("windows") or 0)
     logbook = audit.get("logbook") or []
     multiplier = float(audit.get("calibration_multiplier") or 1.0)
+    drift = float(audit.get("drift_bias_adjustment") or 0.0)
     if not windows:
         body = ("<div class='ti-grid3'>"
                 + _kv("Graded windows", "0")
                 + _kv("Direction hits", "0/0")
                 + _kv("Active sigma multiplier", f"×{multiplier:.2f}")
+                + _kv("Drift bias adjustment", f"{drift:+.3f}")
                 + "</div><p class='muted'>No closed horizon window has been graded yet.</p>")
         if logbook:
             body += "<p class='muted'>Persisted audit history</p><ul>" + "".join(
@@ -2832,13 +2834,19 @@ def qf_horizon_audit_html(audit: dict) -> str:
             + _kv("Closed windows", str(windows))
             + _kv("Direction hits", f"{direction}/{windows}")
             + _kv("Active sigma multiplier", f"×{multiplier:.2f}")
+            + _kv("Drift bias adjustment", f"{drift:+.3f}")
             + "</div><div class='ti-grid3'>"
             + _kv("Invalidation held", f"{invalid}/{windows}")
             + _kv("Projected high hits", f"{high}/{windows}")
             + _kv("Projected low hits", f"{low}/{windows}")
             + _kv("Volatility tier hits", f"{tier}/{windows}")
             + "</div>")
-    body += f"<p class='muted'>{html.escape(str(audit.get('mistake') or '—'))}</p>"
+    verdict = str(audit.get("latest_verdict") or "").upper()
+    badge = ("<span class='ti-chip up'>✓ MET</span>" if verdict == "MET" else
+             "<span class='ti-chip down' style='opacity:.58'>✗ MISSED</span>"
+             if verdict == "MISSED" else "")
+    body += (f"<p>{badge} <strong>Latest root cause:</strong> "
+             f"{html.escape(str(audit.get('root_cause') or audit.get('mistake') or '—'))}</p>")
     if logbook:
         body += "<p class='muted'>Persisted audit history</p><ul>" + "".join(
             f"<li>{html.escape(str(item.get('lesson') or 'Graded outcome saved'))}</li>"
@@ -2871,6 +2879,11 @@ def qf_horizon_overview_html(sim: dict) -> str:
     body = "<div style='overflow-wrap: break-word; max-width: 100%;'>"
     verdict = sim.get("previous_window_verdict") or {}
     if verdict:
+        calibration = verdict.get("calibration") or {}
+        multiplier = float(calibration.get(
+            "sigma_multiplier", sim.get("sigma_calibration_multiplier", 1.0)))
+        drift = float(calibration.get(
+            "drift_bias_adjustment", sim.get("drift_bias_adjustment", 0.0)))
         badge = ("<span class='ti-chip up'>✓ MET</span>" if verdict.get("met") else
                  "<span class='ti-chip down' style='opacity:.58'>✗ MISSED</span>")
 
@@ -2884,7 +2897,15 @@ def qf_horizon_overview_html(sim: dict) -> str:
                  f"{html.escape(str(verdict.get('summary') or 'Forecast window graded'))}"
                  f"<p class='muted'>High accuracy {accuracy_label('high_accuracy_pct')} · "
                  f"Low accuracy {accuracy_label('low_accuracy_pct')} · "
-                 f"Close accuracy {accuracy_label('close_accuracy_pct')}</p></div>")
+                 f"Close accuracy {accuracy_label('close_accuracy_pct')}</p>"
+                 f"<p><strong>Root cause:</strong> "
+                 f"{html.escape(str(verdict.get('root_cause') or verdict.get('summary') or '—'))}</p>"
+                 f"<p class='muted'>Updated sigma multiplier ×{multiplier:.2f} · "
+                 f"Drift bias {drift:+.3f}</p></div>")
+    else:
+        body += (f"<p class='muted'>Active calibration: sigma ×"
+                 f"{float(sim.get('sigma_calibration_multiplier') or 1.0):.2f} · "
+                 f"drift bias {float(sim.get('drift_bias_adjustment') or 0.0):+.3f}</p>")
     body += (f"<p class='ti-wire-head'><strong>{html.escape(sim.get('horizon_label') or 'Horizon')}</strong> "
             f"{chip(structure_label, tone)}</p>"
             f"<p class='muted'>Correlated: {html.escape(correlation)}</p>"

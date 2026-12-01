@@ -309,9 +309,13 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         issues.append("target sequence was not fully observed")
     if not tier_hit:
         issues.append(f"realized volatility was {actual_tier}, not {predicted_tier}")
+    root_cause = ("No material miss: direction, levels, close, sequence and volatility matched."
+                  if not issues else issues[0])
     lesson = (f"{horizon} forecast matched direction, levels, close, sequence and volatility."
               if not issues else f"{horizon} forecast: " + "; ".join(issues) + ".")
     outcome = {
+        "verdict": "MET" if not issues else "MISSED",
+        "root_cause": root_cause,
         "direction_hit": bool(direction_hit),
         "predicted_direction": predicted_direction,
         "actual_direction": actual_direction,
@@ -350,11 +354,12 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     return outcome
 
 
-def get_calibrated_sigma_multiplier(store, horizon: str) -> float:
-    """Scale future sigma bands by the mean realized/projected range of recent graded windows."""
+def get_calibrated_sigma_multiplier(store, horizon: str) -> dict[str, float | int]:
+    """Blend recent realized ranges with a neutral prior and estimate directional close drift."""
     if store is None:
-        return 1.0
+        return {"sigma_multiplier": 1.0, "drift_bias_adjustment": 0.0, "samples": 0}
     ratios = []
+    drift_errors = []
     for row in store.qf_selfaudits(horizon=horizon, limit=1000):
         if row.get("source") != "horizon":
             continue
@@ -372,11 +377,35 @@ def get_calibrated_sigma_multiplier(store, horizon: str) -> float:
                 or actual_range <= 0 or projected_range <= 0):
             continue
         ratios.append(actual_range / projected_range)
+        actual_close = outcome.get("actual_close", outcome.get("close"))
+        projected_close = outcome.get("projected_close")
+        if isinstance(projected_close, dict):
+            projected_close = projected_close.get("price")
+        try:
+            close_error = (float(actual_close) - float(projected_close)) / projected_range
+        except (TypeError, ValueError):
+            close_error = None
+        if close_error is not None and math.isfinite(close_error):
+            drift_errors.append(close_error)
         if len(ratios) == 10:
             break
-    if len(ratios) < 3:
-        return 1.0
-    return max(0.80, min(1.35, sum(ratios) / len(ratios)))
+    sigma_multiplier = ((1.0 + sum(ratios)) / (len(ratios) + 1)
+                        if ratios else 1.0)
+    sigma_multiplier = max(0.75, min(1.45, sigma_multiplier))
+    drift_bias_adjustment = 0.0
+    if drift_errors:
+        signs = [1 if error > 0 else -1 for error in drift_errors if error != 0]
+        if signs:
+            dominant_sign = 1 if sum(signs) > 0 else -1
+            consistency = sum(sign == dominant_sign for sign in signs) / len(signs)
+            if consistency >= 0.60:
+                mean_error = sum(drift_errors) / len(drift_errors)
+                drift_bias_adjustment = max(-0.15, min(0.15, mean_error * 0.25))
+    return {
+        "sigma_multiplier": round(sigma_multiplier, 4),
+        "drift_bias_adjustment": round(drift_bias_adjustment, 4),
+        "samples": len(ratios),
+    }
 
 
 def horizon_audit(store, horizon: str, frames: dict) -> dict:
@@ -385,18 +414,26 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
     scored = [row for row in rows if row.get("scored_ms") is not None and row.get("outcome")]
     logbook = store.qf_selfaudits(horizon=horizon, limit=10)
     if not scored:
+        calibration = get_calibrated_sigma_multiplier(store, horizon)
         return {"horizon": horizon, "windows": 0, "direction_hit": 0,
                 "invalidation_held": 0, "high_hit": 0, "low_hit": 0,
                 "latest": None, "mistake": "No closed-window result yet.", "logbook": logbook,
-                "calibration_multiplier": get_calibrated_sigma_multiplier(store, horizon)}
+                "calibration_multiplier": calibration["sigma_multiplier"],
+                "drift_bias_adjustment": calibration["drift_bias_adjustment"]}
     keys = ("direction_hit", "invalidation_held", "high_hit", "low_hit", "volatility_tier_hit")
     out = {"horizon": horizon, "windows": len(scored)}
     out.update({key: sum(1 for row in scored if row["outcome"].get(key)) for key in keys})
     latest = scored[0]["outcome"]
     out["latest"] = latest
-    out["mistake"] = latest.get("mistake") or "No mistake: direction, limits and projected levels held."
+    out["mistake"] = latest.get("mistake") or latest.get("lesson") or \
+        "No mistake: direction, limits and projected levels held."
+    out["latest_verdict"] = latest.get("verdict") or (
+        "MISSED" if latest.get("mistake") else "MET")
+    out["root_cause"] = latest.get("root_cause") or out["mistake"]
     out["logbook"] = logbook
-    out["calibration_multiplier"] = get_calibrated_sigma_multiplier(store, horizon)
+    calibration = get_calibrated_sigma_multiplier(store, horizon)
+    out["calibration_multiplier"] = calibration["sigma_multiplier"]
+    out["drift_bias_adjustment"] = calibration["drift_bias_adjustment"]
     return out
 
 
@@ -422,19 +459,25 @@ def previous_window_verdict(store, horizon: str, now_ms: int) -> dict | None:
     high = accuracy("high_error_pct", "projected_high", "actual_high")
     low = accuracy("low_error_pct", "projected_low", "actual_low")
     close = accuracy("close_error_pct", "projected_close", "close")
-    met = bool(outcome.get("high_hit") and outcome.get("low_hit")
-               and close is not None and close >= 99.5)
+    met = (str(outcome.get("verdict")).upper() == "MET"
+           if outcome.get("verdict") is not None else
+           bool(outcome.get("high_hit") and outcome.get("low_hit")
+                and close is not None and close >= 99.5))
     payload = row.get("payload") or {}
     return {
         "horizon": horizon,
         "window_open_ms": int(row.get("window_open_ms") or 0),
         "window_close_ms": int(row.get("window_close_ms") or 0),
         "met": met,
+        "verdict": "MET" if met else "MISSED",
         "high_accuracy_pct": high,
         "low_accuracy_pct": low,
         "close_accuracy_pct": close,
         "summary": str(outcome.get("lesson") or outcome.get("mistake")
                        or f"{horizon} forecast window closed"),
+        "root_cause": str(outcome.get("root_cause") or outcome.get("mistake")
+                          or outcome.get("lesson") or "No root-cause note recorded."),
+        "calibration": get_calibrated_sigma_multiplier(store, horizon),
         "projected_candles": payload.get("projected_candles") or [],
         "outcome": outcome,
     }
@@ -443,7 +486,7 @@ def previous_window_verdict(store, horizon: str, now_ms: int) -> dict | None:
 def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
                         daily_plan: dict | None = None,
                         prebuilt_payload: dict | None = None) -> dict | None:
-    """Return the immutable plan for the current UTC window, creating it only once."""
+    """Return the immutable plan for the current PKT-anchored window, creating it only once."""
     from core import qf_horizons
     open_ms, close_ms = qf_horizons.window_bounds(horizon, now_ms)
     if store is not None:
@@ -574,7 +617,7 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
 
 
 def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> dict:
-    """Create pinned horizon plans once per window, then grade completed windows."""
+    """Grade expired windows before creating or monitoring current-window anchors."""
     persisted = []
     from core import qf_horizons
     from core import quant_forecast as qf
@@ -586,25 +629,6 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
             daily_graded.append(row["id"])
             if outcome.get("scored"):
                 self_audit({**row, "outcome": outcome}, store=store)
-    order = ("1M", "1w", "1d", "4h")
-    existing = {}
-    missing = []
-    for horizon in order:
-        open_ms, _ = qf_horizons.window_bounds(horizon, now_ms)
-        row = store.qf_horizon_plan(horizon, open_ms)
-        if row is None:
-            missing.append(horizon)
-        else:
-            existing[horizon] = row.get("payload") or {}
-    bundle = (qf_horizons.build_horizon_bundle(
-        m, now_ms, daily_plan=daily_plan, existing_horizons=existing, store=store) if missing else {})
-    for horizon in order:
-        row = ensure_horizon_plan(store, m, horizon, now_ms, daily_plan,
-                                  prebuilt_payload=bundle.get(horizon))
-        if row is not None and row.get("version") == 0:
-            persisted.append(row["id"])
-        if row is not None and int(row.get("window_close_ms") or 0) > int(now_ms):
-            monitor_horizon_plan(store, m, horizon, now_ms, daily_plan)
     graded = []
     for row in store.qf_horizon_plan_due(now_ms):
         if str(row.get("status") or "").upper() == "SUPERSEDED":
@@ -624,8 +648,29 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
                 "horizon", str(row.get("horizon") or ""), int(row.get("window_open_ms") or 0),
                 int(row.get("version") or 0), int(row.get("created_ms") or now_ms), outcome, lesson)
             if inserted:
-                record_audit_lesson(summary=lesson, root_cause=lesson,
-                                    hit=outcome.get("mistake") is None)
+                record_audit_lesson(summary=lesson,
+                                    root_cause=str(outcome.get("root_cause") or lesson),
+                                    hit=outcome.get("verdict") == "MET")
+
+    order = ("1M", "1w", "1d", "4h")
+    existing = {}
+    missing = []
+    for horizon in order:
+        open_ms, _ = qf_horizons.window_bounds(horizon, now_ms)
+        row = store.qf_horizon_plan(horizon, open_ms)
+        if row is None:
+            missing.append(horizon)
+        else:
+            existing[horizon] = row.get("payload") or {}
+    bundle = (qf_horizons.build_horizon_bundle(
+        m, now_ms, daily_plan=daily_plan, existing_horizons=existing, store=store) if missing else {})
+    for horizon in order:
+        row = ensure_horizon_plan(store, m, horizon, now_ms, daily_plan,
+                                  prebuilt_payload=bundle.get(horizon))
+        if row is not None and row.get("version") == 0:
+            persisted.append(row["id"])
+        if row is not None and int(row.get("window_close_ms") or 0) > int(now_ms):
+            monitor_horizon_plan(store, m, horizon, now_ms, daily_plan)
     return {"persisted": persisted, "graded": graded, "daily_graded": daily_graded}
 
 

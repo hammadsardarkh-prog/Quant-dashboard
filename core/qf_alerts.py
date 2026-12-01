@@ -677,36 +677,8 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
         return f"Trending {value}" if value in ("bullish", "bearish") else "Choppy / range-bound"
 
     def outlook(horizon: str, payload: dict) -> str:
-        hi = (payload.get("projected_high") or {}).get("price")
-        lo = (payload.get("projected_low") or {}).get("price")
-        inv = payload.get("invalidation") or {}
-        inv_text = " / ".join(f"{side} {price(value)}" for side, value in inv.items()) or "—"
-        tier = payload.get("volatility_tier") or payload.get("plain_volatility") or "Moderate"
-        prime_window = (payload.get("volatility_schedule") or {}).get("prime_window") or {}
-        prime = (fmt_time(int(prime_window["ms"])) if prime_window.get("ms") is not None
-                 else str(prime_window.get("text") or "").split(" UTC (", 1)[0])
-        prime_text = f" · Prime: {prime}" if prime else ""
-        sequence = payload.get("path_sequence") or {}
-        first, second = sequence.get("first_target") or {}, sequence.get("second_target") or {}
-        path_text = ""
-        if first and second:
-            include_date = horizon in ("1w", "1M")
-            first_time = first.get("time_pkt") or fmt_time(int(first["t_ms"]), include_date)
-            second_time = second.get("time_pkt") or fmt_time(int(second["t_ms"]), include_date)
-            close = (payload.get("projected_close") or {}).get("price", sequence.get("final_close"))
-            path_text = (f" · First hit {price(first.get('price'))} at {first_time} -> then "
-                         f"{price(second.get('price'))} at {second_time} -> close ~{price(close)}")
-        zones = payload.get("trade_zones") or {}
-        short, long = zones.get("short_zone") or {}, zones.get("long_zone") or {}
-        zone_text = ""
-        if short and long:
-            zone_text = (f" · Short ${float(short['low']):,.0f}-${float(short['high']):,.0f} · "
-                         f"Long ${float(long['low']):,.0f}-${float(long['high']):,.0f}")
         directive = payload.get("three_line_directive") or qf_horizons.three_line_directive(payload)
-        return (f"{horizon} outlook · {direction(payload)} · High {price(hi)} · Low {price(lo)} · "
-            f"Invalidation {inv_text} · Volatility: {tier}{prime_text}{path_text}{zone_text}\n"
-            "3-Line Plain-English Directive:\n"
-                + "\n".join(directive))
+        return f"{horizon} committed outlook · PKT\n" + "\n".join(directive)
 
     events: list[Event] = []
     for horizon in ("4h", "1d", "1w", "1M"):
@@ -731,16 +703,11 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
             events.append(Event("qf_horizon_1d", f"qf-horizon:1d:{open_ms}:open",
                                 outlook("1d", sim), sim.get("origin")))
         elif horizon == "1w" and in_window(open_ms + 5 * 60_000):
-            schedule = "; ".join(item.get("text", "") for item in
-                                 (sim.get("volatility_schedule") or {}).get("schedule") or [])
             events.append(Event("qf_horizon_1w", f"qf-horizon:1w:{open_ms}:open",
-                                f"{outlook('1w', sim)}\n{schedule}", sim.get("origin")))
+                                outlook("1w", sim), sim.get("origin")))
         elif horizon == "1M" and in_window(open_ms + 10 * 60_000):
-            schedule = "; ".join(item.get("text", "") for item in
-                                 (sim.get("volatility_schedule") or {}).get("schedule") or [])
-            guard = f" · Cascade guardrails {price(sim.get('sigma3_dn'))}–{price(sim.get('sigma3_up'))}"
             events.append(Event("qf_horizon_1M", f"qf-horizon:1M:{open_ms}:open",
-                                f"{outlook('1M', sim)}\n{schedule}{guard}", sim.get("origin")))
+                                outlook("1M", sim), sim.get("origin")))
 
         review_row = row
         review_open = open_ms
