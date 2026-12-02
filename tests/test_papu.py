@@ -44,7 +44,7 @@ def test_memory_is_namespaced_seeded_and_script_fields_are_immutable(tmp_path):
     tables = {row["name"] for row in memory._rows(memory._conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'"))}
     assert tables == {"papu_playbooks", "papu_calls", "papu_observations",
-                      "papu_lessons", "papu_study_cards", "papu_state"}
+                      "papu_lessons", "papu_study_cards", "papu_study_grades", "papu_state"}
     memory.close()
 
 
@@ -113,20 +113,33 @@ def test_discord_brief_sends_intro_once_and_persists_the_flag():
         "invalidation_level": 85,
         "conflict_note": "Flip only below $85.",
     }
+    weekly_script = {
+        **script,
+        "horizon_mode": "WEEKLY_1W",
+        "script_summary": "Weekly path remains bullish.",
+    }
 
     first = dispatch_papu_brief(
-        memory, [script], "new active Papu call",
+        memory, [weekly_script, script], "new weekly/1–2 day script opened",
         webhook_url="https://discord.test/webhook", client=client)
     second = dispatch_papu_brief(
-        memory, [script], "new active Papu call",
+        memory, [weekly_script, script], "new weekly/1–2 day script opened",
+        webhook_url="https://discord.test/webhook", client=client)
+    rejected = dispatch_papu_brief(
+        memory, [script], "new playbook trigger",
         webhook_url="https://discord.test/webhook", client=client)
 
     assert first == {"sent": True, "intro_included": True}
     assert second == {"sent": True, "intro_included": False}
+    assert rejected == {
+        "sent": False, "reason": "Discord trigger is not an allowed Papu event",
+    }
     assert len(client.messages) == 2
     assert client.messages[0].startswith(INTRO_LINE)
     assert INTRO_LINE not in client.messages[1]
     assert "Bias: BULLISH" in client.messages[0]
+    assert "Weekly 1W" in client.messages[0]
+    assert "Swing 1–2D" in client.messages[0]
     assert "Two-Message Conflict:" in client.messages[0]
     assert memory.get_state("intro_sent") == "1"
     memory.close()
@@ -154,9 +167,11 @@ def test_lesson_weights_are_bounded_and_require_five_graded_calls(tmp_path):
 
 def test_study_gatekeeper_approves_complete_reference_and_rejects_bad_youtube_url():
     card = {
-        "source_type": "youtube_url", "source_ref": "https://youtu.be/example",
-        "title": "Dealer-wall rejection", "setup_rule": "Fade a failed wall break.",
-        "confirmation": "Require return inside the range.", "failure_mode": "Acceptance outside.",
+        "source_type": "youtube_url", "source_ref": "https://youtu.be/abcdefghijk",
+        "title": "Dealer-wall rejection", "regime": "DEALER_GAMMA_WALL",
+        "setup_rule": "If price sweeps above the $100 call wall after 2h, wait.",
+        "confirmation": "Then the next 1h close should reclaim below the wall.",
+        "failure_mode": "Invalidated if a 1h close holds above $100.",
         "confidence": 0.8,
     }
     assert review_card(card)["status"] == "APPROVED"
@@ -237,16 +252,46 @@ def test_confluence_and_script_keep_quant_levels_exactly():
                               "t_ms": now_ms + 2_000, "time_pkt": "13:00 PKT"},
         },
     }
-    puzzle = synthesize(m, {"1d": forecast, "1w": {"directional_regime": "bullish"},
+    puzzle = synthesize(m, {"1d": forecast, "1w": forecast,
                             "1M": {"directional_regime": "bullish"}}, "SWING", now_ms)
+    weekly_puzzle = synthesize(m, {"1d": forecast, "1w": forecast}, "WEEKLY", now_ms)
     assert len(puzzle["pieces"]) == 4
-    scripts = build_scripts(now_ms, {"1d": forecast, "4h": forecast},
-                            {"SWING_1_2D": puzzle, "INTRADAY": puzzle})
-    assert [script["horizon_mode"] for script in scripts] == ["SWING_1_2D", "INTRADAY"]
-    assert scripts[0]["upper_bound"] == 110.0
-    assert scripts[0]["lower_bound"] == 90.0
-    assert scripts[0]["invalidation_level"] == 88.0
-    assert "12:00 PKT" in scripts[0]["phase_1_trap"]
+    scripts = build_scripts(
+        now_ms, {"1w": forecast, "1d": forecast, "4h": forecast},
+        {"WEEKLY_1W": weekly_puzzle, "SWING_1_2D": puzzle, "INTRADAY": puzzle})
+    assert [script["horizon_mode"] for script in scripts] == [
+        "WEEKLY_1W", "SWING_1_2D", "INTRADAY"]
+    assert scripts[1]["upper_bound"] == 110.0
+    assert scripts[1]["lower_bound"] == 90.0
+    assert scripts[1]["invalidation_level"] == 88.0
+    assert "12:00 PKT" in scripts[1]["phase_1_trap"]
+    assert "dealer call wall $110.00" in scripts[0]["structure_summary"]
+    assert "liquidation long pool $95.00" in scripts[0]["structure_summary"]
+    assert "taker flow buying" in scripts[0]["structure_summary"]
+    assert "funding +0.0100%" in scripts[0]["structure_summary"]
+
+
+def test_active_market_narrative_keeps_short_horizon_opposition_countertrend():
+    from papu.analyst_brain import active_market_narrative
+
+    narrative = active_market_narrative([
+        {
+            "horizon_mode": "WEEKLY_1W", "primary_bias": "BULLISH",
+            "invalidation_level": 88.0, "script_summary": "Weekly path is bullish.",
+            "phase_1_trap": "Weekly sweep.", "phase_2_trigger": "Weekly reclaim.",
+            "phase_3_landing": "Weekly high.", "structure_summary": "Dealer call wall at $110.",
+        },
+        {
+            "horizon_mode": "SWING_1_2D", "primary_bias": "BEARISH",
+            "script_summary": "Daily path is bearish.", "phase_1_trap": "Daily flush.",
+            "phase_2_trigger": "Daily break.", "phase_3_landing": "Daily low.",
+            "structure_summary": "",
+        },
+    ])
+    assert "Desk stance: bullish on the weekly path" in narrative
+    assert "Thesis invalidation: $88.00" in narrative
+    assert "countertrend sweep/pullback" in narrative
+    assert "Daily path is bearish" not in narrative
 
 
 def test_quant_reader_uses_only_readonly_plan_and_audit_interfaces(monkeypatch):
@@ -381,6 +426,7 @@ def test_headless_runner_completes_cycle_without_streamlit_or_gemini(
             return None
 
     memory = PapuMemory(path=tmp_path / "runner.sqlite", secrets={})
+    monkeypatch.setattr(papu_runner, "run_if_due", lambda *args, **kwargs: {"due": False})
     original_import = builtins.__import__
 
     def reject_streamlit(name, *args, **kwargs):
@@ -393,10 +439,97 @@ def test_headless_runner_completes_cycle_without_streamlit_or_gemini(
         now_ms=now_ms, market=snapshot, memory=memory, qf_store=ReadOnlyStore())
 
     assert result["status"] == "ACTIVE_CALL"
-    assert len(result["created_call_ids"]) == 2
-    assert len(memory.calls(limit=10)) == 2
+    assert len(result["created_call_ids"]) == 3
+    assert len(memory.calls(limit=10)) == 3
     observations = memory.observations(limit=1)
     assert observations[0]["observation_type"] == "ACTIVE_CALL"
     assert result["qf_audit_advisory"]["status"] == "CLEAR"
     assert result["qf_audit_advisory"]["read_only"] is True
+    memory.close()
+
+
+def test_autonomous_self_trainer_keeps_falsifiable_rules_and_prunes_bad_scores():
+    from papu.self_trainer import CURRICULUM, run_self_study
+
+    memory = PapuMemory(path=":memory:", secrets={})
+    transcript = (
+        "If BTC funding exceeds 0.05% after 1h liquidation value exceeds 2x its "
+        "30-day median, the setup is active. "
+        "Then BTC price should reclaim the cascade origin within the next 4h. "
+        "The setup is invalidated if a 1h close falls below the cascade low."
+    )
+    videos = [
+        {"video_id": "abcdefghijk", "title": "BTC liquidation cascade",
+         "url": "https://www.youtube.com/watch?v=abcdefghijk"},
+        {"video_id": "bcdefghijkl", "title": "Unmeasurable market opinions",
+         "url": "https://www.youtube.com/watch?v=bcdefghijkl"},
+    ]
+    result = run_self_study(
+        memory, now_ms=10_000, topic=CURRICULUM[1],
+        search=lambda topic, limit: videos,
+        transcript_fetcher=lambda video_id: (
+            transcript if video_id == "abcdefghijk"
+            else "This presenter shares interesting opinions but gives no measurable setup."
+        ),
+    )
+    assert result["studied"] == 2
+    assert len(result["kept"]) == 1
+    assert len(result["discarded"]) == 1
+    card_id = result["kept"][0]
+    assert memory.study_cards()[0]["status"] == "APPROVED"
+    for index in range(5):
+        grade = memory.record_study_grade(
+            card_id, f"closed-window-{index}", index == 0, 20_000 + index)
+    assert grade == {
+        "recorded": True, "deleted": True, "grades": 5, "score": 0.2,
+    }
+    assert not any(card["id"] == card_id for card in memory.study_cards())
+    memory.close()
+
+
+def test_dropzone_youtube_fallback_and_audio_missing_key_are_graceful(monkeypatch):
+    from papu import analyst_brain, panel, self_trainer
+
+    for key in ("PAPU_GEMINI_API_KEY", "GEMINI_API_KEY"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(analyst_brain, "gemini_api_key", lambda: None)
+    monkeypatch.setattr(self_trainer, "gemini_api_key", lambda: None)
+    transcript = (
+        "If BTC funding exceeds 0.05% after 1h liquidation value exceeds 2x its "
+        "30-day median, the setup is active. "
+        "Then BTC price should reclaim the cascade origin within the next 4h. "
+        "The setup is invalidated if a 1h close falls below the cascade low."
+    )
+    monkeypatch.setattr(panel, "fetch_youtube_transcript", lambda video_id: transcript)
+    messages = {"success": [], "info": [], "error": []}
+    for name in messages:
+        monkeypatch.setattr(panel.st, name, messages[name].append)
+    memory = PapuMemory(path=":memory:", secrets={})
+    panel._submit_dropzone(
+        memory, 1234, "https://youtu.be/abcdefghijk", None)
+    assert len(memory.study_cards()) == 1
+    assert messages["success"]
+
+    audio = NS(name="lesson.wav", type="audio/wav", getvalue=lambda: b"audio")
+    panel._submit_dropzone(memory, 1235, "", audio)
+    assert len(memory.study_cards()) == 1
+    assert any("PAPU_GEMINI_API_KEY" in message for message in messages["error"])
+    memory.close()
+
+
+def test_self_study_runner_observes_eighteen_hour_cadence():
+    from papu.self_trainer import run_if_due
+
+    memory = PapuMemory(path=":memory:", secrets={})
+    start_ms = 100 * 24 * 3_600_000
+    first = run_if_due(
+        memory, now_ms=start_ms,
+        search=lambda topic, limit: [],
+    )
+    second = run_if_due(
+        memory, now_ms=start_ms + 18 * 3_600_000 - 1,
+        search=lambda topic, limit: pytest.fail("self-study ran before its interval"),
+    )
+    assert first["due"] is True
+    assert second["due"] is False
     memory.close()

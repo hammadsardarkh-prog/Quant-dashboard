@@ -26,6 +26,7 @@ from papu.confluence_puzzle import synthesize
 from papu.discord_voice import dispatch_papu_brief
 from papu.memory import PapuMemory, resolve_turso_settings
 from papu.quant_reader import read_quant_context
+from papu.self_trainer import run_if_due
 
 LOGGER = logging.getLogger("papu.runner")
 
@@ -97,7 +98,16 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
             qf_store.sync(min_gap_s=120)
         quant = read_quant_context(snapshot, current_ms, qf_store=qf_store)
         forecasts = quant["forecasts"]
+        self_study = run_if_due(memory, now_ms=current_ms)
+        if self_study.get("due"):
+            LOGGER.info(
+                "Papu self-study: topic=%s studied=%s kept=%s discarded=%s errors=%s",
+                self_study.get("topic"), self_study.get("studied"),
+                len(self_study.get("kept", [])), len(self_study.get("discarded", [])),
+                self_study.get("errors", []),
+            )
         puzzles = {
+            "WEEKLY_1W": synthesize(snapshot, forecasts, "WEEKLY", current_ms),
             "SWING_1_2D": synthesize(snapshot, forecasts, "SWING", current_ms),
             "INTRADAY": synthesize(snapshot, forecasts, "INTRADAY", current_ms),
         }
@@ -105,6 +115,10 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
         frames = getattr(getattr(snapshot, "spot", None), "frames", {}) or {}
         graded = grade_due_calls(memory, frames, current_ms)
         scripts = build_scripts(current_ms, forecasts, puzzles)
+        study_card_ids = [
+            str(card["id"]) for card in memory.study_cards(limit=500)
+            if card.get("status") == "APPROVED"
+        ]
         existing_calls = memory.calls(limit=500)
         existing = {
             (row["horizon_mode"], int(row["window_open_ms"]))
@@ -112,12 +126,14 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
         }
         existing_ids = {row["id"] for row in existing_calls}
         created_ids = []
+        created_scripts = []
         gemini_key = (os.environ.get("PAPU_GEMINI_API_KEY", "").strip()
                       or os.environ.get("GEMINI_API_KEY", "").strip())
         for script in scripts:
             key = (script["horizon_mode"], int(script["window_open_ms"]))
             if key in existing:
                 continue
+            script["confluence"]["study_card_ids"] = study_card_ids
             if gemini_key:
                 script, warning = polish_summary(script, api_key=gemini_key)
                 if warning:
@@ -125,6 +141,7 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
             call_id = memory.add_call(script)
             if call_id not in existing_ids:
                 created_ids.append(call_id)
+                created_scripts.append(script)
                 existing_ids.add(call_id)
             existing.add(key)
 
@@ -132,47 +149,47 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
         invalidated_calls = [
             row for row in graded if not row["outcome"].get("invalidation_held", True)
         ]
-        active_trap = sorted({
-            str(puzzle["matched_playbook"])
-            for puzzle in puzzles.values()
-            if puzzle.get("matched_playbook") == "BULL_TRAP_LIQUIDATION_FLUSH_V_RECOVERY"
-        })
-        trap_signature = "|".join(active_trap)
-        previous_trap = memory.get_state("active_trap", "") or ""
-        trap_triggered = bool(trap_signature and trap_signature != previous_trap)
-        if not trap_signature and previous_trap:
-            memory.set_state("active_trap", "")
         dispatch_result = {"sent": False, "reason": "No Discord dispatch trigger"}
         intro_pending = memory.get_state("intro_sent") != "1"
-        if created_ids or invalidated_calls or trap_triggered or intro_pending:
-            if created_ids:
-                trigger = "new active Papu call"
-                brief_scripts = scripts
-            elif invalidated_calls:
-                trigger = "Papu call invalidation"
-                invalidated_ids = {row["id"] for row in invalidated_calls}
-                brief_scripts = [
-                    row for row in existing_calls
-                    if row["id"] in invalidated_ids
-                ]
-                brief_scripts = [
-                    {
-                        **row,
-                        "conflict_note": (row.get("confluence") or {}).get("conflict_note"),
-                    }
-                    for row in brief_scripts
-                ]
-            elif trap_triggered:
-                trigger = "new bull-trap/liquidation-flush playbook trigger"
-                brief_scripts = scripts
-            else:
-                trigger = "first introduction"
-                brief_scripts = scripts
+        opened_keys = {
+            (script["horizon_mode"], int(script["window_open_ms"]))
+            for script in created_scripts
+            if script["horizon_mode"] in ("WEEKLY_1W", "SWING_1_2D")
+        }
+        opened_ids = {
+            row["id"] for row in memory.calls(limit=500)
+            if (row["horizon_mode"], int(row["window_open_ms"])) in opened_keys
+            and row["id"] in created_ids
+        }
+        graded_ids = {row["id"] for row in graded}
+        call_rows = {row["id"]: row for row in memory.calls(limit=500)}
+        message_ids = opened_ids | graded_ids
+        if message_ids or intro_pending:
+            trigger_parts = []
+            if opened_ids:
+                trigger_parts.append("new weekly/1–2 day script opened")
+            if invalidated_calls:
+                trigger_parts.append("active script invalidated")
+            elif graded:
+                trigger_parts.append("closed window finished grading")
+            if not trigger_parts:
+                trigger_parts.append("first introduction")
+            outcomes = {row["id"]: row for row in graded}
+            brief_scripts = []
+            for call_id in sorted(message_ids):
+                row = call_rows.get(call_id)
+                if not row:
+                    continue
+                script = {
+                    **row,
+                    "conflict_note": (row.get("confluence") or {}).get("conflict_note"),
+                }
+                if call_id in outcomes:
+                    script["outcome"] = outcomes[call_id]["outcome"]
+                brief_scripts.append(script)
             dispatch_result = dispatch_papu_brief(
-                memory, brief_scripts, trigger=trigger)
+                memory, brief_scripts, trigger="; ".join(trigger_parts))
             if dispatch_result.get("sent"):
-                if trap_triggered:
-                    memory.set_state("active_trap", trap_signature)
                 LOGGER.info("Papu Discord brief delivered (intro=%s)",
                             dispatch_result.get("intro_included", False))
             else:
@@ -201,6 +218,7 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
             "discord_dispatch": dispatch_result,
             "observation_id": observation_id,
             "qf_audit_advisory": advisory,
+            "self_study": self_study,
             "papu_memory_backend": getattr(memory, "backend", "injected"),
             "qf_store_backend": getattr(qf_store, "backend", "injected"),
             "credential_source": credential_source,

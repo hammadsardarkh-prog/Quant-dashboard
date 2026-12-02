@@ -32,13 +32,25 @@ Offline UI check without network: `TI_OFFLINE_FIXTURES=1 .venv/Scripts/python -m
 
 ## Papu
 
-Papu is a standalone Swing (1–2 Day) and Intraday desk partner. Its code lives in `papu/` and its
-local memory database is `papu_memory/papu.sqlite` (ignored by Git). Papu reads Quant Forecast through
-read-only interfaces and never shares the dashboard's storage adapter. Configure `PAPU_TURSO_DATABASE_URL`
-and `PAPU_TURSO_AUTH_TOKEN` for a dedicated Papu database; otherwise the regular `TURSO_*` credentials
-are used with Papu-only namespaced tables, or Papu falls back to its local SQLite file. Gemini narrative
-polishing is optional; set `PAPU_GEMINI_API_KEY` (preferred) or `GEMINI_API_KEY`. Deterministic script
-generation and grading do not require an API key.
+Papu is a standalone Chief Quantitative Analyst. The minimalist screen shows one weekly, 1–2 day, and
+intraday market path plus a single YouTube/audio drop-zone; its local memory database is
+`papu_memory/papu.sqlite` (ignored by Git). Papu reads Quant Forecast through read-only interfaces and
+never shares the dashboard's storage adapter. Configure `PAPU_TURSO_DATABASE_URL` and
+`PAPU_TURSO_AUTH_TOKEN` for a dedicated Papu database; otherwise the regular `TURSO_*` credentials
+are used with Papu-only namespaced tables, or Papu falls back to its local SQLite file.
+
+The scheduled `scripts/papu_runner.py` cycle studies at most one curated quantitative topic every
+18 hours, searching YouTube and reading available captions. The curriculum is limited to GARCH
+volatility regimes, BTC liquidation cascades, dealer gamma walls, liquidity sweeps/V-recoveries, and
+macro event compression. Only falsifiable rules are retained; study cards are removed after at least
+five live-window grades if their success score is below 40%. Install dependencies from `requirements.txt`
+for caption fetching and audio transcription. Audio transcription and Gemini rule extraction use
+`PAPU_GEMINI_API_KEY` (preferred) or `GEMINI_API_KEY`; without a key, YouTube captions can still be
+screened for explicit if/then/invalidation statements, while audio receives a clear unavailable-key
+message and is not retained. Deterministic market scripts and grading do not require an API key.
+
+Discord sends the introduction once, then only notifies on new weekly/1–2 day scripts, invalidations,
+or completed window grades. Set `PAPU_DISCORD_WEBHOOK_URL` (or the existing `DISCORD_WEBHOOK_URL`).
 
 ## Data (keyless public APIs)
 

@@ -72,7 +72,8 @@ def _event_info(m, now_ms: int) -> dict:
 
 def _match_playbook(m, forecasts: dict, mode: str, now_ms: int,
                     walls: dict, flow: dict, bias: str) -> str | None:
-    horizon = "4h" if mode == "INTRADAY" else "1d"
+    horizon = ("4h" if mode == "INTRADAY" else
+               "1w" if mode in ("WEEKLY", "WEEKLY_1W") else "1d")
     forecast = forecasts.get(horizon) or {}
     velocity = _num(forecast.get("velocity_ratio")) or 0.0
     high = _num((forecast.get("projected_high") or {}).get("price"))
@@ -131,7 +132,8 @@ def _match_playbook(m, forecasts: dict, mode: str, now_ms: int,
 
 def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
     """Score only dealer walls, liquidation magnets, real flow/leverage, and macro/session state."""
-    horizon = "4h" if mode == "INTRADAY" else "1d"
+    horizon = ("4h" if mode == "INTRADAY" else
+               "1w" if mode in ("WEEKLY", "WEEKLY_1W") else "1d")
     forecast = forecasts.get(horizon) or {}
     high = _num((forecast.get("projected_high") or {}).get("price"))
     low = _num((forecast.get("projected_low") or {}).get("price"))
@@ -144,7 +146,8 @@ def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
 
     options = getattr(m, "options", None)
     gamma_map = _value(options, "gamma_by_desk", {}) or {}
-    gamma_desk = "live" if mode == "INTRADAY" else "intraday"
+    gamma_desk = ("live" if mode == "INTRADAY" else
+                  "weekly" if mode in ("WEEKLY", "WEEKLY_1W") else "intraday")
     gamma = (gamma_map.get(gamma_desk) or _value(options, "gamma") or {})
     call_wall, put_wall = _num(_value(gamma, "call_wall")), _num(_value(gamma, "put_wall"))
     max_pain = _num(_value(options, "max_pain"))

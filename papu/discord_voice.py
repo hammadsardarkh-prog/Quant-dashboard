@@ -10,6 +10,12 @@ import httpx
 LOGGER = logging.getLogger(__name__)
 INTRO_LINE = "Hello, this is Papu and your trading partner from now onward."
 MAX_DISCORD_CHARS = 1900
+ALLOWED_TRIGGERS = {
+    "new weekly/1–2 day script opened",
+    "active script invalidated",
+    "closed window finished grading",
+    "first introduction",
+}
 
 
 def _secret_value(secrets: Mapping | None, key: str) -> str:
@@ -52,7 +58,9 @@ def _price(value) -> str:
 def format_papu_brief(scripts: list[dict], trigger: str) -> str:
     lines = ["Papu market brief", f"Trigger: {trigger}"]
     by_mode = {script.get("horizon_mode"): script for script in scripts}
-    for mode, title in (("SWING_1_2D", "Swing 1–2D"), ("INTRADAY", "Intraday")):
+    for mode, title in (("WEEKLY_1W", "Weekly 1W"),
+                        ("SWING_1_2D", "Swing 1–2D"),
+                        ("INTRADAY", "Intraday")):
         script = by_mode.get(mode)
         if script is None:
             lines.extend((
@@ -70,6 +78,7 @@ def format_papu_brief(scripts: list[dict], trigger: str) -> str:
             "",
             title,
             f"Bias: {script.get('primary_bias', 'UNAVAILABLE')} · {script.get('archetype', 'N/A')}",
+            f"Path: {script.get('script_summary', 'N/A')}",
             f"Phase 1 Trap: {script.get('phase_1_trap', 'N/A')}",
             f"Phase 2 Trigger: {script.get('phase_2_trigger', 'N/A')}",
             f"Phase 3 Landing: {script.get('phase_3_landing', 'N/A')}",
@@ -80,6 +89,18 @@ def format_papu_brief(scripts: list[dict], trigger: str) -> str:
         conflict = script.get("conflict_note")
         if conflict:
             lines.append(f"Two-Message Conflict: {conflict}")
+        structure = (script.get("confluence") or {}).get("structure_summary")
+        if structure:
+            lines.append(str(structure))
+        outcome = script.get("outcome") or {}
+        if outcome:
+            verdict = str(outcome.get("verdict") or "GRADED")
+            lines.append(f"Closed-window grade: {verdict}")
+            if verdict == "MISSED":
+                lines.append(f"Went wrong: {outcome.get('mistake') or 'the prior path did not hold.'}")
+            lesson = outcome.get("lesson")
+            if lesson:
+                lines.append(f"Lesson: {lesson}")
     return "\n".join(lines)
 
 
@@ -91,6 +112,11 @@ def dispatch_papu_brief(memory, scripts: list[dict], trigger: str,
     webhook = webhook_url or resolve_discord_webhook(secrets)
     if not webhook:
         return {"sent": False, "reason": "Discord webhook is not configured"}
+    trigger_events = {part.strip() for part in str(trigger).split(";") if part.strip()}
+    if not trigger_events or not trigger_events.issubset(ALLOWED_TRIGGERS):
+        return {"sent": False, "reason": "Discord trigger is not an allowed Papu event"}
+    if memory.get_state("intro_sent") == "1" and "first introduction" in trigger_events:
+        return {"sent": False, "reason": "Papu's introduction has already been sent"}
 
     intro_claimed = memory.claim_intro()
     if not intro_claimed and memory.get_state("intro_sent") != "1":
