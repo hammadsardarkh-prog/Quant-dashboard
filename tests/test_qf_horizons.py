@@ -380,6 +380,30 @@ def test_daily_horizon_is_unified_six_step_cascade_and_top_down_aligned():
         assert daily["directional_regime"] == higher
 
 
+def test_active_4h_forecast_is_synchronized_into_1d_block():
+    now = 1_700_100_000_000
+    bundle = qf_horizons.build_horizon_bundle(_market(), now, _daily_plan())
+    four_hour = bundle["4h"]
+    daily = bundle["1d"]
+    block_open, block_close = qf_horizons.window_bounds("4h", now)
+    active_index = next(
+        index for index, candle in enumerate(daily["projected_candles"])
+        if candle["timestamp_ms"] == block_open and candle["end_ms"] == block_close
+    )
+    daily_candle = daily["projected_candles"][active_index]
+    daily_row = daily["step_breakdown"][active_index]
+
+    assert daily_row["high"] == four_hour["projected_high"]["price"]
+    assert daily_row["low"] == four_hour["projected_low"]["price"]
+    assert daily_row["close"] == four_hour["projected_close"]["price"]
+    assert daily_candle["high"] == four_hour["projected_high"]["price"]
+    assert daily_candle["low"] == four_hour["projected_low"]["price"]
+    assert daily_candle["close"] == four_hour["projected_close"]["price"]
+    assert daily_row["candle_type"] == daily_candle["formation"]
+    assert daily["projected_high"]["price"] >= four_hour["projected_high"]["price"]
+    assert daily["projected_low"]["price"] <= four_hour["projected_low"]["price"]
+
+
 def test_full_top_down_cascade_inherits_bias_levels_and_flags_only_strong_pullbacks(monkeypatch):
     def fixed_factors(_df, _m, spec, *_args):
         score = 0.6 if spec.gamma_desk == "monthly" else -0.6

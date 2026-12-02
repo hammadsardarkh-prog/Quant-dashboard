@@ -921,11 +921,54 @@ def _sync_calendar_row(parent: dict, child: dict, row_index: int,
         }
 
 
+def _sync_active_4h_into_daily(bundle: dict[str, dict], now_ms: int) -> None:
+    daily = bundle.get("1d") or {}
+    four_hour = bundle.get("4h") or {}
+    daily_candles = daily.get("projected_candles") or []
+    high = four_hour.get("projected_high") or {}
+    low = four_hour.get("projected_low") or {}
+    close = (four_hour.get("projected_close") or {}).get("price")
+    if (not daily.get("available") or not four_hour.get("available")
+            or not daily_candles or close is None
+            or high.get("price") is None or low.get("price") is None):
+        return
+
+    block_open_ms, block_close_ms = window_bounds("4h", now_ms)
+    active_index = next((
+        index for index, candle in enumerate(daily_candles)
+        if int(candle.get("timestamp_ms") or -1) == block_open_ms
+        and int(candle.get("end_ms") or -1) == block_close_ms
+    ), None)
+    if active_index is None:
+        return
+
+    candle = daily_candles[active_index]
+    candle_open = float(four_hour.get("origin") or candle.get("open") or close)
+    candle_high, candle_low, candle_close = (
+        float(high["price"]), float(low["price"]), float(close))
+    candle.update({
+        "open": round(candle_open, 2),
+        "high": round(candle_high, 2),
+        "low": round(candle_low, 2),
+        "close": round(candle_close, 2),
+        "bullish": candle_close >= candle_open,
+        "formation": _candle_formation(
+            candle_open, candle_high, candle_low, candle_close),
+        "projected_close_label": f"Close ~${candle_close:,.0f}",
+    })
+    _sync_targets_from_candles(daily)
+    if active_index == len(daily_candles) - 1:
+        daily["projected_close"] = {
+            "price": round(candle_close, 2), "t_ms": block_close_ms,
+        }
+
+
 def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int) -> None:
     daily = bundle.get("1d") or {}
     weekly = bundle.get("1w") or {}
     monthly = bundle.get("1M") or {}
     if daily.get("available"):
+        _sync_active_4h_into_daily(bundle, now_ms)
         day_open, _ = window_bounds("1d", now_ms)
         week_open, _ = window_bounds("1w", now_ms)
         month_open, _ = window_bounds("1M", now_ms)
