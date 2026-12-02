@@ -389,9 +389,10 @@ def get_calibrated_sigma_multiplier(store, horizon: str) -> dict[str, float | in
             drift_errors.append(close_error)
         if len(ratios) == 10:
             break
-    sigma_multiplier = ((1.0 + sum(ratios)) / (len(ratios) + 1)
-                        if ratios else 1.0)
-    sigma_multiplier = max(0.75, min(1.45, sigma_multiplier))
+    sigma_multiplier = 1.0
+    for ratio in reversed(ratios):
+        sigma_multiplier = 0.75 * sigma_multiplier + 0.25 * ratio
+        sigma_multiplier = max(0.85, min(1.35, sigma_multiplier))
     drift_bias_adjustment = 0.0
     if drift_errors:
         signs = [1 if error > 0 else -1 for error in drift_errors if error != 0]

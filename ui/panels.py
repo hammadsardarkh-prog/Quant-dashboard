@@ -2948,7 +2948,9 @@ def qf_horizon_overview_html(sim: dict) -> str:
         body += f"<p class='muted'>Window status: <strong>{html.escape(str(status))}</strong></p>"
     rows = []
     for step in sim.get("step_breakdown") or []:
-        values = [step.get("step"), money(step.get("high")), money(step.get("low")),
+        high_label = f"{money(step.get('high'))} · {step.get('high_time_pkt') or '—'}"
+        low_label = f"{money(step.get('low'))} · {step.get('low_time_pkt') or '—'}"
+        values = [step.get("step"), high_label, low_label,
                   money(step.get("close")), step.get("candle_type") or step.get("direction"),
                   step.get("volatility") or "Moderate"]
         rows.append("<tr>" + "".join(f"<td>{html.escape(str(value))}</td>" for value in values) + "</tr>")

@@ -236,10 +236,10 @@ def test_horizon_sequence_chart_overlays_and_correlation():
     assert sequence["first_target"]["t_ms"] <= sequence["second_target"]["t_ms"]
     for target in (sequence["first_target"], sequence["second_target"]):
         assert target["time_pkt"].endswith(" PKT") and "UTC" not in target["time_pkt"]
-    if sim["primary_target_side"] == "UP":
-        assert sequence["first_target"]["name"] == "projected_high"
-    else:
-        assert sequence["first_target"]["name"] == "projected_low"
+    expected_first = ("projected_high"
+                      if sim["projected_high"]["t_ms"] <= sim["projected_low"]["t_ms"]
+                      else "projected_low")
+    assert sequence["first_target"]["name"] == expected_first
     assert "First " in sequence["sequence_text"]
     assert "UTC" not in sequence["sequence_text"]
     assert len(sim["three_line_directive"]) == 3
@@ -306,8 +306,9 @@ def test_velocity_selects_primary_sigma_and_decisive_directive(monkeypatch):
             })
         sim = qf_horizons.build_horizon("4h", m, now)
         assert sim["active_sigma_band"] == band
-        assert sim["projected_high"]["price"] == sim[sigma_key]
-        assert abs(sim["projected_close"]["price"] - sim[sigma_key]) <= 0.02
+        assert sim["primary_target_price"] == sim[sigma_key]
+        assert sim["projected_high"]["price"] == max(
+            candle["high"] for candle in sim["projected_candles"])
         primary, escalation, invalidation = sim["three_line_directive"]
         assert "Primary Call: BULLISH" in primary
         assert f"±{band}" in primary and " PKT" in primary
@@ -315,17 +316,55 @@ def test_velocity_selects_primary_sigma_and_decisive_directive(monkeypatch):
         assert "triggers continuation into" in escalation
         assert "Hard Invalidation & Refresh Anchor:" in invalidation and "$" in invalidation
         first, second = sim["path_sequence"]["first_target"], sim["path_sequence"]["second_target"]
-        assert first["t_ms"] != second["t_ms"]
-        assert second["t_ms"] - first["t_ms"] >= qf_horizons.HORIZONS["4h"].projected_candle_ms
+        assert first["t_ms"] <= second["t_ms"]
+        if ratio >= 1.65:
+            assert "Liquidation Cascade — No Bounce" in escalation
+            assert abs(sim["projected_close"]["price"] - sim["primary_target_price"]) <= 0.02
+        else:
+            width = sim["projected_high"]["price"] - sim["projected_low"]["price"]
+            bounce = ((sim["projected_high"]["price"] - sim["projected_close"]["price"])
+                      / width)
+            assert 0.15 <= bounce <= 0.30
 
 
-def test_path_sequence_separates_equal_target_timestamps():
-    stamp = 1_700_100_000_000
+def test_path_sequence_uses_epoch_order_across_pkt_midnight_and_step_timestamps():
+    from datetime import datetime, timezone
+
+    def epoch_ms(value):
+        return int(datetime.fromisoformat(value).replace(tzinfo=timezone.utc).timestamp() * 1000)
+
+    high_time = epoch_ms("2026-01-01T04:00:00")  # 09:00 PKT
+    low_time = epoch_ms("2026-01-02T00:00:00")  # 05:00 PKT the next day
+    opened = epoch_ms("2026-01-01T00:00:00")
+    closed = opened + DAY
     sequence = qf_horizons._path_sequence(
-        {"price": 105_000, "t_ms": stamp},
-        {"price": 95_000, "t_ms": stamp},
+        {"price": 105_000, "t_ms": high_time},
+        {"price": 95_000, "t_ms": low_time},
         101_000, "1d")
-    assert sequence["second_target"]["t_ms"] - sequence["first_target"]["t_ms"] >= 4 * HOUR
+    assert opened <= sequence["first_target"]["t_ms"] <= closed
+    assert opened <= sequence["second_target"]["t_ms"] <= closed
+    assert sequence["first_target"]["name"] == "projected_high"
+    assert sequence["first_target"]["time_pkt"] == "09:00 PKT"
+    assert sequence["second_target"]["name"] == "projected_low"
+    assert sequence["second_target"]["time_pkt"] == "05:00 PKT"
+    assert sequence["first_target"]["t_ms"] < sequence["second_target"]["t_ms"]
+    assert f"at 09:00 PKT" in sequence["sequence_text"]
+    assert f"by 05:00 PKT" in sequence["sequence_text"]
+
+    stamp = 1_700_100_000_000
+    sim = qf_horizons.build_horizon("4h", _market(), stamp)
+    for key, target_name, price_key, time_key in (
+        ("projected_high", "projected_high", "high", "high_time_pkt"),
+        ("projected_low", "projected_low", "low", "low_time_pkt"),
+    ):
+        target = sim[key]
+        target_row = next(row for row in sim["step_breakdown"]
+                          if row[price_key] == target["price"])
+        sequence_target = next(target for target in (
+            sim["path_sequence"]["first_target"],
+            sim["path_sequence"]["second_target"],
+        ) if target["name"] == target_name)
+        assert target_row[time_key] == sequence_target["time_pkt"]
 
 
 def test_daily_horizon_is_unified_six_step_cascade_and_top_down_aligned():
@@ -375,6 +414,51 @@ def test_full_top_down_cascade_inherits_bias_levels_and_flags_only_strong_pullba
         bundle["1w"]["projected_high"]["price"]
     assert bundle["4h"]["higher_timeframe_levels"]["projected_high"] == \
         bundle["1d"]["projected_high"]["price"]
+
+
+def test_bundle_envelopes_and_daily_velocity_shock_reconcile_calendar_rows(monkeypatch):
+    def fixed_velocity(_df, spec, *_args):
+        ratio = 1.21 if spec.gamma_desk == "intraday" else 0.8
+        return {
+            "velocity_ratio": ratio, "velocity_side": "DOWN",
+            "live_step_velocity": 0.02, "expected_step_sigma": 0.01,
+            "active_sigma_band": "2σ" if ratio >= 1.15 else "1σ",
+            "velocity_expansion_factor": 1.0,
+        }
+
+    monkeypatch.setattr(qf_horizons, "_velocity_metrics", fixed_velocity)
+    now = 1_700_100_000_000
+    bundle = qf_horizons.build_horizon_bundle(_market(), now)
+
+    for child_name, parent_name in (("4h", "1d"), ("1d", "1w"), ("1w", "1M")):
+        child = bundle[child_name]
+        parent = bundle[parent_name]
+        lower, upper = parent["range_95"]
+        assert lower <= child["projected_low"]["price"]
+        assert child["projected_high"]["price"] <= upper
+        for side in ("below", "above"):
+            child_invalidation = child["invalidation"].get(side)
+            parent_invalidation = parent["invalidation"].get(side)
+            if child_invalidation is not None:
+                assert parent_invalidation is not None
+                assert (parent_invalidation <= child_invalidation if side == "below"
+                        else parent_invalidation >= child_invalidation)
+
+    daily = bundle["1d"]
+    assert daily["active_sigma_band"] == "2σ"
+    assert bundle["1w"]["scenario_b"] == "Scenario B: Accelerated Weekly Breakdown"
+    assert bundle["1M"]["scenario_b"] == "Scenario B: Accelerated Weekly Breakdown"
+    day_open, _ = qf_horizons.window_bounds("1d", now)
+    week_open, _ = qf_horizons.window_bounds("1w", now)
+    month_open, _ = qf_horizons.window_bounds("1M", now)
+    weekly_index = (day_open - week_open) // DAY
+    monthly_index = (day_open - month_open) // (7 * DAY)
+    for parent, index in ((bundle["1w"], weekly_index),
+                          (bundle["1M"], monthly_index)):
+        row = parent["projected_candles"][index]
+        assert row["high"] == daily["projected_high"]["price"]
+        assert row["low"] == daily["projected_low"]["price"]
+        assert row["close"] == daily["projected_close"]["price"]
 
 
 def test_horizon_anchors_follow_the_exact_pkt_windows():
@@ -853,9 +937,9 @@ def test_calibrated_sigma_multiplier_adapts_and_stays_bounded():
     add_rows("1d", [0.5, 0.6])
     add_rows("1w", [2.0, 1.8, 1.6])
 
-    assert get_calibrated_sigma_multiplier(store, "4h")["sigma_multiplier"] == 1.15
-    assert get_calibrated_sigma_multiplier(store, "1d")["sigma_multiplier"] == 0.75
-    assert get_calibrated_sigma_multiplier(store, "1w")["sigma_multiplier"] == 1.45
+    assert get_calibrated_sigma_multiplier(store, "4h")["sigma_multiplier"] == 1.1266
+    assert get_calibrated_sigma_multiplier(store, "1d")["sigma_multiplier"] == 0.85
+    assert get_calibrated_sigma_multiplier(store, "1w")["sigma_multiplier"] == 1.35
     store.close()
 
 
@@ -871,7 +955,7 @@ def test_one_closed_window_adapts_sigma_and_directional_drift():
          "actual_close": 106.0, "projected_close": 100.0}, "graded")
 
     calibration = get_calibrated_sigma_multiplier(store, "4h")
-    assert calibration["sigma_multiplier"] == 1.1
+    assert calibration["sigma_multiplier"] == 1.05
     assert calibration["drift_bias_adjustment"] == 0.015
     assert calibration["samples"] == 1
     store.close()
@@ -896,7 +980,7 @@ def test_horizon_bundle_uses_calibration_and_pkt_projected_closes():
     for horizon, sim in bundle.items():
         assert sim["sigma_calibration_multiplier"] == get_calibrated_sigma_multiplier(
             store, horizon)["sigma_multiplier"]
-        assert sim["sigma_calibration_multiplier"] == 1.15
+        assert sim["sigma_calibration_multiplier"] == 1.1156
         assert sim["projected_close"]["price"] == sim["projected_candles"][-1]["close"]
         assert sim["projected_close"]["price"] > sim["projected_low"]["price"]
         assert sim["projected_close"]["price"] < sim["projected_high"]["price"]

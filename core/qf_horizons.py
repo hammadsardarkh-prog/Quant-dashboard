@@ -593,19 +593,31 @@ def _finalize_projected_close(sim: dict, mean_revert_range: bool = True) -> dict
     low = (sim.get("projected_low") or {}).get("price")
     regime = str(sim.get("directional_regime") or sim.get("regime") or "neutral").lower()
     range_mode = regime in ("neutral", "range", "range-bound")
+    liquidation_cascade = (
+        float(sim.get("velocity_ratio") or 0.0) >= 1.65
+        and str(sim.get("active_sigma_band") or "") == "3σ"
+    )
     if high is not None and low is not None and float(high) > float(low):
         high, low = float(high), float(low)
         width = high - low
-        if range_mode and mean_revert_range:
+        primary_target = sim.get("primary_target_price")
+        primary_side = str(sim.get("primary_target_side") or sim.get("velocity_side") or "").upper()
+        if liquidation_cascade and primary_target is not None:
+            close = float(primary_target)
+        elif primary_side == "UP":
+            close = high - width * 0.22
+        elif primary_side == "DOWN":
+            close = low + width * 0.22
+        elif range_mode and mean_revert_range:
             midpoint = (high + low) / 2.0
             close += 0.25 * (midpoint - close)
-        primary_target = sim.get("primary_target_price")
-        if primary_target is not None:
-            close = float(primary_target)
-        margin = min(0.01, width * 0.25)
-        close = min(max(close, low + margin), high - margin)
+        if not liquidation_cascade:
+            margin = min(0.01, width * 0.25)
+            close = min(max(close, low + margin), high - margin)
+        else:
+            close = min(max(close, low), high)
         rounded = round(close, 2)
-        close = (rounded if primary_target is not None or low < rounded < high
+        close = (rounded if liquidation_cascade or low < rounded < high
                  else (low + high) / 2.0)
 
     candle_open = float(last.get("open") or close)
@@ -631,12 +643,7 @@ def _path_sequence(projected_high: dict, projected_low: dict, close: float,
                    horizon: str = "4h", velocity_side: str | None = None) -> dict:
     high = {"name": "projected_high", **projected_high}
     low = {"name": "projected_low", **projected_low}
-    if velocity_side in ("UP", "DOWN"):
-        first, second = (high, low) if velocity_side == "UP" else (low, high)
-    else:
-        first, second = sorted((high, low), key=lambda target: int(target["t_ms"]))
-    step_ms = HORIZONS.get(horizon, HORIZONS["4h"]).projected_candle_ms
-    second["t_ms"] = max(int(second["t_ms"]), int(first["t_ms"]) + step_ms)
+    first, second = sorted((high, low), key=lambda target: int(target["t_ms"]))
     include_date = horizon in ("1w", "1M")
     first["time_pkt"] = _pkt_time(int(first["t_ms"]), include_date)
     second["time_pkt"] = _pkt_time(int(second["t_ms"]), include_date)
@@ -785,7 +792,9 @@ def _three_line_directive(sim: dict) -> list[str]:
     if invalidation_price is None:
         invalidation_price = sim.get("sigma1_dn" if bullish else "sigma1_up", sim.get("origin"))
     velocity = float(sim.get("velocity_ratio") or 0.0)
-    velocity_label = ("Aggressive Breakout" if velocity >= 1.65 else
+    cascade = velocity >= 1.65 and band == "3σ"
+    velocity_label = ("Liquidation Cascade — No Bounce" if cascade else
+                      "Aggressive Breakout" if velocity >= 1.65 else
                       "High Velocity" if velocity >= 1.15 else "Normal Velocity")
     higher_bias = str(sim.get("higher_timeframe_bias") or "unavailable").upper()
     alignment = str(sim.get("higher_tf_alignment") or "unavailable")
@@ -818,6 +827,131 @@ def _anchor_projected_candle_times(horizon: str, candles: list[dict],
     interval = HORIZONS[horizon].projected_candle_ms
     return [min(start + (index if horizon == "1d" else index + 1) * interval, end)
             for index in range(len(candles))]
+
+
+def _sync_targets_from_candles(sim: dict) -> None:
+    candles = sim.get("projected_candles") or []
+    if not candles:
+        return
+    horizon = str(sim.get("horizon") or "4h")
+    high_candle = max(candles, key=lambda candle: float(candle.get("high") or 0.0))
+    low_candle = min(candles, key=lambda candle: float(candle.get("low") or 0.0))
+    high_ms = int(high_candle.get("end_ms") or high_candle.get("timestamp_ms") or 0)
+    low_ms = int(low_candle.get("end_ms") or low_candle.get("timestamp_ms") or 0)
+    sim["projected_high"] = {"price": round(float(high_candle["high"]), 2), "t_ms": high_ms}
+    sim["projected_low"] = {"price": round(float(low_candle["low"]), 2), "t_ms": low_ms}
+    sim["step_breakdown"] = _step_breakdown(
+        horizon, candles, sim.get("volatility_schedule") or {})
+
+
+def _expand_horizon_envelope(parent: dict, child: dict) -> None:
+    if not parent.get("available") or not child.get("available"):
+        return
+    parent_high = parent.get("projected_high") or {}
+    parent_low = parent.get("projected_low") or {}
+    child_high = child.get("projected_high") or {}
+    child_low = child.get("projected_low") or {}
+    if not all(level.get("price") is not None for level in
+               (parent_high, parent_low, child_high, child_low)):
+        return
+    bounds = parent.get("range_95") or [parent_low["price"], parent_high["price"]]
+    parent_invalidation = dict(parent.get("invalidation") or {})
+    lower = min(float(bounds[0]), float(parent_low["price"]), float(child_low["price"]))
+    upper = max(float(bounds[1]), float(parent_high["price"]), float(child_high["price"]))
+    if parent_invalidation.get("below") is not None:
+        lower = min(lower, float(parent_invalidation["below"]))
+    if parent_invalidation.get("above") is not None:
+        upper = max(upper, float(parent_invalidation["above"]))
+    child_invalidation = child.get("invalidation") or {}
+    if child_invalidation.get("below") is not None:
+        lower = min(lower, float(child_invalidation["below"]))
+        parent_invalidation["below"] = min(
+            lower, float(parent_invalidation.get("below", lower)))
+    if child_invalidation.get("above") is not None:
+        upper = max(upper, float(child_invalidation["above"]))
+        parent_invalidation["above"] = max(
+            upper, float(parent_invalidation.get("above", upper)))
+    parent["range_95"] = [round(lower, 2), round(upper, 2)]
+    parent["sigma2_dn"], parent["sigma2_up"] = round(lower, 2), round(upper, 2)
+    parent["invalidation"] = parent_invalidation
+
+    candles = parent.get("projected_candles") or []
+    for key, child_level, value_key, is_upper in (
+        ("projected_high", child_high, "high", True),
+        ("projected_low", child_low, "low", False),
+    ):
+        current = float(parent.get(key, {}).get("price", child_level["price"]))
+        child_price = float(child_level["price"])
+        expands = child_price > current if is_upper else child_price < current
+        if expands and candles:
+            candle = min(candles, key=lambda item: abs(
+                int(item.get("end_ms") or item.get("timestamp_ms") or 0)
+                - int(child_level.get("t_ms") or 0)))
+            candle[value_key] = round(child_price, 2)
+            _sync_targets_from_candles(parent)
+
+
+def _sync_calendar_row(parent: dict, child: dict, row_index: int,
+                       accelerated: bool = False) -> None:
+    candles = parent.get("projected_candles") or []
+    child_high = child.get("projected_high") or {}
+    child_low = child.get("projected_low") or {}
+    child_close = (child.get("projected_close") or {}).get("price")
+    if row_index < 0 or row_index >= len(candles) or child_close is None:
+        return
+    row = candles[row_index]
+    row["open"] = round(float(child.get("origin") or row.get("open") or child_close), 2)
+    row["high"] = round(float(child_high.get("price") or child_close), 2)
+    row["low"] = round(float(child_low.get("price") or child_close), 2)
+    row["close"] = round(float(child_close), 2)
+    row["bullish"] = row["close"] >= float(row.get("open") or row["close"])
+    row["formation"] = _candle_formation(
+        float(row.get("open") or row["close"]), row["high"], row["low"], row["close"])
+    row["projected_close_label"] = f"Close ~${row['close']:,.0f}"
+    if accelerated:
+        side = str(child.get("velocity_side") or "DOWN").upper()
+        parent["scenario_b"] = (
+            "Scenario B: Accelerated Weekly Breakdown" if side == "DOWN"
+            else "Scenario B: Accelerated Weekly Breakout")
+    _sync_targets_from_candles(parent)
+    if row_index == len(candles) - 1:
+        parent["projected_close"] = {
+            "price": round(float(child_close), 2),
+            "t_ms": int(row.get("end_ms") or row.get("timestamp_ms") or 0),
+        }
+
+
+def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int) -> None:
+    daily = bundle.get("1d") or {}
+    weekly = bundle.get("1w") or {}
+    monthly = bundle.get("1M") or {}
+    if daily.get("available"):
+        day_open, _ = window_bounds("1d", now_ms)
+        week_open, _ = window_bounds("1w", now_ms)
+        month_open, _ = window_bounds("1M", now_ms)
+        weekly_index = max(0, min(6, (day_open - week_open) // DAY_MS))
+        monthly_count = len(monthly.get("projected_candles") or [])
+        monthly_index = max(0, min(monthly_count - 1,
+                                   (day_open - month_open) // WEEK_MS))
+        velocity_shock = (
+            float(daily.get("velocity_ratio") or 0.0) >= 1.15
+            and str(daily.get("active_sigma_band") or "1σ") in ("2σ", "3σ")
+        )
+        _sync_calendar_row(weekly, daily, int(weekly_index), velocity_shock)
+        _sync_calendar_row(monthly, daily, int(monthly_index), velocity_shock)
+    for child_name, parent_name in (("4h", "1d"), ("1d", "1w"), ("1w", "1M")):
+        _expand_horizon_envelope(bundle.get(parent_name) or {}, bundle.get(child_name) or {})
+    for sim in bundle.values():
+        if sim.get("available"):
+            close = float((sim.get("projected_close") or {}).get(
+                "price", sim.get("origin") or 0.0))
+            sim["path_sequence"] = _path_sequence(
+                sim.get("projected_high") or {}, sim.get("projected_low") or {},
+                close, str(sim.get("horizon") or "4h"),
+                sim.get("primary_target_side") or sim.get("velocity_side"))
+            sim["primary_target"] = dict(sim["path_sequence"]["first_target"])
+            sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
+            sim["three_line_directive"] = _three_line_directive(sim)
 
 
 def _realistic_ohlc(open_price: float, close_price: float, high: float, low: float
@@ -873,11 +1007,16 @@ def _step_breakdown(horizon: str, candles: list[dict], schedule: dict) -> list[d
             step = f"{start:%H:%M}–{end:%H:%M} PKT"
         elif horizon in ("1w", "1M"):
             step = f"{step} · {candle.get('time_pkt', '')}"
+        end_ms = int(candle.get("end_ms") or (
+            int(candle.get("timestamp_ms") or 0)
+            + (HORIZONS[horizon].projected_candle_ms if horizon == "1d" else 0)))
+        target_time = _pkt_time(end_ms, horizon in ("1w", "1M")) if end_ms else None
         row = {"step": step,
                "high": candle.get("high"), "low": candle.get("low"),
                "close": candle.get("close"), "direction": direction,
                "candle_type": candle.get("formation") or direction,
                "time_pkt": candle.get("time_pkt"),
+               "high_time_pkt": target_time, "low_time_pkt": target_time,
                "volatility": candle.get("vol_label") or "Moderate"}
         if index < len(scheduled):
             row["volatility"] = scheduled[index].get("label", row["volatility"])
@@ -955,26 +1094,15 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
         sim["higher_tf_drift_scale"] = scale
         candles = sim.get("projected_candles") or []
         if candles:
-            old_times = [int(candle.get("timestamp_ms") or 0) for candle in candles]
             new_times = _anchor_projected_candle_times(horizon, candles, now_ms)
-            window_start, window_end = window_bounds(horizon, now_ms)
             interval = HORIZONS[horizon].projected_candle_ms
-            old_start = old_times[0] if horizon == "1d" else old_times[0] - interval
-            old_span = max(1, old_times[-1] - old_start + (interval if horizon == "1d" else 0))
-            for key in ("projected_high", "projected_low"):
-                target = sim.get(key) or {}
-                if target and old_times:
-                    old_target_time = int(target.get("t_ms") or old_times[0])
-                    progress = min(1.0, max(0.0, (old_target_time - old_start) / old_span))
-                    target["t_ms"] = int(window_start + progress * (window_end - window_start))
-                target.pop("time_utc_pkt", None)
+            _, window_end = window_bounds(horizon, now_ms)
+            end_times = [min(time_ms + interval if horizon == "1d" else time_ms,
+                             window_end) for time_ms in new_times]
             for key in ("timestamps", "step_timestamps"):
                 old_stamps = sim.get(key) or []
                 if old_stamps:
-                    sim[key] = [
-                        int(window_start + (index + 1) * (window_end - window_start) / len(old_stamps))
-                        for index in range(len(old_stamps))
-                    ]
+                    sim[key] = end_times[:len(old_stamps)]
             schedule = sim.get("volatility_schedule") or {}
             for key in ("prime_window", "pivot_window"):
                 marker = schedule.get(key) or {}
@@ -986,6 +1114,8 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
             previous = float(sim.get("origin") or candles[0].get("open") or 0.0)
             for index, candle in enumerate(candles):
                 candle["timestamp_ms"] = new_times[index]
+                candle["end_ms"] = (new_times[index] + interval
+                                    if horizon == "1d" else new_times[index])
                 candle["open"] = round(previous, 2)
                 _, high, low, close, formation = _realistic_ohlc(
                     previous, previous + (float(candle.get("close") or previous) - previous)
@@ -1001,7 +1131,9 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                 })
                 candle.pop("time_utc_pkt", None)
                 previous = close
-            _finalize_projected_close(sim, mean_revert_range=False)
+            _sync_targets_from_candles(sim)
+            _finalize_projected_close(sim)
+            _sync_targets_from_candles(sim)
             previous = float(sim["projected_close"]["price"])
             sim["market_structure"] = _market_structure(
                 float(sim.get("origin") or previous), previous,
@@ -1011,9 +1143,8 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                 horizon, sim.get("primary_target_side") or sim.get("velocity_side"))
             sim["primary_target"] = dict(sim["path_sequence"]["first_target"])
             sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
-            sim["step_breakdown"] = _step_breakdown(
-                horizon, candles, sim.get("volatility_schedule") or {})
         sim["three_line_directive"] = _three_line_directive(sim)
+    _reconcile_horizon_bundle(bundle, now_ms)
     return bundle
 
 
@@ -1207,6 +1338,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         projected_candles.append({
             "timestamp_ms": candle_time_ms,
             "open": open_r,
+            "end_ms": t_ms,
             "high": high_r,
             "low": low_r,
             "close": close_r,
@@ -1284,6 +1416,12 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             "formation": final_formation,
             "projected_close_label": f"Close ~${final_close:,.0f}",
         })
+        high_candle = max(projected_candles, key=lambda candle: float(candle["high"]))
+        low_candle = min(projected_candles, key=lambda candle: float(candle["low"]))
+        projected_high = float(high_candle["high"])
+        projected_low = float(low_candle["low"])
+        hi_t = int(high_candle["end_ms"])
+        lo_t = int(low_candle["end_ms"])
     inherited_payload = None
     inherited_source = None
     for parent_name in {"4h": ("1d", "1w", "1M"), "1d": ("1w", "1M"),
