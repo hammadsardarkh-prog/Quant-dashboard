@@ -230,3 +230,105 @@ def test_quant_reader_uses_only_readonly_plan_and_audit_interfaces(monkeypatch):
     assert [row[0] for row in store.reads] == list(HORIZONS)
     assert result["forecasts"]["4h"]["targets"]["pkt"]["scenario_a_first"] == "2023-11-15 03:13 PKT"
     assert result["forecasts"]["1M"]["factor_attribution"] == {"net_score": 0.2}
+
+
+def test_headless_runner_completes_cycle_without_streamlit_or_gemini(
+        tmp_path, monkeypatch):
+    import builtins
+
+    from core import qf_horizons, qf_selfaudit
+    from core.data.types import (
+        FuturesSnapshot, MarketSnapshot, OptionsSnapshot, SentimentSnapshot, SpotSnapshot,
+    )
+    from papu.quant_reader import HORIZONS
+    from scripts import papu_runner
+
+    for name in ("PAPU_TURSO_DATABASE_URL", "PAPU_TURSO_AUTH_TOKEN",
+                 "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN", "GEMINI_API_KEY"):
+        monkeypatch.delenv(name, raising=False)
+
+    now_ms = 1_700_000_000_000
+    snapshot = MarketSnapshot(
+        spot=SpotSnapshot(last=100.0, frames={}),
+        futures=FuturesSnapshot.unavailable("test", "not supplied"),
+        options=OptionsSnapshot.unavailable("test", "not supplied"),
+        sentiment=SentimentSnapshot.unavailable("test", "not supplied"),
+    )
+    sim = {
+        "available": True,
+        "horizon": "1d",
+        "origin": 100.0,
+        "directional_regime": "bullish",
+        "primary_target_side": "UP",
+        "projected_high": {"price": 110.0, "t_ms": now_ms + 3_600_000},
+        "projected_low": {"price": 90.0, "t_ms": now_ms + 7_200_000},
+        "projected_close": {"price": 105.0, "t_ms": now_ms + 86_400_000},
+        "scenario_a": {
+            "direction": "BULLISH",
+            "invalidation_a": {"below": 88.0},
+            "first_target": {"name": "projected_high", "price": 110.0,
+                             "t_ms": now_ms + 3_600_000, "time_pkt": "09:00 PKT"},
+            "second_target": {"name": "projected_low", "price": 90.0,
+                              "t_ms": now_ms + 7_200_000, "time_pkt": "10:00 PKT"},
+        },
+        "scenario_b_plan": {
+            "direction": "BEARISH",
+            "target": {"price": 90.0, "t_ms": now_ms + 7_200_000},
+        },
+        "path_sequence": {
+            "first_target": {"name": "projected_high", "price": 110.0,
+                             "t_ms": now_ms + 3_600_000, "time_pkt": "09:00 PKT"},
+            "second_target": {"name": "projected_low", "price": 90.0,
+                              "t_ms": now_ms + 7_200_000, "time_pkt": "10:00 PKT"},
+        },
+        "invalidation": {"below": 88.0},
+        "volatility_tier": "Moderate",
+        "volatility_regime": "balanced",
+        "velocity_ratio": 1.0,
+        "active_sigma_band": "1σ",
+        "step_breakdown": [],
+    }
+
+    monkeypatch.setattr(
+        qf_horizons, "build_horizon_bundle",
+        lambda market, now, existing_horizons=None, store=None: {
+            horizon: {**sim, "horizon": horizon} for horizon in HORIZONS
+        },
+    )
+    monkeypatch.setattr(
+        qf_selfaudit, "horizon_audit",
+        lambda store, horizon, frames: {"windows": 0, "logbook": []},
+    )
+    monkeypatch.setattr(
+        qf_selfaudit, "previous_window_verdict",
+        lambda store, horizon, now: None,
+    )
+
+    class ReadOnlyStore:
+        readonly = True
+        backend = "test"
+
+        @staticmethod
+        def qf_horizon_plan(horizon, window_open_ms):
+            return None
+
+    memory = PapuMemory(path=tmp_path / "runner.sqlite", secrets={})
+    original_import = builtins.__import__
+
+    def reject_streamlit(name, *args, **kwargs):
+        if name == "streamlit" or name.startswith("streamlit."):
+            raise AssertionError("headless runner attempted to import Streamlit")
+        return original_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", reject_streamlit)
+    result = papu_runner.run_cycle(
+        now_ms=now_ms, market=snapshot, memory=memory, qf_store=ReadOnlyStore())
+
+    assert result["status"] == "ACTIVE_CALL"
+    assert len(result["created_call_ids"]) == 2
+    assert len(memory.calls(limit=10)) == 2
+    observations = memory.observations(limit=1)
+    assert observations[0]["observation_type"] == "ACTIVE_CALL"
+    assert result["qf_audit_advisory"]["status"] == "CLEAR"
+    assert result["qf_audit_advisory"]["read_only"] is True
+    memory.close()

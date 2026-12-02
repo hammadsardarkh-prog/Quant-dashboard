@@ -126,3 +126,32 @@ def compact_market_fingerprint(m, forecasts: dict, puzzle: dict) -> dict:
         "aligned_pieces": puzzle.get("aligned_pieces"),
         "conflicting_pieces": puzzle.get("conflicting_pieces"),
     }
+
+
+def qf_audit_advisory(quant: dict) -> dict:
+    """Summarize read-only QF audit drift without changing Quant Forecast state."""
+    drift = quant.get("drift") or {}
+    flags = list(drift.get("flags") or [])
+    audits = quant.get("audits") or {}
+    previous = quant.get("previous") or {}
+    horizons = {}
+    for horizon, result in audits.items():
+        result = result or {}
+        horizons[horizon] = {
+            "previous_verdict": (previous.get(horizon) or {}).get("verdict"),
+            "audit_windows": result.get("windows", 0),
+            "high_hit": result.get("high_hit", 0),
+            "low_hit": result.get("low_hit", 0),
+            "volatility_tier_hit": result.get("volatility_tier_hit", 0),
+            "latest_mistake": result.get("mistake"),
+        }
+    return {
+        "status": "WATCH" if flags else "CLEAR",
+        "flags": flags,
+        "drift_counts": {
+            key: drift.get(key, 0)
+            for key in ("high_misses", "low_misses", "volatility_tier_misses", "observations")
+        },
+        "horizons": horizons,
+        "read_only": True,
+    }
