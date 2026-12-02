@@ -36,5 +36,7 @@ jobs:
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
           PAPU_GEMINI_API_KEY: ${{ secrets.PAPU_GEMINI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PAPU_DISCORD_WEBHOOK_URL: ${{ secrets.PAPU_DISCORD_WEBHOOK_URL }}
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
           PYTHONUNBUFFERED: "1"
         run: python scripts/papu_runner.py
