@@ -52,12 +52,15 @@ HORIZONS: dict[str, HorizonSpec] = {
 }
 
 FACTOR_WEIGHTS = {
-    "Momentum": 0.20,
-    "Value Area": 0.20,
-    "Taker Delta": 0.20,
-    "Open Interest": 0.15,
-    "Funding": 0.15,
-    "IV Skew": 0.10,
+    "Momentum": 0.19,
+    "Value Area": 0.19,
+    "Taker Delta": 0.19,
+    "Open Interest": 0.14,
+    "Funding": 0.14,
+    "IV Skew": 0.09,
+    "Dealer Gamma": 0.02,
+    "Liquidation Pressure": 0.02,
+    "Price Structure": 0.02,
 }
 
 
@@ -333,7 +336,8 @@ def _squeeze_tag(gamma: dict, net_score: float, sigma_ratio: float) -> str:
 
 
 def _factor_scores(df: pd.DataFrame, m, spec: HorizonSpec, iv_skew: float | None,
-                   volume: Any, weight_multipliers: dict[str, float] | None = None
+                   volume: Any, weight_multipliers: dict[str, float] | None = None,
+                   gamma: dict | None = None
                    ) -> dict[str, dict]:
     closes = df["close"].astype(float).to_numpy()
     price = float(closes[-1])
@@ -372,6 +376,27 @@ def _factor_scores(df: pd.DataFrame, m, spec: HorizonSpec, iv_skew: float | None
                 funding_score = _clip(-math.tanh((rate - 0.0001) / 0.0003))
 
     skew_score = _clip(-float(iv_skew) / 10.0) if iv_skew is not None else 0.0
+    gamma_score = 0.0
+    zero_gamma = (gamma or {}).get("zero_gamma_level")
+    if zero_gamma is not None and float(zero_gamma) > 0:
+        gamma_side = math.tanh(math.log(price / float(zero_gamma)) / 0.02)
+        gamma_score = _clip(gamma_side * (
+            1.0 if (gamma or {}).get("regime") == "negative" else 0.5))
+    liquidation_score = 0.0
+    if flow_df is not None and {"long_liq_usd", "short_liq_usd"}.issubset(flow_df.columns):
+        long_liq = float(flow_df["long_liq_usd"].astype(float).tail(24).sum())
+        short_liq = float(flow_df["short_liq_usd"].astype(float).tail(24).sum())
+        total_liq = long_liq + short_liq
+        if total_liq > 0:
+            liquidation_score = _clip((short_liq - long_liq) / total_liq)
+    structure_score = 0.0
+    lookback = min(20, max(5, len(closes) // 4))
+    if len(closes) > lookback and np.all(closes[-lookback - 1:] > 0):
+        structure_return = math.log(price / float(closes[-lookback - 1]))
+        structure_sigma = (float(np.std(returns[-lookback:], ddof=1))
+                           if len(returns) >= 2 else 0.0)
+        structure_scale = max(2.0 * structure_sigma, 0.002)
+        structure_score = _clip(math.tanh(structure_return / structure_scale))
     raw = {
         "Momentum": (momentum, "multi-bar log-return momentum"),
         "Value Area": (value_score, "position relative to POC and value area"),
@@ -379,6 +404,9 @@ def _factor_scores(df: pd.DataFrame, m, spec: HorizonSpec, iv_skew: float | None
         "Open Interest": (oi_score, "OI change aligned or opposed to price move"),
         "Funding": (funding_score, "funding stretched against the crowd"),
         "IV Skew": (skew_score, "positive put skew reads downside fear"),
+        "Dealer Gamma": (gamma_score, "spot position relative to zero gamma"),
+        "Liquidation Pressure": (liquidation_score, "short versus long liquidation imbalance"),
+        "Price Structure": (structure_score, "multi-session close-to-close structure"),
     }
     adjusted = {
         name: FACTOR_WEIGHTS[name] * float((weight_multipliers or {}).get(name, 1.0))
@@ -1306,7 +1334,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     vp = volume_profile(df, lookback=min(200, len(df)))
     factors = _factor_scores(
         df, m, spec, iv_skew, vp,
-        calibration.get("factor_weight_multipliers") or {})
+        calibration.get("factor_weight_multipliers") or {}, gamma)
     net_score = sum(f["contribution"] for f in factors.values())
     net_score = _clip(net_score)
     net_score = _clip(net_score + drift_bias_adjustment)

@@ -115,6 +115,7 @@ def test_all_horizon_specs_and_paths():
         assert len(sim["band95_low"]) == len(sim["trajectory"])
         assert sim["iv_ann"] is not None
         assert sim["rv_ann"] is not None
+        assert len(sim["factor_attribution"]["factors"]) == 9
         assert 0.0 <= sim["net_drift"] <= 1.0 or -1.0 <= sim["net_drift"] <= 0.0
         for lv in sim["level_odds"]:
             assert 0.0 <= lv["p_touch"] <= 1.0
@@ -1090,9 +1091,11 @@ def test_audit_team_rectifies_factor_sigma_and_drift_after_miss(monkeypatch):
     original_factor_scores = qf_horizons._factor_scores
     captured_multipliers = {}
 
-    def capture_factor_weights(df, market, spec, iv_skew, volume, multipliers=None):
+    def capture_factor_weights(df, market, spec, iv_skew, volume, multipliers=None,
+                               gamma=None):
         captured_multipliers.update(multipliers or {})
-        return original_factor_scores(df, market, spec, iv_skew, volume, multipliers)
+        return original_factor_scores(
+            df, market, spec, iv_skew, volume, multipliers, gamma)
 
     monkeypatch.setattr(qf_horizons, "_factor_scores", capture_factor_weights)
     next_anchor = qf_horizons.build_horizon("4h", m, closed + 1, store=store)
