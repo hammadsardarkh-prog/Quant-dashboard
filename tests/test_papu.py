@@ -44,7 +44,7 @@ def test_memory_is_namespaced_seeded_and_script_fields_are_immutable(tmp_path):
     tables = {row["name"] for row in memory._rows(memory._conn.execute(
         "SELECT name FROM sqlite_master WHERE type='table'"))}
     assert tables == {"papu_playbooks", "papu_calls", "papu_observations",
-                      "papu_lessons", "papu_study_cards"}
+                      "papu_lessons", "papu_study_cards", "papu_state"}
     memory.close()
 
 
@@ -81,6 +81,55 @@ def test_papu_gemini_key_precedes_legacy_key(monkeypatch):
         NS(secrets={"PAPU_GEMINI_API_KEY": "papu-secret"}),
     )
     assert gemini_api_key() == "papu-secret"
+
+
+def test_discord_brief_sends_intro_once_and_persists_the_flag():
+    from papu.discord_voice import INTRO_LINE, dispatch_papu_brief
+
+    memory = PapuMemory(path=":memory:", secrets={})
+
+    class Response:
+        status_code = 204
+
+    class Client:
+        def __init__(self):
+            self.messages = []
+
+        def post(self, url, json):
+            assert url == "https://discord.test/webhook"
+            self.messages.append(json["content"])
+            return Response()
+
+    client = Client()
+    script = {
+        "horizon_mode": "SWING_1_2D",
+        "primary_bias": "BULLISH",
+        "archetype": "TEST",
+        "phase_1_trap": "Sweep the lower wall.",
+        "phase_2_trigger": "Confirm reclaim.",
+        "phase_3_landing": "Target upper range.",
+        "upper_bound": 110,
+        "lower_bound": 90,
+        "invalidation_level": 85,
+        "conflict_note": "Flip only below $85.",
+    }
+
+    first = dispatch_papu_brief(
+        memory, [script], "new active Papu call",
+        webhook_url="https://discord.test/webhook", client=client)
+    second = dispatch_papu_brief(
+        memory, [script], "new active Papu call",
+        webhook_url="https://discord.test/webhook", client=client)
+
+    assert first == {"sent": True, "intro_included": True}
+    assert second == {"sent": True, "intro_included": False}
+    assert len(client.messages) == 2
+    assert client.messages[0].startswith(INTRO_LINE)
+    assert INTRO_LINE not in client.messages[1]
+    assert "Bias: BULLISH" in client.messages[0]
+    assert "Two-Message Conflict:" in client.messages[0]
+    assert memory.get_state("intro_sent") == "1"
+    memory.close()
 
 
 def test_lesson_weights_are_bounded_and_require_five_graded_calls(tmp_path):

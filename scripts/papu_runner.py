@@ -23,6 +23,7 @@ from papu.audit_bridge import (
     qf_audit_advisory,
 )
 from papu.confluence_puzzle import synthesize
+from papu.discord_voice import dispatch_papu_brief
 from papu.memory import PapuMemory, resolve_turso_settings
 from papu.quant_reader import read_quant_context
 
@@ -128,6 +129,55 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
             existing.add(key)
 
         advisory = qf_audit_advisory(quant)
+        invalidated_calls = [
+            row for row in graded if not row["outcome"].get("invalidation_held", True)
+        ]
+        active_trap = sorted({
+            str(puzzle["matched_playbook"])
+            for puzzle in puzzles.values()
+            if puzzle.get("matched_playbook") == "BULL_TRAP_LIQUIDATION_FLUSH_V_RECOVERY"
+        })
+        trap_signature = "|".join(active_trap)
+        previous_trap = memory.get_state("active_trap", "") or ""
+        trap_triggered = bool(trap_signature and trap_signature != previous_trap)
+        if not trap_signature and previous_trap:
+            memory.set_state("active_trap", "")
+        dispatch_result = {"sent": False, "reason": "No Discord dispatch trigger"}
+        intro_pending = memory.get_state("intro_sent") != "1"
+        if created_ids or invalidated_calls or trap_triggered or intro_pending:
+            if created_ids:
+                trigger = "new active Papu call"
+                brief_scripts = scripts
+            elif invalidated_calls:
+                trigger = "Papu call invalidation"
+                invalidated_ids = {row["id"] for row in invalidated_calls}
+                brief_scripts = [
+                    row for row in existing_calls
+                    if row["id"] in invalidated_ids
+                ]
+                brief_scripts = [
+                    {
+                        **row,
+                        "conflict_note": (row.get("confluence") or {}).get("conflict_note"),
+                    }
+                    for row in brief_scripts
+                ]
+            elif trap_triggered:
+                trigger = "new bull-trap/liquidation-flush playbook trigger"
+                brief_scripts = scripts
+            else:
+                trigger = "first introduction"
+                brief_scripts = scripts
+            dispatch_result = dispatch_papu_brief(
+                memory, brief_scripts, trigger=trigger)
+            if dispatch_result.get("sent"):
+                if trap_triggered:
+                    memory.set_state("active_trap", trap_signature)
+                LOGGER.info("Papu Discord brief delivered (intro=%s)",
+                            dispatch_result.get("intro_included", False))
+            else:
+                LOGGER.info("Papu Discord brief not delivered: %s",
+                            dispatch_result.get("reason"))
         fingerprint = {
             mode: compact_market_fingerprint(
                 snapshot, forecasts, puzzle)
@@ -148,6 +198,7 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
             "status": observation_type,
             "created_call_ids": created_ids,
             "graded_call_ids": [row["id"] for row in graded],
+            "discord_dispatch": dispatch_result,
             "observation_id": observation_id,
             "qf_audit_advisory": advisory,
             "papu_memory_backend": getattr(memory, "backend", "injected"),

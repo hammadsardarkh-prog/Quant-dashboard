@@ -6,6 +6,7 @@ import os
 import pathlib
 import sqlite3
 import threading
+import time
 import uuid
 from collections.abc import Mapping
 
@@ -73,6 +74,9 @@ CREATE TABLE IF NOT EXISTS papu_study_cards (
     title TEXT NOT NULL, regime TEXT NOT NULL, setup_rule TEXT NOT NULL,
     confirmation TEXT NOT NULL, failure_mode TEXT NOT NULL,
     confidence REAL NOT NULL, status TEXT NOT NULL, created_ms INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS papu_state (
+    state_key TEXT PRIMARY KEY, state_value TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS papu_calls_due ON papu_calls(status, window_close_ms);
 CREATE INDEX IF NOT EXISTS papu_calls_regime ON papu_calls(regime, scored_ms);
@@ -203,11 +207,13 @@ class PapuMemory:
             raise ValueError("Papu call close must be later than its open.")
         sql_fields = ",".join(fields)
         placeholders = ",".join("?" for _ in fields)
+        confluence = {**(call.get("confluence") or {}),
+                      "conflict_note": call.get("conflict_note")}
         with self._lock:
             self._conn.execute(
                 f"INSERT OR IGNORE INTO papu_calls (id,{sql_fields},confluence_json,status,created_ms) "
                 f"VALUES (?,{placeholders},?,'ACTIVE',?)",
-                (call_id, *values, self._json(call.get("confluence") or {}),
+                (call_id, *values, self._json(confluence),
                  int(call.get("created_ms") or 0)))
             self._conn.commit()
             row = self._conn.execute(
@@ -294,6 +300,40 @@ class PapuMemory:
                 "SELECT * FROM papu_observations ORDER BY observed_ms DESC LIMIT ?",
                 (max(1, min(int(limit), 500)),)))
         return [self._decode(row, "changes_json") for row in rows]
+
+    def get_state(self, key: str, default: str | None = None) -> str | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT state_value FROM papu_state WHERE state_key=?", (str(key),)
+            ).fetchone()
+        return str(row[0]) if row else default
+
+    def set_state(self, key: str, value: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO papu_state(state_key,state_value) VALUES(?,?) "
+                "ON CONFLICT(state_key) DO UPDATE SET state_value=excluded.state_value",
+                (str(key), str(value)),
+            )
+            self._conn.commit()
+
+    def claim_intro(self, now_ms: int | None = None) -> bool:
+        """Atomically claim the one-time introduction, recovering abandoned claims."""
+        now = int(now_ms if now_ms is not None else time.time() * 1000)
+        with self._lock:
+            self._conn.execute(
+                "INSERT OR IGNORE INTO papu_state(state_key,state_value) VALUES('intro_sent','0')"
+            )
+            self._conn.commit()
+            cursor = self._conn.execute(
+                "UPDATE papu_state SET state_value=? WHERE state_key='intro_sent' AND ("
+                "state_value='0' OR state_value='sending' OR "
+                "(substr(state_value,1,8)='sending:' AND "
+                "CAST(substr(state_value,9) AS INTEGER)<=?))",
+                (f"sending:{now}", now - 120_000),
+            )
+            self._conn.commit()
+            return cursor.rowcount == 1
 
     def add_study_card(self, card: dict) -> str:
         card_id = str(card.get("id") or uuid.uuid4())
