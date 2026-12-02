@@ -30,6 +30,15 @@ forecast details and track records are collapsed by default.
 Offline UI check without network: `TI_OFFLINE_FIXTURES=1 .venv/Scripts/python -m streamlit run app.py`
 (serves the recorded fixtures under `tests/fixtures`; sources are labelled "fixture").
 
+## Papu
+
+Papu is a standalone Swing (1–2 Day) and Intraday desk partner. Its code lives in `papu/` and its
+local memory database is `papu_memory/papu.sqlite` (ignored by Git). Papu reads Quant Forecast through
+read-only interfaces and never shares the dashboard's storage adapter. Configure `PAPU_TURSO_DATABASE_URL`
+and `PAPU_TURSO_AUTH_TOKEN` for a dedicated Papu database; otherwise the regular `TURSO_*` credentials
+are used with Papu-only namespaced tables, or Papu falls back to its local SQLite file. Gemini narrative
+polishing is optional; deterministic script generation and grading do not require an API key.
+
 ## Data (keyless public APIs)
 
 Kraken spot OHLCV (Gemini exchange fallback) · USD-M futures for funding, open interest, long/short and

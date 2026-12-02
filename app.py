@@ -464,13 +464,14 @@ if not m.spot.available:
 
 # ---------- the rail: four desks, then four engines; only the open screen renders ----------
 ENGINES = {"trap": "TRAP Intelligence", "trade": "Active Trade", "director": "Director report", "macro": "Macro & News",
-           "qf": "Quant Forecast"}
+           "qf": "Quant Forecast", "papu": "Papu"}
 SCREENS = list(CATEGORIES) + list(ENGINES)
 _labels = {**{k: c.label for k, c in CATEGORIES.items()}, **ENGINES}
 _captions = ([panels.rail_read(verdicts.get(k), analyses.get(k)) for k in CATEGORIES]
              + ["Sweep, anchored traps, watch list", "Master swing & tracked positions",
                 f"Report {report.report_id}" if report is not None else "Run Analysis to generate",
-                "Headlines, gold, rates, odds", "Today's 24h plan, audited live"])
+                "Headlines, gold, rates, odds", "Today's 24h plan, audited live",
+                "Swing & intraday desk partner"])
 st.session_state.setdefault("screen", SCREENS[0])
 
 
@@ -1651,6 +1652,10 @@ if screen == "qf":
                        "the words once per plan and never sets a number.")
 
 # ---------- phone footer: the feed list, which lives in the folded-away sidebar on a desktop ----------
+if screen == "papu":
+    from papu.panel import render_papu_screen
+    render_papu_screen(m, now_ms)
+
 with st.container(key="ti_mobile_foot"):
     panels.render(panels.data_status_html(m))
     st.caption("The ledger persists in SQLite; on Streamlit Cloud it resets on reboot.")

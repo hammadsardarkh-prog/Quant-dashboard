@@ -1,0 +1,232 @@
+import sqlite3
+from types import SimpleNamespace as NS
+
+import pandas as pd
+import pytest
+
+from papu.analyst_brain import build_scripts
+from papu.audit_bridge import grade_due_calls
+from papu.confluence_puzzle import synthesize
+from papu.memory import PapuMemory, resolve_turso_settings
+from papu.study_gatekeeper import review_card, submit_card
+
+
+def test_memory_is_namespaced_seeded_and_script_fields_are_immutable(tmp_path):
+    path = tmp_path / "papu.sqlite"
+    memory = PapuMemory(path=path, secrets={})
+    assert {row["playbook_id"] for row in memory.list_playbooks()} == {
+        "BULL_TRAP_LIQUIDATION_FLUSH_V_RECOVERY",
+        "PRE_EVENT_RANGE_COMPRESSION",
+        "FRIDAY_WEEKEND_LIQUIDITY_DRIFT",
+        "HIGH_VELOCITY_SIGMA_BREAKOUT",
+        "CROWDED_FUNDING_OI_SQUEEZE",
+    }
+    memory.close()
+
+    memory = PapuMemory(path=path, secrets={})
+    assert len(memory.list_playbooks()) == 5
+    call = {
+        "horizon_mode": "INTRADAY", "window_open_ms": 1000, "window_close_ms": 2000,
+        "regime": "NORMAL", "archetype": "TEST", "primary_bias": "BULLISH",
+        "script_summary": "Committed bullish.", "phase_1_trap": "Sweep",
+        "phase_2_trigger": "Confirm", "phase_3_landing": "Land",
+        "upper_bound": 110.0, "lower_bound": 90.0, "invalidation_level": 85.0,
+        "confluence": {"origin": 100.0}, "created_ms": 1000,
+    }
+    call_id = memory.add_call(call)
+    assert memory.add_call({**call, "script_summary": "duplicate"}) == call_id
+    assert memory.calls()[0]["script_summary"] == "Committed bullish."
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        memory._conn.execute(
+            "UPDATE papu_calls SET script_summary=? WHERE id=?", ("changed", call_id))
+    with pytest.raises(sqlite3.IntegrityError, match="immutable"):
+        memory._conn.execute("DELETE FROM papu_calls WHERE id=?", (call_id,))
+    tables = {row["name"] for row in memory._rows(memory._conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table'"))}
+    assert tables == {"papu_playbooks", "papu_calls", "papu_observations",
+                      "papu_lessons", "papu_study_cards"}
+    memory.close()
+
+
+def test_papu_credentials_take_precedence_then_shared_secret_fallback(monkeypatch):
+    for key in ("PAPU_TURSO_DATABASE_URL", "PAPU_TURSO_AUTH_TOKEN",
+                "TURSO_DATABASE_URL", "TURSO_AUTH_TOKEN"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("PAPU_TURSO_DATABASE_URL", "libsql://papu")
+    monkeypatch.setenv("PAPU_TURSO_AUTH_TOKEN", "papu-token")
+    assert resolve_turso_settings({"TURSO_DATABASE_URL": "libsql://shared",
+                                  "TURSO_AUTH_TOKEN": "shared-token"}) == (
+                                      "libsql://papu", "papu-token")
+    monkeypatch.delenv("PAPU_TURSO_DATABASE_URL")
+    monkeypatch.delenv("PAPU_TURSO_AUTH_TOKEN")
+    assert resolve_turso_settings({"production": {
+        "TURSO_DATABASE_URL": "libsql://shared", "TURSO_AUTH_TOKEN": "shared-token"
+    }}) == ("libsql://shared", "shared-token")
+
+
+def test_lesson_weights_are_bounded_and_require_five_graded_calls(tmp_path):
+    memory = PapuMemory(path=tmp_path / "memory.sqlite", secrets={})
+    for index in range(5):
+        call = {
+            "horizon_mode": "INTRADAY", "window_open_ms": 1000 + index * 100,
+            "window_close_ms": 2000 + index * 100, "regime": "RANGE",
+            "archetype": "TEST", "primary_bias": "BULLISH",
+            "script_summary": "Script", "phase_1_trap": "Sweep",
+            "phase_2_trigger": "Confirm", "phase_3_landing": "Land",
+            "confluence": {}, "created_ms": 1000 + index * 100,
+        }
+        call_id = memory.add_call(call)
+        assert memory.record_grade(call_id, {"verdict": "MET"}, 3000 + index)
+    assert memory.graded_count("RANGE") == 5
+    memory.add_lesson("missed-call", "RANGE", "miss", "lesson", 1.8, 4000)
+    memory.add_lesson("missed-call-2", "RANGE", "miss", "lesson", 0.1, 4001)
+    assert [row["weight_delta"] for row in reversed(memory.lessons())] == [1.5, 0.5]
+    memory.close()
+
+
+def test_study_gatekeeper_approves_complete_reference_and_rejects_bad_youtube_url():
+    card = {
+        "source_type": "youtube_url", "source_ref": "https://youtu.be/example",
+        "title": "Dealer-wall rejection", "setup_rule": "Fade a failed wall break.",
+        "confirmation": "Require return inside the range.", "failure_mode": "Acceptance outside.",
+        "confidence": 0.8,
+    }
+    assert review_card(card)["status"] == "APPROVED"
+    card["source_ref"] = "https://example.com/video"
+    assert review_card(card)["status"] == "NEEDS_REVIEW"
+
+    memory = PapuMemory(path=":memory:", secrets={})
+    card_id, review = submit_card(memory, card, 1234)
+    assert review["status"] == "NEEDS_REVIEW"
+    assert memory.study_cards()[0]["id"] == card_id
+    memory.close()
+
+
+def test_due_call_grading_uses_realized_candles_and_remains_papu_owned(tmp_path):
+    memory = PapuMemory(path=tmp_path / "memory.sqlite", secrets={})
+    start = 1_700_000_000_000
+    call = {
+        "horizon_mode": "INTRADAY", "window_open_ms": start, "window_close_ms": start + 4 * 3_600_000,
+        "regime": "NORMAL", "archetype": "TEST", "primary_bias": "BULLISH",
+        "script_summary": "Committed bullish.", "phase_1_trap": "Sweep",
+        "phase_2_trigger": "Confirm", "phase_3_landing": "Land",
+        "upper_bound": 104.0, "lower_bound": 96.0, "invalidation_level": 90.0,
+        "confluence": {"origin": 100.0}, "created_ms": start,
+    }
+    call_id = memory.add_call(call)
+    frames = pd.DataFrame({
+        "timestamp": [start + index * 3_600_000 for index in range(4)],
+        "open": [100.0, 101.0, 102.0, 103.0],
+        "high": [102.0, 103.0, 104.0, 105.0],
+        "low": [99.0, 98.0, 97.0, 95.0],
+        "close": [101.0, 102.0, 103.0, 104.0],
+    })
+    graded = grade_due_calls(memory, {"1h": frames}, start + 4 * 3_600_000)
+    assert graded[0]["id"] == call_id
+    assert graded[0]["outcome"]["verdict"] == "MET"
+    assert memory.calls()[0]["status"] == "GRADED_MET"
+    assert memory.due_calls(start + 5 * 3_600_000) == []
+    assert memory.add_lesson(call_id, "NORMAL", "miss", "lesson", 1.8,
+                             start + 5 * 3_600_000) is None
+    memory.close()
+
+
+def test_confluence_and_script_keep_quant_levels_exactly():
+    now_ms = 1_700_000_000_000
+    m = NS(
+        spot=NS(last=100.0),
+        options=NS(available=True, gamma_by_desk={"weekly": {
+            "available": True, "call_wall": 110.0, "put_wall": 90.0, "regime": "positive",
+        }}, gamma=None, max_pain=100.0),
+        liq_levels=NS(available=True, longs=[NS(price=95.0, notional_usd=1000,
+                                               distance_pct=-5, wallets=2)],
+                      shorts=[NS(price=105.0, notional_usd=1000, distance_pct=5, wallets=2)]),
+        liquidations=NS(available=True, total_usd=1000, long_usd=600, short_usd=400,
+                        last_hour_usd=20),
+        taker_flow=NS(available=True, frames={"1h": pd.DataFrame({"delta": [1.0] * 8})}),
+        futures=NS(available=True, funding_rate=0.0001, oi_change_24h_pct=2.0,
+                   long_short_ratio=1.1),
+        calendar=NS(available=True, events=[]),
+    )
+    forecast = {
+        "available": True, "horizon": "1d", "origin": 100.0,
+        "projected_high": {"price": 110.0, "t_ms": now_ms + 1_000},
+        "projected_low": {"price": 90.0, "t_ms": now_ms + 2_000},
+        "projected_close": {"price": 105.0, "t_ms": now_ms + 3_000},
+        "directional_regime": "bullish", "primary_target_side": "UP",
+        "scenario_a": {"direction": "BULLISH", "invalidation_a": {"below": 88.0},
+                       "first_target": {"name": "projected_high", "price": 110.0,
+                                        "t_ms": now_ms + 1_000, "time_pkt": "12:00 PKT"},
+                       "second_target": {"name": "projected_low", "price": 90.0,
+                                         "t_ms": now_ms + 2_000, "time_pkt": "13:00 PKT"}},
+        "scenario_b_plan": {"direction": "BEARISH"},
+        "velocity_ratio": 1.1, "active_sigma_band": "1σ", "step_breakdown": [],
+        "volatility_tier": "Moderate", "raw": {"volatility_regime": "balanced"},
+        "path_sequence": {
+            "first_target": {"name": "projected_high", "price": 110.0,
+                             "t_ms": now_ms + 1_000, "time_pkt": "12:00 PKT"},
+            "second_target": {"name": "projected_low", "price": 90.0,
+                              "t_ms": now_ms + 2_000, "time_pkt": "13:00 PKT"},
+        },
+    }
+    puzzle = synthesize(m, {"1d": forecast, "1w": {"directional_regime": "bullish"},
+                            "1M": {"directional_regime": "bullish"}}, "SWING", now_ms)
+    assert len(puzzle["pieces"]) == 4
+    scripts = build_scripts(now_ms, {"1d": forecast, "4h": forecast},
+                            {"SWING_1_2D": puzzle, "INTRADAY": puzzle})
+    assert [script["horizon_mode"] for script in scripts] == ["SWING_1_2D", "INTRADAY"]
+    assert scripts[0]["upper_bound"] == 110.0
+    assert scripts[0]["lower_bound"] == 90.0
+    assert scripts[0]["invalidation_level"] == 88.0
+    assert "12:00 PKT" in scripts[0]["phase_1_trap"]
+
+
+def test_quant_reader_uses_only_readonly_plan_and_audit_interfaces(monkeypatch):
+    from core import qf_horizons, qf_selfaudit
+    from papu.quant_reader import HORIZONS, read_quant_context
+
+    class ReadOnlyStore:
+        readonly = True
+        backend = "sqlite"
+
+        def __init__(self):
+            self.reads = []
+
+        def qf_horizon_plan(self, horizon, window_open_ms):
+            self.reads.append((horizon, window_open_ms))
+            return None
+
+    t_ms = 1_700_000_000_000
+    sim = {
+        "available": True, "scenario_a": {"direction": "BULLISH",
+            "first_target": {"price": 101.0, "t_ms": t_ms},
+            "second_target": {"price": 99.0}},
+        "scenario_b_plan": {"direction": "BEARISH", "target": {"price": 98.0, "t_ms": t_ms}},
+        "path_sequence": {}, "projected_high": {"price": 101.0, "t_ms": t_ms},
+        "projected_low": {"price": 99.0}, "projected_close": {"price": 100.5},
+        "velocity_ratio": 1.4, "active_sigma_band": "1σ", "step_breakdown": [],
+        "garch": {"alpha": 0.1}, "rv_ann": 0.4, "iv_ann": 0.5, "iv_skew": 2.0,
+        "factor_attribution": {"net_score": 0.2}, "origin": 100.0,
+    }
+
+    def build_bundle(market, now, existing_horizons=None, store=None):
+        assert market is not None and now == t_ms
+        assert existing_horizons == {} and store is not None
+        return {horizon: {**sim, "horizon": horizon} for horizon in HORIZONS}
+
+    def fake_audit(store, horizon, frames):
+        assert store is not None and horizon in HORIZONS and isinstance(frames, dict)
+        return {"windows": 0, "logbook": []}
+
+    def fake_previous(store, horizon, now):
+        assert store is not None and horizon in HORIZONS and now == t_ms
+        return None
+
+    monkeypatch.setattr(qf_horizons, "build_horizon_bundle", build_bundle)
+    monkeypatch.setattr(qf_selfaudit, "horizon_audit", fake_audit)
+    monkeypatch.setattr(qf_selfaudit, "previous_window_verdict", fake_previous)
+    store = ReadOnlyStore()
+    result = read_quant_context(NS(spot=NS(frames={})), t_ms, qf_store=store)
+    assert [row[0] for row in store.reads] == list(HORIZONS)
+    assert result["forecasts"]["4h"]["targets"]["pkt"]["scenario_a_first"] == "2023-11-15 03:13 PKT"
+    assert result["forecasts"]["1M"]["factor_attribution"] == {"net_score": 0.2}
