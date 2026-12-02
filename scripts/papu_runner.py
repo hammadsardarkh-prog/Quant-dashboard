@@ -111,7 +111,8 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
         }
         existing_ids = {row["id"] for row in existing_calls}
         created_ids = []
-        gemini_key = os.environ.get("GEMINI_API_KEY", "").strip()
+        gemini_key = (os.environ.get("PAPU_GEMINI_API_KEY", "").strip()
+                      or os.environ.get("GEMINI_API_KEY", "").strip())
         for script in scripts:
             key = (script["horizon_mode"], int(script["window_open_ms"]))
             if key in existing:

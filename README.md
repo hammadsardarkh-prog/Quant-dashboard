@@ -37,7 +37,8 @@ local memory database is `papu_memory/papu.sqlite` (ignored by Git). Papu reads 
 read-only interfaces and never shares the dashboard's storage adapter. Configure `PAPU_TURSO_DATABASE_URL`
 and `PAPU_TURSO_AUTH_TOKEN` for a dedicated Papu database; otherwise the regular `TURSO_*` credentials
 are used with Papu-only namespaced tables, or Papu falls back to its local SQLite file. Gemini narrative
-polishing is optional; deterministic script generation and grading do not require an API key.
+polishing is optional; set `PAPU_GEMINI_API_KEY` (preferred) or `GEMINI_API_KEY`. Deterministic script
+generation and grading do not require an API key.
 
 ## Data (keyless public APIs)
 

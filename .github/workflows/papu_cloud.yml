@@ -34,6 +34,7 @@ jobs:
           PAPU_TURSO_AUTH_TOKEN: ${{ secrets.PAPU_TURSO_AUTH_TOKEN }}
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          PAPU_GEMINI_API_KEY: ${{ secrets.PAPU_GEMINI_API_KEY }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           PYTHONUNBUFFERED: "1"
         run: python scripts/papu_runner.py

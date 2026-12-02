@@ -158,22 +158,29 @@ def build_scripts(now_ms: int, forecasts: dict, puzzles: dict) -> list[dict]:
 
 
 def gemini_api_key() -> str | None:
-    key = os.environ.get("GEMINI_API_KEY", "").strip()
-    if key:
-        return key
-    try:
-        import streamlit as st
-        key = str(st.secrets.get("GEMINI_API_KEY", "")).strip()
+    def secret_value(name: str) -> str | None:
+        try:
+            import streamlit as st
+            key = str(st.secrets.get(name, "")).strip()
+            if key:
+                return key
+            for section in st.secrets.values():
+                if hasattr(section, "get"):
+                    key = str(section.get(name, "")).strip()
+                    if key:
+                        return key
+            return None
+        except Exception:  # No Streamlit secrets is expected outside a configured deployment.
+            return None
+
+    for name in ("PAPU_GEMINI_API_KEY", "GEMINI_API_KEY"):
+        key = os.environ.get(name, "").strip()
         if key:
             return key
-        for section in st.secrets.values():
-            if hasattr(section, "get"):
-                key = str(section.get("GEMINI_API_KEY", "")).strip()
-                if key:
-                    return key
-        return None
-    except Exception:  # No Streamlit secrets is expected outside a configured deployment.
-        return None
+        key = secret_value(name)
+        if key:
+            return key
+    return None
 
 
 def polish_summary(script: dict, api_key: str | None = None) -> tuple[dict, str | None]:
