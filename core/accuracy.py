@@ -8,7 +8,7 @@ from dataclasses import dataclass
 # imported rather than recomputed: two definitions of a category's horizon would drift, which is exactly
 # what the missing DEFAULT_ATR_PCT cost earlier. core.anchors does not import this module, so no cycle.
 from core.anchors import horizon_ms_for
-from core.config import CATEGORIES
+from core.config import CATEGORIES, TF_MINUTES
 
 DAY_MS = 86_400_000
 WEEK_MS = 7 * DAY_MS
@@ -71,10 +71,35 @@ def call_hit(direction: str, move_pct: float, sigma_pct: float | None) -> bool:
     return abs(move_pct) <= NEUTRAL_BAND * s
 
 
-def score_due_calls(store, now_ms: int, price: float) -> int:
+def _historical_call_close(call: dict, frames: dict) -> float | None:
+    start = int(call["ts_ms"])
+    end = start + int(call["horizon_ms"])
+    best: tuple[int, int, float] | None = None
+    for timeframe, frame in (frames or {}).items():
+        minutes = TF_MINUTES.get(timeframe)
+        if minutes is None or frame is None or frame.empty or "timestamp" not in frame:
+            continue
+        bar_ms = int(minutes) * 60_000
+        timestamps = frame["timestamp"].astype("int64")
+        closed = frame[(timestamps >= start) & (timestamps + bar_ms <= end)]
+        if closed.empty:
+            continue
+        row = closed.iloc[-1]
+        close_ms = int(row["timestamp"]) + bar_ms
+        candidate = (close_ms, -bar_ms, float(row["close"]))
+        if best is None or candidate[:2] > best[:2]:
+            best = candidate
+    return best[2] if best is not None else None
+
+
+def score_due_calls(store, now_ms: int, price: float, frames: dict | None = None) -> int:
     n = 0
     for c in store.due_calls(now_ms):
-        move = _move_pct(price, float(c["price"]))
+        historical_close = _historical_call_close(c, frames) if frames is not None else None
+        if frames is not None and historical_close is None:
+            continue
+        scored_price = historical_close if historical_close is not None else price
+        move = _move_pct(scored_price, float(c["price"]))
         store.score_call(int(c["id"]), now_ms, move, call_hit(c["direction"], move, c["sigma_pct"]))
         n += 1
     return n

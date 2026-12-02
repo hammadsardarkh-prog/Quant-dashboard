@@ -1,6 +1,8 @@
 import math
 from datetime import datetime, timezone
 
+import pandas as pd
+
 from core.accuracy import DAY_MS, WEEK_MS, HitRate, call_hit, report_hit, score_due_calls, score_reports, summary
 from core.agents.schemas import DirectorReport, Scenario, TradePlan, TrapReport
 from core.accuracy import record_report, stored_reports
@@ -51,6 +53,21 @@ def test_score_due_calls_and_summary():
     assert sm["by_category"]["live"].n == 2 and sm["by_category"]["live"].hits == 1
     assert sm["by_category"]["live"].small is True and sm["open_calls"] == 1
     assert HitRate(0, 0).rate is None and HitRate(4, 3).rate == 0.75
+
+
+def test_score_due_calls_uses_the_historical_close_at_the_window_end():
+    hour = 3_600_000
+    s = Store(":memory:")
+    s.add_call(0, "live", "BULLISH", 0.5, 100.0, 1.0, 4 * hour)
+    frame = pd.DataFrame({
+        "timestamp": [0, hour, 2 * hour, 3 * hour, 4 * hour],
+        "close": [100.0, 101.0, 102.0, 104.0, 50.0],
+    })
+
+    assert score_due_calls(s, now_ms=4 * hour, price=50.0, frames={"1h": frame}) == 1
+    call = s.calls(limit=1)[0]
+    assert math.isclose(call["realised_pct"], 4.0)
+    assert call["hit"] == 1
 
 
 def test_a_call_made_over_a_retired_horizon_is_not_blended_into_the_hit_rate():

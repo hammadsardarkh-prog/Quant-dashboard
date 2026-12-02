@@ -41,8 +41,9 @@ def ledger(store, m, analyses: dict, now_ms: int, classification: str | None = N
     try:
         for key, a in analyses.items():
             r.verdicts[key] = anchor_step(store, key, a, m, classification, now_ms)
+        if px:
+            score_due_calls(store, now_ms, px, m.spot.frames)
         if analyses and px:
-            score_due_calls(store, now_ms, px)
             score_reports(store, now_ms, px)
             score_plans(store, m.spot.frames, now_ms)
     except Exception as e:  # noqa: BLE001 - one step's failure must not skip the rest of the pass
@@ -66,6 +67,16 @@ def ledger(store, m, analyses: dict, now_ms: int, classification: str | None = N
                                        active["payload"] if active else None)
     except Exception as e:  # noqa: BLE001
         r.problems.append(f"horizon audit: {type(e).__name__}: {e}")
+    try:
+        from core.agents.live_recon import ReconMemoryStore
+        recon_memory = ReconMemoryStore()
+        for category in PROFILES:
+            try:
+                recon_memory.audit_and_calibrate(m, category=category, now_ms=now_ms)
+            except Exception as e:  # noqa: BLE001 - one desk's memory must not block the rest
+                r.problems.append(f"{category} recon grading: {type(e).__name__}: {e}")
+    except Exception as e:  # noqa: BLE001
+        r.problems.append(f"recon grading: {type(e).__name__}: {e}")
     return r
 
 

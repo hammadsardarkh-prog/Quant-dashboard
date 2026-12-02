@@ -257,10 +257,14 @@ class ReconMemoryStore:
         open_ms = int(rec.get("window_open_ms", 0))
         close_ms = int(rec.get("window_close_ms", 0))
         try:
-            dt_idx = pd.DatetimeIndex(df_1h.index)
-            if dt_idx.tz is None:
-                dt_idx = dt_idx.tz_localize("UTC")
-            ts_ms = dt_idx.as_unit("ns").astype("int64") // 10**6
+            if "timestamp" in df_1h.columns:
+                ts_ms = pd.to_numeric(df_1h["timestamp"], errors="raise").astype("int64")
+            else:
+                dt_idx = pd.DatetimeIndex(df_1h.index)
+                if dt_idx.tz is None:
+                    dt_idx = dt_idx.tz_localize("UTC")
+                ts_ms = pd.Series(dt_idx.as_unit("ns").astype("int64") // 10**6,
+                                  index=df_1h.index)
             window_df = df_1h[(ts_ms >= open_ms) & (ts_ms < close_ms)]
             if window_df.empty:
                 return None

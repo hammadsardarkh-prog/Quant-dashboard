@@ -417,6 +417,55 @@ def test_memory_grading_handles_second_resolution_and_excludes_the_close_bar():
     assert outcome["realized_close"] == 101.0
 
 
+def test_memory_grading_uses_timestamp_column_for_range_index_frames():
+    open_ms = 1_790_000_000_000
+    close_ms = open_ms + 2 * 3_600_000
+    frame = pd.DataFrame({
+        "timestamp": [open_ms, open_ms + 3_600_000, close_ms],
+        "high": [105.0, 106.0, 150.0],
+        "low": [98.0, 97.0, 50.0],
+        "close": [100.5, 101.0, 120.0],
+    })
+
+    outcome = lr.ReconMemoryStore._grade_record(
+        {"window_open_ms": open_ms, "window_close_ms": close_ms, "spot_price": 100.0,
+         "bias": "BULL", "invalidation_level": 90.0},
+        frame,
+    )
+
+    assert outcome is not None and outcome["status"] == "WIN"
+    assert outcome["realized_close"] == 101.0
+
+
+def test_refresh_grades_closed_jsonl_records_from_timestamp_column(tmp_path):
+    import json
+    from types import SimpleNamespace
+
+    open_ms = 1_790_000_000_000
+    close_ms = open_ms + 2 * 3_600_000
+    frame = pd.DataFrame({
+        "timestamp": [open_ms, open_ms + 3_600_000, close_ms],
+        "high": [105.0, 106.0, 150.0],
+        "low": [98.0, 97.0, 50.0],
+        "close": [100.5, 101.0, 120.0],
+    })
+    path = tmp_path / "recon_memory.jsonl"
+    path.write_text(json.dumps({
+        "category": "weekly", "window_open_ms": open_ms, "window_close_ms": close_ms,
+        "spot_price": 100.0, "bias": "BULL", "target_price": 105.0,
+        "invalidation_level": 90.0, "status": "OPEN",
+    }) + "\n", encoding="utf-8")
+    market = SimpleNamespace(spot=SimpleNamespace(frames={"1h": frame}))
+
+    calibration = lr.ReconMemoryStore(path).audit_and_calibrate(
+        market, category="weekly", now_ms=close_ms)
+
+    saved = json.loads(path.read_text(encoding="utf-8").splitlines()[0])
+    assert saved["status"] == "WIN"
+    assert saved["realized_close"] == 101.0
+    assert calibration["wins"] == 1
+
+
 def test_memory_reader_surfaces_corrupt_records(tmp_path):
     path = tmp_path / "recon_memory.jsonl"
     path.write_text('{"category":"live"}\nnot-json\n', encoding="utf-8")

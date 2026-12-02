@@ -58,31 +58,53 @@ def _row(high, low, *, high_hit, low_hit, invalidated=False, levels=(), high_ms=
 
 
 def test_the_self_audit_names_the_miss_and_a_cause_by_rule():
-    assert qf_selfaudit.self_audit(_row(82_100, 79_050, high_hit=True, low_hit=True)) is None, "both landed: no card"
+    assert qf_selfaudit.self_audit(_row(82_100, 79_050, high_hit=True, low_hit=True), persist=False) is None, "both landed: no card"
     # ran past the high to an estimated liquidation zone: gravity
     a = qf_selfaudit.self_audit(_row(83_640, 79_100, high_hit=False, low_hit=True,
-                                     levels=[("est. liquidation zone", 83_500.0), ("POC", 83_000.0)]))
+                                     levels=[("est. liquidation zone", 83_500.0), ("POC", 83_000.0)]), persist=False)
     assert a["side"] == "high" and a["missed_pct"] == 2.0 and a["beyond"] is True
     assert a["root_cause"].startswith("liquidation gravity underestimated: price ran to the est. liquidation zone at $83,500")
     assert a["note"].startswith("🔍 SELF-AUDIT REPORT: High projection missed by 2.0%. Root cause: liquidation gravity")
     assert a["note"].endswith("System multipliers: not changed (too little history to calibrate)."), \
         "a plan built without a calibration says so"
     # a dealer wall counts as gravity too
-    w = qf_selfaudit.self_audit(_row(83_640, 79_100, high_hit=False, low_hit=True, levels=[("call wall", 83_200.0)]))
+    w = qf_selfaudit.self_audit(_row(83_640, 79_100, high_hit=False, low_hit=True,
+                                     levels=[("call wall", 83_200.0)]), persist=False)
     assert "dealer wall at $83,200" in w["root_cause"]
     # far wider than expected with no level in the way: volatility underestimated
-    v = qf_selfaudit.self_audit(_row(84_000, 78_000, high_hit=False, low_hit=False))
+    v = qf_selfaudit.self_audit(_row(84_000, 78_000, high_hit=False, low_hit=False), persist=False)
     assert v["side"] == "high" and v["root_cause"].startswith("volatility underestimated: the day traded 2.0x")
     # never got near either level: overestimated
-    n = qf_selfaudit.self_audit(_row(80_500, 79_800, high_hit=False, low_hit=False))
+    n = qf_selfaudit.self_audit(_row(80_500, 79_800, high_hit=False, low_hit=False), persist=False)
     assert n["root_cause"].startswith("volatility overestimated")
     # breached the invalidation, short of the high, range about right: the lean
-    i = qf_selfaudit.self_audit(_row(81_200, 78_600, high_hit=False, low_hit=True, invalidated=True))
+    i = qf_selfaudit.self_audit(_row(81_200, 78_600, high_hit=False, low_hit=True,
+                                     invalidated=True), persist=False)
     assert i["root_cause"].startswith("the lean was on the wrong side")
     # high came six hours late, otherwise fine: timing
-    t = qf_selfaudit.self_audit(_row(81_200, 78_600, high_hit=False, low_hit=True, high_ms=MONDAY + 20 * H))
+    t = qf_selfaudit.self_audit(_row(81_200, 78_600, high_hit=False, low_hit=True,
+                                     high_ms=MONDAY + 20 * H), persist=False)
     assert t["root_cause"] == "timing: the high printed 6 hours later than projected"
-    assert qf_selfaudit.self_audit({"payload": {"regime": "locked"}, "outcome": {"scored": True}}) is None
+    assert qf_selfaudit.self_audit({"payload": {"regime": "locked"}, "outcome": {"scored": True}},
+                                   persist=False) is None
+
+
+def test_self_audit_persists_structured_grade_and_lesson_once(tmp_path):
+    store = Store(":memory:")
+    memory = tmp_path / "trader_memory.json"
+    row = _row(83_640, 79_100, high_hit=False, low_hit=True)
+
+    first = qf_selfaudit.self_audit(row, memory_path=memory, store=store)
+    second = qf_selfaudit.self_audit(row, memory_path=memory, store=store)
+
+    assert first is not None and second is not None
+    entries = store.qf_selfaudits(horizon="1d")
+    assert len(entries) == 1
+    assert entries[0]["outcome"]["scored"] is True
+    assert "projection missed" in entries[0]["lesson"].lower()
+    import json
+    saved = json.loads(memory.read_text(encoding="utf-8"))
+    assert len(saved["audit_entries"]) == 1
 
 
 def test_the_latest_audit_is_the_most_recent_scored_morning_plan():
