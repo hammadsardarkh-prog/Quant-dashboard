@@ -1,6 +1,54 @@
 from types import SimpleNamespace as NS
 
-from core.store import Store
+from core import store as store_module
+from core.store import Store, _TursoConnection
+
+
+def test_turso_connection_reopens_and_retries_an_expired_stream(monkeypatch):
+    class Cursor:
+        description = [("answer",)]
+        rowcount = 1
+        lastrowid = None
+
+        def fetchone(self):
+            return (42,)
+
+    class Connection:
+        def __init__(self, fail=False):
+            self.fail = fail
+            self.closed = False
+            self.calls = []
+
+        def execute(self, sql, params):
+            self.calls.append((sql, params))
+            if self.fail:
+                self.fail = False
+                raise RuntimeError("HTTP 404: stream not found")
+            return Cursor()
+
+        def close(self):
+            self.closed = True
+
+    first, replacement = Connection(fail=True), Connection()
+    opened = iter((first, replacement))
+    connect_args = []
+
+    def connect(*args, **kwargs):
+        connect_args.append((args, kwargs))
+        return next(opened)
+
+    monkeypatch.setattr(store_module, "libsql", NS(connect=connect))
+    connection = _TursoConnection(None, "libsql://db.test", "secret", direct=True)
+    row = connection.execute("SELECT ?", (42,)).fetchone()
+
+    assert row == {"answer": 42}
+    assert first.closed
+    assert first.calls == [("SELECT ?", (42,))]
+    assert replacement.calls == [("SELECT ?", (42,))]
+    assert connect_args == [
+        (("libsql://db.test",), {"auth_token": "secret"}),
+        (("libsql://db.test",), {"auth_token": "secret"}),
+    ]
 
 
 def test_a_replica_sync_can_be_throttled_but_never_on_the_worker():

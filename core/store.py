@@ -261,14 +261,41 @@ class _TursoConnection:
         the account was blocked on 23 Nov. The worker runs direct; the dashboard keeps its replica, where a
         page load must read locally."""
         self.direct = bool(direct)
+        self.path = path
+        self.url = url
+        self.token = token
+        self._conn = self._open()
+
+    def _open(self):
         if self.direct:
-            self._conn = libsql.connect(url, auth_token=token)
-        else:
-            self._conn = libsql.connect(path, sync_url=url, auth_token=token)
-            self._conn.sync()
+            return libsql.connect(self.url, auth_token=self.token)
+        conn = libsql.connect(self.path, sync_url=self.url, auth_token=self.token)
+        conn.sync()
+        return conn
+
+    @staticmethod
+    def _is_expired_stream(exc: Exception) -> bool:
+        message = str(exc).lower()
+        return "stream not found" in message or "404" in message
+
+    def _reconnect(self) -> None:
+        old_conn = self._conn
+        self._conn = self._open()
+        try:
+            old_conn.close()
+        except Exception:
+            log.debug("store: could not close expired Turso connection", exc_info=True)
 
     def execute(self, sql, params=()):
-        return _TursoCursor(self._conn.execute(sql, params))
+        try:
+            cursor = self._conn.execute(sql, params)
+        except Exception as exc:
+            if not self._is_expired_stream(exc):
+                raise
+            log.warning("store: Turso Hrana stream expired; reconnecting and retrying once")
+            self._reconnect()
+            cursor = self._conn.execute(sql, params)
+        return _TursoCursor(cursor)
 
     def executescript(self, script):
         self._conn.executescript(script)

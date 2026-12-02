@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import pathlib
 import sqlite3
@@ -14,6 +15,8 @@ try:
     import libsql
 except ImportError:  # SQLite remains a supported local-only backend.
     libsql = None
+
+LOGGER = logging.getLogger(__name__)
 
 
 PLAYBOOKS = (
@@ -143,6 +146,34 @@ def _default_path() -> pathlib.Path:
             pathlib.Path(__file__).resolve().parents[1] / "papu_memory" / "papu.sqlite")
 
 
+class _PapuTursoConnection:
+    """Reconnect Papu's direct Hrana connection once after an expired stream."""
+
+    def __init__(self, url: str, token: str):
+        self.url = url
+        self.token = token
+        self._conn = libsql.connect(url, auth_token=token)
+
+    def execute(self, sql, params=()):
+        try:
+            return self._conn.execute(sql, params)
+        except Exception as exc:
+            message = str(exc).lower()
+            if "stream not found" not in message and "404" not in message:
+                raise
+            LOGGER.warning("Papu Turso Hrana stream expired; reconnecting and retrying once")
+            old_conn = self._conn
+            self._conn = libsql.connect(self.url, auth_token=self.token)
+            try:
+                old_conn.close()
+            except Exception:
+                LOGGER.debug("Could not close expired Papu Turso connection", exc_info=True)
+            return self._conn.execute(sql, params)
+
+    def __getattr__(self, name):
+        return getattr(self._conn, name)
+
+
 class PapuMemory:
     """A small SQLite/libsql adapter whose schema is exclusively `papu_*`."""
 
@@ -154,7 +185,7 @@ class PapuMemory:
             if libsql is None:
                 raise RuntimeError("Papu Turso credentials are configured but libsql is not installed")
             url, token = settings
-            self._conn = libsql.connect(url, auth_token=token)
+            self._conn = _PapuTursoConnection(url, token)
             self.backend = "turso"
             self.path = "turso"
         else:
