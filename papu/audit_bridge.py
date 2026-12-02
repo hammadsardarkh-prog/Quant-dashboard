@@ -88,7 +88,14 @@ def grade_due_calls(memory, frames: dict, now_ms: int) -> list[dict]:
             continue
         if not memory.record_grade(call["id"], outcome, now_ms):
             continue
-        graded.append({"id": call["id"], "outcome": outcome})
+        study_grades = []
+        for card_id in (call.get("confluence") or {}).get("study_card_ids", []):
+            grade = memory.record_study_grade(
+                str(card_id), call["id"], outcome["verdict"] == "MET", now_ms)
+            if grade.get("recorded"):
+                study_grades.append({"card_id": str(card_id), **grade})
+        graded.append({"id": call["id"], "outcome": outcome,
+                       "study_grades": study_grades})
         if outcome["verdict"] == "MISSED":
             prior = memory.lessons(limit=500)
             regime_weights = [float(row["weight_delta"]) for row in prior

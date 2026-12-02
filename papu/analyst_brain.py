@@ -39,6 +39,53 @@ def _hard_invalidation(forecast: dict, bias: str) -> float | None:
     return float(value) if value is not None else None
 
 
+def _structure_summary(puzzle: dict) -> str:
+    pieces = {piece.get("key"): piece for piece in puzzle.get("pieces", [])}
+    details = []
+    options = (pieces.get("dealer_walls_gamma") or {}).get("evidence") or {}
+    walls = []
+    for label, key in (("call", "call_wall"), ("put", "put_wall")):
+        if options.get(key) is not None:
+            walls.append(f"{label} wall {_money(options[key])}")
+    if walls:
+        details.append("dealer " + " / ".join(walls))
+
+    liquidation = (pieces.get("liquidation_magnets") or {}).get("evidence") or {}
+    pools = []
+    for label, key in (("long", "long_clusters"), ("short", "short_clusters")):
+        clusters = liquidation.get(key) or []
+        if clusters and clusters[0].get("price") is not None:
+            pools.append(f"{label} pool {_money(clusters[0]['price'])}")
+    if pools:
+        details.append("liquidation " + " / ".join(pools))
+
+    flow = (pieces.get("order_flow_leverage") or {}).get("evidence") or {}
+    flow_parts = []
+    if flow.get("delta_trend") and flow["delta_trend"] != "unavailable":
+        flow_parts.append(f"taker flow {flow['delta_trend']}")
+    if flow.get("funding_rate") is not None:
+        flow_parts.append(f"funding {float(flow['funding_rate']):+.4%}")
+    if flow.get("oi_change_24h_pct") is not None:
+        flow_parts.append(f"OI {float(flow['oi_change_24h_pct']):+.2f}%")
+    if flow_parts:
+        details.append(", ".join(flow_parts))
+
+    macro = (pieces.get("macro_session") or {}).get("evidence") or {}
+    event_regime = macro.get("event_regime") or {}
+    macro_label = (event_regime.get("regime") or event_regime.get("state")
+                   or event_regime.get("phase"))
+    events = [str(event.get("title")) for event in macro.get("upcoming_fomc_cpi", [])
+              if event.get("title")]
+    weekend = macro.get("weekend") or {}
+    if events:
+        details.append("macro window " + ", ".join(events[:2]))
+    elif macro_label:
+        details.append(f"macro regime {macro_label}")
+    if weekend.get("weekend") or weekend.get("phase") == "starting":
+        details.append("thin weekend liquidity")
+    return "Structural read: " + "; ".join(details) + "." if details else ""
+
+
 def _make_script(mode: str, now_ms: int, forecast: dict, puzzle: dict) -> dict | None:
     if not forecast.get("available"):
         return None
@@ -108,8 +155,14 @@ def _make_script(mode: str, now_ms: int, forecast: dict, puzzle: dict) -> dict |
                f"Volatility outlook: {volatility}; realized velocity {velocity_text}. "
                f"Bounds {_money(upper)} high / {_money(lower)} low. "
                f"Hard invalidation {_money(invalidation)}.")
+    structure_summary = _structure_summary(puzzle)
     window_open_ms = int((forecast.get("raw") or {}).get("window_open_ms") or now_ms)
-    close_ms = window_open_ms + (48 * HOUR_MS if mode == "SWING_1_2D" else 4 * HOUR_MS)
+    duration_ms = {
+        "WEEKLY_1W": 7 * 24 * HOUR_MS,
+        "SWING_1_2D": 48 * HOUR_MS,
+        "INTRADAY": 4 * HOUR_MS,
+    }[mode]
+    close_ms = window_open_ms + duration_ms
     return {
         "horizon_mode": mode,
         "window_open_ms": window_open_ms,
@@ -118,6 +171,7 @@ def _make_script(mode: str, now_ms: int, forecast: dict, puzzle: dict) -> dict |
         "archetype": archetype,
         "primary_bias": bias,
         "script_summary": summary,
+        "structure_summary": structure_summary,
         "phase_1_trap": trap,
         "phase_2_trigger": trigger,
         "phase_3_landing": landing,
@@ -126,6 +180,7 @@ def _make_script(mode: str, now_ms: int, forecast: dict, puzzle: dict) -> dict |
         "invalidation_level": invalidation,
         "conflict_note": conflict_note,
         "confluence": {
+            "structure_summary": structure_summary,
             "origin": forecast.get("origin"),
             "puzzle": puzzle,
             "qf_horizon": forecast.get("horizon"),
@@ -145,8 +200,8 @@ def _make_script(mode: str, now_ms: int, forecast: dict, puzzle: dict) -> dict |
 
 
 def build_scripts(now_ms: int, forecasts: dict, puzzles: dict) -> list[dict]:
-    """Build the 1–2 day swing and 4-hour intraday scripts without model/API dependencies."""
-    specs = (("SWING_1_2D", "1d"), ("INTRADAY", "4h"))
+    """Build weekly, 1–2 day, and intraday scripts without model/API dependencies."""
+    specs = (("WEEKLY_1W", "1w"), ("SWING_1_2D", "1d"), ("INTRADAY", "4h"))
     scripts = []
     for mode, horizon in specs:
         forecast = forecasts.get(horizon) or {}
@@ -155,6 +210,46 @@ def build_scripts(now_ms: int, forecasts: dict, puzzles: dict) -> list[dict]:
         if script is not None:
             scripts.append(script)
     return scripts
+
+
+def active_market_narrative(scripts: list[dict], self_correction: str | None = None) -> str:
+    """Join the available horizons into one plain, single-sided market path."""
+    by_mode = {script["horizon_mode"]: script for script in scripts}
+    anchor_mode = next((mode for mode in ("WEEKLY_1W", "SWING_1_2D", "INTRADAY")
+                        if mode in by_mode), None)
+    if anchor_mode is None:
+        return "No directional Quant Forecast path is available; Papu will not invent levels."
+    anchor = by_mode[anchor_mode]
+    anchor_bias = str(anchor["primary_bias"]).lower()
+    anchor_heading = {"WEEKLY_1W": "weekly", "SWING_1_2D": "1–2 day",
+                      "INTRADAY": "intraday"}[anchor_mode]
+    stance = f"Desk stance: {anchor_bias} on the {anchor_heading} path."
+    if anchor.get("invalidation_level") is not None:
+        stance += f" Thesis invalidation: {_money(anchor['invalidation_level'])}."
+    sections = []
+    for mode, heading in (("WEEKLY_1W", "Weekly path"),
+                          ("SWING_1_2D", "1–2 day swing"),
+                          ("INTRADAY", "Intraday path")):
+        script = by_mode.get(mode)
+        if script is None:
+            continue
+        if str(script["primary_bias"]).lower() == anchor_bias:
+            path_summary = script["script_summary"]
+        else:
+            path_summary = (
+                f"The {str(script['primary_bias']).lower()} {heading} projection is a "
+                f"countertrend sweep/pullback inside the {anchor_bias} {anchor_heading} thesis, "
+                "not a trend reversal."
+            )
+        sections.append(
+            f"{heading}: {path_summary} {script['phase_1_trap']} "
+            f"{script['phase_2_trigger']} {script['phase_3_landing']} "
+            f"{script.get('structure_summary', '')}"
+        )
+    narrative = stance + " " + " ".join(sections)
+    if self_correction:
+        narrative += f"\n\nSelf-correction: {self_correction}"
+    return narrative
 
 
 def gemini_api_key() -> str | None:

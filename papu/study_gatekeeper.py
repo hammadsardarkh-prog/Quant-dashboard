@@ -1,10 +1,46 @@
 """Curates user-supplied study material without fetching or executing its contents."""
 from __future__ import annotations
 
+import re
 from urllib.parse import urlparse
 
 
 SOURCE_TYPES = ("youtube_url", "audio_transcript", "quantitative_note")
+
+_MEASURES = re.compile(
+    r"\d|price|close|high|low|volume|volatility|garch|liquidation|funding|"
+    r"open interest|\boi\b|gamma|wall|sigma|median|percent|pct|basis points",
+    re.IGNORECASE,
+)
+_CONDITIONS = re.compile(
+    r"\b(at least|at most|above|below|over|under|within|exceed|cross|through|"
+    r"after|before|reclaim|sweep|hold|close|touch|reject|break|expand|compress|"
+    r"increase|decrease|rise|fall|remain|invalidat|fail|breach)\b|>=|<=|[<>]",
+    re.IGNORECASE,
+)
+_OUTCOMES = re.compile(
+    r"\b(reclaim|hold|close|rise|fall|break|reject|expand|compress|increase|"
+    r"decrease|reach|remain|reverse|continue|squeeze|stabiliz)\w*\b",
+    re.IGNORECASE,
+)
+_INVALIDATIONS = re.compile(
+    r"\b(invalidat|fail|break|breach|accept|close|reclaim|exceed|below|above|"
+    r"unless|otherwise|not)\w*\b|>=|<=|[<>]",
+    re.IGNORECASE,
+)
+
+
+def is_falsifiable(card: dict) -> bool:
+    """Require measurable setup, observable expected behavior, and explicit failure."""
+    setup = str(card.get("setup_rule") or "")
+    expected = str(card.get("confirmation") or "")
+    invalidation = str(card.get("failure_mode") or "")
+    return bool(
+        _MEASURES.search(setup) and _CONDITIONS.search(setup)
+        and _OUTCOMES.search(expected) and (_MEASURES.search(expected) or _CONDITIONS.search(expected))
+        and _INVALIDATIONS.search(invalidation)
+        and (_MEASURES.search(invalidation) or _CONDITIONS.search(invalidation))
+    )
 
 
 def review_card(card: dict) -> dict:
@@ -18,6 +54,11 @@ def review_card(card: dict) -> dict:
                        ("failure_mode", "failure mode")):
         if not str(card.get(key) or "").strip():
             reasons.append(f"A {label} is required.")
+    if not str(card.get("regime") or "").strip() or str(card.get("regime")).upper() == "UNSPECIFIED":
+        reasons.append("A specific market regime is required.")
+    if all(str(card.get(key) or "").strip()
+           for key in ("setup_rule", "confirmation", "failure_mode")) and not is_falsifiable(card):
+        reasons.append("The rule must use measurable setup, observable expected behavior, and explicit invalidation conditions.")
     try:
         confidence = float(card.get("confidence"))
     except (TypeError, ValueError):
@@ -44,6 +85,15 @@ def submit_card(memory, card: dict, now_ms: int) -> tuple[str, dict]:
     review = review_card(prepared)
     memory.update_study_card(card_id, status=review["status"])
     return card_id, review
+
+
+def submit_high_signal_card(memory, card: dict, now_ms: int) -> dict:
+    """Keep approved study rules only; discard incomplete or non-falsifiable material."""
+    card_id, review = submit_card(memory, card, now_ms)
+    if review["status"] != "APPROVED":
+        memory.delete_study_card(card_id)
+        return {"kept": False, "id": None, **review}
+    return {"kept": True, "id": card_id, **review}
 
 
 def revise_card(memory, card_id: str, **fields) -> dict:

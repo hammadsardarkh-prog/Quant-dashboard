@@ -75,6 +75,10 @@ CREATE TABLE IF NOT EXISTS papu_study_cards (
     confirmation TEXT NOT NULL, failure_mode TEXT NOT NULL,
     confidence REAL NOT NULL, status TEXT NOT NULL, created_ms INTEGER NOT NULL
 );
+CREATE TABLE IF NOT EXISTS papu_study_grades (
+    card_id TEXT NOT NULL, call_id TEXT NOT NULL, passed INTEGER NOT NULL,
+    graded_ms INTEGER NOT NULL, PRIMARY KEY(card_id, call_id)
+);
 CREATE TABLE IF NOT EXISTS papu_state (
     state_key TEXT PRIMARY KEY, state_value TEXT NOT NULL
 );
@@ -374,6 +378,39 @@ class PapuMemory:
             return self._rows(self._conn.execute(
                 "SELECT * FROM papu_study_cards ORDER BY created_ms DESC LIMIT ?",
                 (max(1, min(int(limit), 500)),)))
+
+    def record_study_grade(self, card_id: str, call_id: str, passed: bool,
+                           graded_ms: int) -> dict:
+        """Record one live-window outcome and remove a rule after five poor grades."""
+        with self._lock:
+            exists = self._conn.execute(
+                "SELECT 1 FROM papu_study_cards WHERE id=?", (str(card_id),)
+            ).fetchone()
+            if not exists:
+                return {"recorded": False, "deleted": False, "grades": 0, "score": None}
+            cursor = self._conn.execute(
+                "INSERT OR IGNORE INTO papu_study_grades(card_id,call_id,passed,graded_ms) "
+                "VALUES(?,?,?,?)",
+                (str(card_id), str(call_id), int(bool(passed)), int(graded_ms)),
+            )
+            if cursor.rowcount != 1:
+                row = self._conn.execute(
+                    "SELECT COUNT(*), COALESCE(AVG(passed), 0) FROM papu_study_grades "
+                    "WHERE card_id=?", (str(card_id),)
+                ).fetchone()
+                return {"recorded": False, "deleted": False,
+                        "grades": int(row[0]), "score": float(row[1])}
+            row = self._conn.execute(
+                "SELECT COUNT(*), AVG(passed) FROM papu_study_grades WHERE card_id=?",
+                (str(card_id),),
+            ).fetchone()
+            grades, score = int(row[0]), float(row[1])
+            deleted = grades >= 5 and score < 0.40
+            if deleted:
+                self._conn.execute("DELETE FROM papu_study_cards WHERE id=?", (str(card_id),))
+                self._conn.execute("DELETE FROM papu_study_grades WHERE card_id=?", (str(card_id),))
+            self._conn.commit()
+        return {"recorded": True, "deleted": deleted, "grades": grades, "score": score}
 
     def close(self) -> None:
         with self._lock:
