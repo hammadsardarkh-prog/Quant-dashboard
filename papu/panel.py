@@ -5,7 +5,7 @@ import streamlit as st
 
 from papu.audit_bridge import (compact_market_fingerprint, compare_observations,
                                grade_due_calls)
-from papu.analyst_brain import build_scripts, polish_summary
+from papu.analyst_brain import build_scripts, gemini_api_key, polish_summary
 from papu.confluence_puzzle import synthesize
 from papu.memory import PapuMemory
 from papu.quant_reader import HORIZONS, read_quant_context
@@ -152,7 +152,7 @@ def render_papu_screen(m, now_ms: int) -> None:
         if st.button("Wake Papu · publish current scripts", type="primary"):
             published = []
             for script in scripts:
-                polished, warning = polish_summary(script)
+                polished, warning = polish_summary(script, api_key=gemini_api_key())
                 if warning:
                     st.caption(warning)
                 call_id = memory.add_call(polished)

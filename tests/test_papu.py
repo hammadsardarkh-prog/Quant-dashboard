@@ -64,6 +64,25 @@ def test_papu_credentials_take_precedence_then_shared_secret_fallback(monkeypatc
     }}) == ("libsql://shared", "shared-token")
 
 
+def test_papu_gemini_key_precedes_legacy_key(monkeypatch):
+    import sys
+
+    from papu.analyst_brain import gemini_api_key
+
+    monkeypatch.setenv("PAPU_GEMINI_API_KEY", "papu-key")
+    monkeypatch.setenv("GEMINI_API_KEY", "legacy-key")
+    assert gemini_api_key() == "papu-key"
+
+    monkeypatch.delenv("PAPU_GEMINI_API_KEY")
+    assert gemini_api_key() == "legacy-key"
+
+    monkeypatch.setitem(
+        sys.modules, "streamlit",
+        NS(secrets={"PAPU_GEMINI_API_KEY": "papu-secret"}),
+    )
+    assert gemini_api_key() == "papu-secret"
+
+
 def test_lesson_weights_are_bounded_and_require_five_graded_calls(tmp_path):
     memory = PapuMemory(path=tmp_path / "memory.sqlite", secrets={})
     for index in range(5):
