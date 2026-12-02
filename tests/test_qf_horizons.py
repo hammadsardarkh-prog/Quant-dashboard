@@ -502,7 +502,7 @@ def test_horizon_anchors_follow_the_exact_pkt_windows():
     assert datetime.fromtimestamp((monthly_open + 5 * HOUR) / 1000, timezone.utc).day == 1
 
 
-def test_legacy_daily_horizon_row_is_superseded_by_unified_cascade():
+def test_legacy_daily_horizon_anchor_is_not_rewritten_mid_window():
     from core.qf_selfaudit import ensure_horizon_plan
     from core.store import Store
 
@@ -516,11 +516,10 @@ def test_legacy_daily_horizon_row_is_superseded_by_unified_cascade():
 
     row = ensure_horizon_plan(store, m, "1d", now, _daily_plan())
 
-    assert row["version"] == 1
-    assert not row["payload"].get("delegated")
-    assert len(row["payload"]["projected_candles"]) == 6
-    assert store.qf_horizon_plan("1d", opened)["version"] == 1
-    assert store.qf_horizon_plans("1d", 5)[-1]["status"] == "SUPERSEDED"
+    assert row["version"] == 0
+    assert row["payload"] == {"available": True, "horizon": "1d", "delegated": True}
+    assert store.qf_horizon_plan("1d", opened)["version"] == 0
+    assert all(item["status"] != "SUPERSEDED" for item in store.qf_horizon_plans("1d", 5))
     store.close()
 
 
@@ -666,10 +665,16 @@ def test_all_horizon_payloads_are_json_safe_and_breakdowns_complete():
     assert "Expected sequence" in overview and "Short Zone" in overview and "Long Zone" in overview
     assert all(label in overview for label in (
         "Primary Call:", "Velocity &amp; Sigma Escalation:", "Hard Invalidation"))
+    assert "Scenario A" in overview and "Scenario B" in overview
+    assert "Invalidation A" in overview and "Invalidation B" in overview
+    weekly["plan_status"] = "DOUBLE INVALIDATION — DRAWING BOARD"
+    stand_down = panels.qf_horizon_overview_html(weekly)
+    assert "DRAWING BOARD / STAND-DOWN" in stand_down
+    assert "No new directional call until the next scheduled anchor" in stand_down
     assert "UTC" not in overview
 
 
-def test_horizon_monitor_is_silent_until_invalidation_and_reanchors_once():
+def test_horizon_monitor_is_silent_until_invalidation_then_keeps_locked_plan():
     from core import qf_alerts, qf_selfaudit
     from core.store import Store
 
@@ -680,22 +685,108 @@ def test_horizon_monitor_is_silent_until_invalidation_and_reanchors_once():
     row = qf_selfaudit.ensure_horizon_plan(store, m, "4h", now)
     assert row is not None
     plan = row["payload"]
+    m.spot.frames["1h"] = pd.DataFrame({
+        "timestamp": [open_ms], "open": [plan["origin"]],
+        "high": [plan["origin"]], "low": [plan["origin"]],
+        "close": [plan["origin"]],
+    })
     m.spot.last = (plan["projected_high"]["price"] + plan["projected_low"]["price"]) / 2
     events = qf_alerts.scheduled_horizon_events(store, m, open_ms + HOUR, None)
     assert not any("4h" in event.kind and "invalidated" in event.kind for event in events)
     assert all(event.dedup_key.endswith(":open") is False for event in events)
     assert store.qf_horizon_plan("4h", open_ms)["payload"]["origin"] == plan["origin"]
 
-    invalidation = plan["invalidation"]
-    m.spot.last = (invalidation["below"] - 1 if "below" in invalidation
-                   else invalidation["above"] + 1)
+    invalidation = plan["invalidation_a"]
+    m.spot.last = (invalidation["below"] - 0.01 if "below" in invalidation
+                   else invalidation["above"] + 0.01)
     events = qf_alerts.scheduled_horizon_events(store, m, open_ms + HOUR, None)
     invalidations = [event for event in events if event.kind == "qf_horizon_4h_invalidated"]
     assert len(invalidations) == 1
     assert "Updated direction" in invalidations[0].headline
-    assert store.qf_horizon_plan("4h", open_ms)["version"] == 1
+    active = store.qf_horizon_plan("4h", open_ms)
+    assert active["status"] == "SCENARIO B ACTIVE"
+    assert active["version"] == 0
+    assert active["payload"] == plan
     repeat = qf_alerts.scheduled_horizon_events(store, m, open_ms + HOUR, None)
     assert not any(event.kind == "qf_horizon_4h_invalidated" for event in repeat)
+
+
+def test_long_horizon_anchor_payloads_are_immutable_inside_the_window():
+    from core import qf_selfaudit
+    from core.store import Store
+
+    store = Store(":memory:")
+    m = _market()
+    now = 1_700_100_000_000
+    for horizon in ("1M", "1w", "1d"):
+        opened, closed = qf_horizons.window_bounds(horizon, now)
+        payload = {
+            "available": True, "horizon": horizon,
+            "scenario_a": {"direction": "BEARISH", "expected_close": 98_000},
+            "scenario_b_plan": {"direction": "BULLISH", "expected_close": 102_000},
+            "projected_high": {"price": 105_000, "t_ms": opened + 1},
+            "projected_low": {"price": 95_000, "t_ms": opened + 2},
+            "projected_close": {"price": 98_000, "t_ms": closed},
+            "invalidation_a": {"above": 106_000},
+            "invalidation_b": {"below": 94_000},
+        }
+        first = qf_selfaudit.ensure_horizon_plan(
+            store, m, horizon, now, prebuilt_payload=payload)
+        original = json.loads(json.dumps(first["payload"]))
+        changed = {**payload, "scenario_a": {"direction": "BULLISH"}}
+        second = qf_selfaudit.ensure_horizon_plan(
+            store, m, horizon, now + HOUR, prebuilt_payload=changed)
+        assert second["id"] == first["id"]
+        assert second["version"] == first["version"] == 0
+        assert second["payload"] == original
+    store.close()
+
+
+def test_double_invalidation_transitions_to_drawing_board_and_rectifies():
+    from core import qf_selfaudit
+    from core.store import Store
+
+    m = _market()
+    store = Store(":memory:")
+    now = 1_700_100_000_000
+    opened, closed = qf_horizons.window_bounds("4h", now)
+    m.spot.frames["1h"] = pd.DataFrame({
+        "timestamp": [opened, opened + HOUR],
+        "open": [100.0, 94.0], "high": [101.0, 105.0],
+        "low": [93.0, 94.0], "close": [94.0, 100.0],
+    })
+    payload = {
+        "available": True, "horizon": "4h", "origin": 100.0,
+        "projected_high": {"price": 105.0, "t_ms": opened + HOUR},
+        "projected_low": {"price": 90.0, "t_ms": opened + 2 * HOUR},
+        "projected_close": {"price": 98.0, "t_ms": closed},
+        "invalidation": {"below": 95.0},
+        "invalidation_a": {"below": 95.0},
+        "invalidation_b": {"above": 110.0},
+        "scenario_b_target": {"price": 80.0, "name": "projected_low"},
+        "factor_attribution": {"factors": {"Momentum": {"score": -0.8}}},
+    }
+    store.put_qf_horizon_plan(
+        "4h", opened, closed, opened, 0, payload, status="SCENARIO A ACTIVE")
+
+    m.spot.last = 94.0
+    row, event = qf_selfaudit.monitor_horizon_plan(store, m, "4h", opened + HOUR)
+    assert event == "INVALIDATED"
+    assert row["status"] == "SCENARIO B ACTIVE"
+    assert row["version"] == 0 and row["payload"] == payload
+
+    m.spot.last = 111.0
+    row, event = qf_selfaudit.monitor_horizon_plan(store, m, "4h", opened + 2 * HOUR)
+    assert event == "DOUBLE INVALIDATION — DRAWING BOARD"
+    assert row["status"] == "DOUBLE INVALIDATION — DRAWING BOARD"
+    assert row["version"] == 0 and row["payload"] == payload
+    assert "double_invalidation_regime_shock" == row["outcome"]["root_cause"]
+    assert "rectification_summary" in row["outcome"]
+    assert store.qf_calibration_state("4h")["factor_multipliers"]["Momentum"] == 0.9
+    double_audit = next(item for item in store.qf_selfaudits("4h")
+                        if item["source"] == "horizon_double")
+    assert double_audit["outcome"]["double_invalidated"]
+    store.close()
 
 
 def test_open_alerts_use_unique_store_keys_for_all_horizons():
@@ -865,14 +956,14 @@ def test_horizon_target_hit_status_is_permanent_after_pullback():
     m.spot.last = 100.5
 
     row, invalidated = qf_selfaudit.monitor_horizon_plan(store, m, "4h", open_ms + 3 * HOUR)
-    assert invalidated is None and row["status"] == "TARGET HIT"
+    assert invalidated is None and row["status"] == "SCENARIO A TARGET HIT"
     target_hit_ms = row["target_hit_ms"]
     assert target_hit_ms == open_ms + 2 * HOUR
     m.spot.last = 100.0
     row, _ = qf_selfaudit.monitor_horizon_plan(store, m, "4h", open_ms + 3 * HOUR)
-    assert row["status"] == "TARGET HIT" and row["target_hit_ms"] == target_hit_ms
+    assert row["status"] == "SCENARIO A TARGET HIT" and row["target_hit_ms"] == target_hit_ms
     stored = store.qf_horizon_plan("4h", open_ms)
-    assert stored["status"] == "TARGET HIT" and stored["target_hit_ms"] == target_hit_ms
+    assert stored["status"] == "SCENARIO A TARGET HIT" and stored["target_hit_ms"] == target_hit_ms
     store.close()
 
 
@@ -900,7 +991,7 @@ def test_global_refresh_grades_and_latches_target_hit(monkeypatch):
     qf_selfaudit.persist_and_grade(store, m, open_ms + 3 * HOUR)
 
     row = store.qf_horizon_plan("4h", open_ms)
-    assert row["status"] == "TARGET HIT"
+    assert row["status"] == "SCENARIO A TARGET HIT"
     assert row["target_hit_ms"] == open_ms + 2 * HOUR
     store.close()
 
@@ -941,6 +1032,72 @@ def test_refresh_grades_expired_horizon_before_creating_new_anchors(monkeypatch)
     assert graded["outcome"]["root_cause"]
     audit = store.qf_selfaudits(horizon="4h", limit=1)[0]
     assert audit["outcome"]["verdict"] == "MISSED"
+    store.close()
+
+
+def test_audit_team_rectifies_factor_sigma_and_drift_after_miss(monkeypatch):
+    from core import qf_selfaudit
+    from core.store import Store
+
+    store = Store(":memory:")
+    m = _market()
+    now = 1_700_100_000_000
+    opened, closed = qf_horizons.window_bounds("4h", now)
+    m.spot.frames["1h"] = pd.DataFrame({
+        "timestamp": [opened + i * HOUR for i in range(4)],
+        "open": [100.0, 101.0, 103.0, 107.0],
+        "high": [112.0, 112.0, 112.0, 112.0],
+        "low": [98.0, 98.0, 98.0, 98.0],
+        "close": [101.0, 103.0, 107.0, 110.0],
+    })
+    payload = {
+        "available": True, "horizon": "4h", "created_ms": opened,
+        "window_open_ms": opened, "window_close_ms": closed, "origin": 100.0,
+        "directional_regime": "bearish", "volatility_tier": "Low",
+        "projected_high": {"price": 105.0, "t_ms": opened + HOUR},
+        "projected_low": {"price": 95.0, "t_ms": opened + 2 * HOUR},
+        "projected_close": {"price": 98.0, "t_ms": closed},
+        "range_68": [95.0, 105.0], "invalidation": {"above": 120.0},
+        "invalidation_a": {"above": 120.0},
+        "invalidation_b": {"below": 90.0},
+        "factor_attribution": {"factors": {
+            "Momentum": {"score": -0.8},
+            "Taker Delta": {"score": 0.5},
+        }},
+    }
+    plan_id = store.put_qf_horizon_plan(
+        "4h", opened, closed, opened, 0, payload, status="SCENARIO A ACTIVE")
+    monkeypatch.setattr(qf_horizons, "build_horizon_bundle", lambda *_args, **_kwargs: {})
+
+    result = qf_selfaudit.persist_and_grade(store, m, closed)
+
+    assert result["graded"] == [plan_id]
+    state = store.qf_calibration_state("4h")
+    assert state["factor_multipliers"]["Momentum"] == 0.9
+    assert state["factor_multipliers"]["Taker Delta"] == 1.1
+    assert state["sigma_multiplier"] == 1.08
+    assert state["drift_bias_adjustment"] == 0.24
+    audit = store.qf_selfaudits("4h", limit=1)[0]["outcome"]
+    expected = (
+        "Reduced Momentum weight 1.00x -> 0.90x, "
+        "Increased Taker Delta weight 1.00x -> 1.10x, "
+        "widened Sigma 1.00x -> 1.08x, shifted Drift Bias +0.00 -> +0.24")
+    assert audit["root_cause"] == "volatility_underestimate"
+    assert audit["rectification_summary"] == expected
+    assert state["rectification_summary"] == expected
+    assert qf_selfaudit.get_calibrated_sigma_multiplier(
+        store, "4h")["factor_weight_multipliers"] == state["factor_multipliers"]
+    original_factor_scores = qf_horizons._factor_scores
+    captured_multipliers = {}
+
+    def capture_factor_weights(df, market, spec, iv_skew, volume, multipliers=None):
+        captured_multipliers.update(multipliers or {})
+        return original_factor_scores(df, market, spec, iv_skew, volume, multipliers)
+
+    monkeypatch.setattr(qf_horizons, "_factor_scores", capture_factor_weights)
+    next_anchor = qf_horizons.build_horizon("4h", m, closed + 1, store=store)
+    assert next_anchor["factor_attribution"]["factors"]["Momentum"]["weight_multiplier"] == 0.9
+    assert captured_multipliers == state["factor_multipliers"]
     store.close()
 
 
@@ -1014,13 +1171,23 @@ def test_horizon_bundle_uses_calibration_and_pkt_projected_closes():
     audit_html = panels.qf_horizon_audit_html({
         "windows": 3, "direction_hit": 2, "invalidation_held": 2,
         "high_hit": 1, "low_hit": 2, "volatility_tier_hit": 2,
+        "scenario_a_hits": 1, "scenario_b_recoveries": 1, "double_failures": 1,
+        "rectification_summary": "Reduced Momentum weight 1.00x -> 0.90x",
         "calibration_multiplier": 1.2, "drift_bias_adjustment": 0.025,
         "latest_verdict": "MISSED", "root_cause": "Close missed by 0.8%.",
+        "logbook": [{
+            "lesson": "Momentum was wrong",
+            "outcome": {"root_cause": "bearish_drift_overshoot",
+                        "rectification_summary": "Reduced Momentum weight 1.00x -> 0.90x"},
+        }],
     })
     assert "Active sigma multiplier" in audit_html and "×1.20" in audit_html
     assert "Drift bias adjustment" in audit_html and "+0.025" in audit_html
     assert "✗ MISSED" in audit_html and "Close missed by 0.8%." in audit_html
     assert "Direction hits" in audit_html and "2/3" in audit_html
+    assert "Scenario A Hit %" in audit_html and "Scenario B Recovery %" in audit_html
+    assert "Double Failures" in audit_html
+    assert "Mistake diagnosis" in audit_html and "Audit Team rectification" in audit_html
     store.close()
 
 
@@ -1090,6 +1257,6 @@ def test_horizon_grade_persists_scorecard_metrics_and_sequence(monkeypatch):
     assert outcome["target_hit_ms"] is not None
     assert row["lesson"] == outcome["lesson"]
     graded = store.qf_horizon_plan("4h", open_ms)
-    assert graded["status"] == "TARGET HIT"
+    assert graded["status"] == "SCENARIO A TARGET HIT"
     assert graded["target_hit_ms"] == outcome["target_hit_ms"]
     store.close()

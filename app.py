@@ -1512,6 +1512,9 @@ if screen == "qf":
             store, _qf_horizon, now_ms)
         if _qf_horizon in _qf_horizon_rows:
             _qf_sim["plan_status"] = _qf_horizon_rows[_qf_horizon]["status"]
+        if "DOUBLE INVALIDATION" in str(_qf_sim.get("plan_status") or "").upper():
+            st.error("DRAWING BOARD / STAND-DOWN · Both locked scenarios failed. "
+                     "No new directional call until the next scheduled PKT anchor.")
         _qf_main, _qf_side = st.columns([1.65, 1.35], gap="large")
         with _qf_main:
             _qf_frame_tf = {"4h": "1h", "1w": "1d", "1M": "1w"}[_qf_horizon]
@@ -1554,6 +1557,9 @@ if screen == "qf":
             store, "1d", now_ms)
         if "1d" in _qf_horizon_rows:
             _qf_1d_sim["plan_status"] = _qf_horizon_rows["1d"]["status"]
+        if "DOUBLE INVALIDATION" in str(_qf_1d_sim.get("plan_status") or "").upper():
+            st.error("DRAWING BOARD / STAND-DOWN · Both locked scenarios failed. "
+                     "No new directional call until the next scheduled PKT anchor.")
         _h1 = m.spot.frames.get("1h")
         _qf_4h = m.spot.frames.get("4h")
         _flow = m.taker_flow.frames if getattr(m.taker_flow, "available", False) else {}

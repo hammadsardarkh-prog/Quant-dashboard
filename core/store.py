@@ -139,6 +139,13 @@ CREATE TABLE IF NOT EXISTS qf_selfaudit (
     outcome TEXT NOT NULL,
     lesson TEXT NOT NULL,
     UNIQUE (source, horizon, window_open_ms, version));
+CREATE TABLE IF NOT EXISTS qf_calibration_state (
+    horizon TEXT PRIMARY KEY,
+    factor_multipliers TEXT NOT NULL,
+    sigma_multiplier REAL NOT NULL,
+    drift_bias_adjustment REAL NOT NULL,
+    updated_ms INTEGER NOT NULL,
+    rectification_summary TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS book_reports (
     ts_ms INTEGER PRIMARY KEY, payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_calls_open ON calls (scored_ms, ts_ms);
@@ -1221,6 +1228,15 @@ class Store:
             self._conn.commit()
         return bool(rows)
 
+    def qf_selfaudit_exists(self, source: str, horizon: str,
+                            window_open_ms: int, version: int) -> bool:
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "SELECT 1 FROM qf_selfaudit WHERE source=? AND horizon=? "
+                "AND window_open_ms=? AND version=? LIMIT 1",
+                (str(source), str(horizon), int(window_open_ms), int(version))))
+        return bool(rows)
+
     def qf_selfaudits(self, horizon: str | None = None, limit: int = 100) -> list[dict]:
         query = "SELECT * FROM qf_selfaudit"
         args: tuple = ()
@@ -1234,6 +1250,35 @@ class Store:
         for row in rows:
             row["outcome"] = json.loads(row["outcome"]) if row.get("outcome") else {}
         return rows
+
+    def qf_calibration_state(self, horizon: str) -> dict | None:
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "SELECT * FROM qf_calibration_state WHERE horizon=?", (str(horizon),)))
+        if not rows:
+            return None
+        row = dict(rows[0])
+        row["factor_multipliers"] = (
+            json.loads(row["factor_multipliers"]) if row.get("factor_multipliers") else {})
+        return row
+
+    def put_qf_calibration_state(self, horizon: str, factor_multipliers: dict,
+                                 sigma_multiplier: float, drift_bias_adjustment: float,
+                                 updated_ms: int, rectification_summary: str) -> None:
+        with self._lock:
+            self._conn.execute(
+                "INSERT INTO qf_calibration_state "
+                "(horizon, factor_multipliers, sigma_multiplier, drift_bias_adjustment, "
+                "updated_ms, rectification_summary) VALUES (?,?,?,?,?,?) "
+                "ON CONFLICT(horizon) DO UPDATE SET "
+                "factor_multipliers=excluded.factor_multipliers, "
+                "sigma_multiplier=excluded.sigma_multiplier, "
+                "drift_bias_adjustment=excluded.drift_bias_adjustment, "
+                "updated_ms=excluded.updated_ms, "
+                "rectification_summary=excluded.rectification_summary",
+                (str(horizon), _qf_json(factor_multipliers), float(sigma_multiplier),
+                 float(drift_bias_adjustment), int(updated_ms), str(rectification_summary)))
+            self._conn.commit()
 
     def qf_horizon_forecasts(self, horizon: str | None = None, limit: int = 100) -> list[dict]:
         with self._lock:

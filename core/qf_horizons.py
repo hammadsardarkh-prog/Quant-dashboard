@@ -333,7 +333,8 @@ def _squeeze_tag(gamma: dict, net_score: float, sigma_ratio: float) -> str:
 
 
 def _factor_scores(df: pd.DataFrame, m, spec: HorizonSpec, iv_skew: float | None,
-                   volume: Any) -> dict[str, dict]:
+                   volume: Any, weight_multipliers: dict[str, float] | None = None
+                   ) -> dict[str, dict]:
     closes = df["close"].astype(float).to_numpy()
     price = float(closes[-1])
     returns = np.diff(np.log(closes[np.isfinite(closes) & (closes > 0)]))
@@ -379,10 +380,21 @@ def _factor_scores(df: pd.DataFrame, m, spec: HorizonSpec, iv_skew: float | None
         "Funding": (funding_score, "funding stretched against the crowd"),
         "IV Skew": (skew_score, "positive put skew reads downside fear"),
     }
-    return {name: {"score": round(score, 3), "weight": weight,
-                   "contribution": round(score * weight, 3), "note": note}
-            for name, (score, note) in raw.items()
-            for weight in (FACTOR_WEIGHTS[name],)}
+    adjusted = {
+        name: FACTOR_WEIGHTS[name] * float((weight_multipliers or {}).get(name, 1.0))
+        for name in raw
+    }
+    total_weight = sum(adjusted.values()) or 1.0
+    return {
+        name: {
+            "score": round(score, 3),
+            "weight": round(adjusted[name] / total_weight, 4),
+            "weight_multiplier": round(float((weight_multipliers or {}).get(name, 1.0)), 4),
+            "contribution": round(score * adjusted[name] / total_weight, 3),
+            "note": note,
+        }
+        for name, (score, note) in raw.items()
+    }
 
 
 def _regime(iv_ann: float | None, rv_ann: float | None, skew: float | None) -> str:
@@ -659,6 +671,62 @@ def _path_sequence(projected_high: dict, projected_low: dict, close: float,
         "final_close": round(float(close), 2),
         "sequence_text": sequence_text,
     }
+
+
+def _precommit_scenarios(sim: dict) -> None:
+    high = sim.get("projected_high") or {}
+    low = sim.get("projected_low") or {}
+    close = (sim.get("projected_close") or {}).get("price")
+    if high.get("price") is None or low.get("price") is None or close is None:
+        return
+    regime = str(sim.get("directional_regime") or "neutral").lower()
+    side = str(sim.get("primary_target_side") or sim.get("velocity_side") or "").upper()
+    direction = ("BULLISH" if side == "UP" else "BEARISH" if side == "DOWN" else
+                 "BULLISH" if regime == "bullish" else
+                 "BEARISH" if regime == "bearish" else "RANGE")
+    invalidation_a = dict(sim.get("invalidation") or {})
+    a_sequence = sim.get("path_sequence") or _path_sequence(
+        high, low, float(close), str(sim.get("horizon") or "4h"), side)
+    if direction == "BULLISH":
+        b_direction, b_target, b_invalidation = "BEARISH", dict(low), {
+            "above": round(float(sim.get("origin") or close), 2)}
+        if invalidation_a.get("below") is not None:
+            b_target["price"] = round(min(
+                float(low["price"]),
+                float(invalidation_a["below"]) - 0.25 * (
+                    float(high["price"]) - float(low["price"]))), 2)
+    else:
+        b_direction, b_target, b_invalidation = "BULLISH", dict(high), {
+            "below": round(float(sim.get("origin") or close), 2)}
+        if invalidation_a.get("above") is not None:
+            b_target["price"] = round(max(
+                float(high["price"]),
+                float(invalidation_a["above"]) + 0.25 * (
+                    float(high["price"]) - float(low["price"]))), 2)
+    origin = float(sim.get("origin") or close)
+    b_close = round(0.80 * float(b_target["price"]) + 0.20 * origin, 2)
+    scenario_a = {
+        "direction": direction,
+        "sigma_band": str(sim.get("active_sigma_band") or "1σ"),
+        "first_target": dict(a_sequence.get("first_target") or {}),
+        "second_target": dict(a_sequence.get("second_target") or {}),
+        "expected_close": round(float(close), 2),
+        "invalidation_a": invalidation_a,
+    }
+    scenario_b = {
+        "direction": b_direction,
+        "trigger": {"condition": "invalidation_a breached",
+                    "levels": invalidation_a},
+        "target": dict(b_target),
+        "expected_close": b_close,
+        "invalidation_b": b_invalidation,
+    }
+    sim["scenario_a"] = scenario_a
+    sim["scenario_b_plan"] = scenario_b
+    sim["scenario_b_target"] = dict(b_target)
+    sim["scenario_b_close"] = b_close
+    sim["invalidation_a"] = invalidation_a
+    sim["invalidation_b"] = b_invalidation
 
 
 def _trade_zones(projected_high: dict, projected_low: dict, invalidation: dict,
@@ -963,7 +1031,8 @@ def _sync_active_4h_into_daily(bundle: dict[str, dict], now_ms: int) -> None:
         }
 
 
-def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int) -> None:
+def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int,
+                              newly_built: set[str] | None = None) -> None:
     daily = bundle.get("1d") or {}
     weekly = bundle.get("1w") or {}
     monthly = bundle.get("1M") or {}
@@ -994,6 +1063,8 @@ def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int) -> None:
                 sim.get("primary_target_side") or sim.get("velocity_side"))
             sim["primary_target"] = dict(sim["path_sequence"]["first_target"])
             sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
+            if str(sim.get("horizon") or "") in (newly_built or set()):
+                _precommit_scenarios(sim)
             sim["three_line_directive"] = _three_line_directive(sim)
 
 
@@ -1106,6 +1177,7 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                          store=None) -> dict[str, dict]:
     """Build the four QF horizons in high-to-low order so lower views inherit higher-timeframe bias."""
     bundle: dict[str, dict] = {}
+    newly_built: set[str] = set()
     for horizon in ("1M", "1w", "1d", "4h"):
         existing = (existing_horizons or {}).get(horizon)
         if (existing and existing.get("available")
@@ -1116,6 +1188,7 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
         sim = build_horizon(horizon, m, now_ms, daily_plan=daily_plan,
                             higher_tf_context=context, store=store)
         bundle[horizon] = sim
+        newly_built.add(horizon)
     directions = {key: str(value.get("directional_regime") or "neutral").lower()
                   for key, value in bundle.items() if value.get("available")}
     arrows = {"bullish": "↑", "bearish": "↓", "neutral": "↔"}
@@ -1187,7 +1260,7 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
             sim["primary_target"] = dict(sim["path_sequence"]["first_target"])
             sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
         sim["three_line_directive"] = _three_line_directive(sim)
-    _reconcile_horizon_bundle(bundle, now_ms)
+    _reconcile_horizon_bundle(bundle, now_ms, newly_built)
     return bundle
 
 
@@ -1231,7 +1304,9 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     skew_tail = _clip((iv_skew or 0.0) / 40.0, -0.25, 0.25)
     terminal_sigma = math.sqrt(sum(s * s for s in sigmas))
     vp = volume_profile(df, lookback=min(200, len(df)))
-    factors = _factor_scores(df, m, spec, iv_skew, vp)
+    factors = _factor_scores(
+        df, m, spec, iv_skew, vp,
+        calibration.get("factor_weight_multipliers") or {})
     net_score = sum(f["contribution"] for f in factors.values())
     net_score = _clip(net_score)
     net_score = _clip(net_score + drift_bias_adjustment)
@@ -1551,7 +1626,14 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         "factor_attribution": {
             "net_score": round(net_score, 3),
             "regime": regime,
-            "weights": dict(FACTOR_WEIGHTS),
+            "weights": {
+                name: float(factor.get("weight", FACTOR_WEIGHTS.get(name, 0.0)))
+                for name, factor in factors.items()
+            },
+            "weight_multipliers": {
+                name: float(factor.get("weight_multiplier", 1.0))
+                for name, factor in factors.items()
+            },
             "factors": factors,
         },
         "level_odds": levels,
@@ -1572,6 +1654,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         spot, final_close, [end_low68, end_high68])
     result["structural_zones"] = _structural_zones(
         m, horizon, spot, float(end_high68 - end_low68))
+    _precommit_scenarios(result)
     result["three_line_directive"] = _three_line_directive(result)
     return json_safe_copy(result)
 

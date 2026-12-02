@@ -87,7 +87,36 @@ def record_audit_lesson(
 
 def _persist_qf_grade(store, *, source: str, horizon: str, window_open_ms: int,
                       version: int, created_ms: int, outcome: dict, lesson: str,
-                      hit: bool, memory_path: Path | None = None) -> None:
+                      hit: bool, memory_path: Path | None = None,
+                      payload: dict | None = None) -> None:
+    if (store is not None and hasattr(store, "qf_selfaudit_exists")
+            and store.qf_selfaudit_exists(source, horizon, window_open_ms, version)):
+        return
+    outcome = dict(outcome)
+    if source == "qf_plan":
+        from core import qf_audit_team
+        audit_payload = dict(payload or {})
+        quantitative = audit_payload.get("quantitative") or {}
+        if not audit_payload.get("factor_attribution") and quantitative.get("factor_attribution"):
+            audit_payload["factor_attribution"] = quantitative["factor_attribution"]
+        realized_close = outcome.get("close", outcome.get("actual_close"))
+        realized_high = outcome.get("high", outcome.get("actual_high"))
+        realized_low = outcome.get("low", outcome.get("actual_low"))
+        origin = float(audit_payload.get("origin") or 0.0)
+        actual_direction = (
+            "BULLISH" if realized_close is not None and float(realized_close) > origin else
+            "BEARISH" if realized_close is not None and float(realized_close) < origin else
+            "RANGE")
+        audit_outcome = {
+            **outcome, "actual_high": realized_high, "actual_low": realized_low,
+            "close": realized_close, "actual_direction": actual_direction,
+        }
+        audit = qf_audit_team.rectify(
+            store, horizon, audit_payload, audit_outcome,
+            str(audit_payload.get("status") or "CLOSED"), created_ms)
+        outcome.update(audit)
+        outcome["root_cause"] = audit["root_cause"]
+        outcome["rectification_summary"] = audit["rectification_summary"]
     inserted = (store.put_qf_selfaudit(source, horizon, window_open_ms, version,
                                        created_ms, outcome, lesson)
                 if store is not None else True)
@@ -128,7 +157,7 @@ def self_audit(row: dict, persist: bool = True, memory_path: Path | None = None,
                 version=int(plan.get("version") or row.get("version") or 0),
                 created_ms=int(plan.get("created_ms") or row.get("created_ms") or 0),
                 outcome={"scored": True, **o}, lesson=lesson, hit=True,
-                memory_path=memory_path)
+                memory_path=memory_path, payload=plan)
         return None
     side, projected, actual, pct, beyond, due_ms, at_ms = max(misses, key=lambda m: abs(m[3]))
     exp_range, act_range = ph - pl, float(o["high"]) - float(o["low"])
@@ -167,14 +196,13 @@ def self_audit(row: dict, persist: bool = True, memory_path: Path | None = None,
              "range_ratio": None if ratio is None else round(ratio, 2),
              "root_cause": root, "calibration": calibration_text(plan), "note": note}
     if persist:
-        inserted = (store.put_qf_selfaudit(
-            "qf_plan", "1d", int(plan.get("day_ms") or row.get("day_ms") or 0),
-            int(plan.get("version") or row.get("version") or 0),
-            int(plan.get("created_ms") or row.get("created_ms") or 0),
-            {"scored": True, **o, "audit": audit}, note) if store is not None else True)
-        if inserted:
-            record_audit_lesson(summary=note, root_cause=root, hit=False,
-                                misleading_clues=misleading, path=memory_path)
+        _persist_qf_grade(
+            store, source="qf_plan", horizon="1d",
+            window_open_ms=int(plan.get("day_ms") or row.get("day_ms") or 0),
+            version=int(plan.get("version") or row.get("version") or 0),
+            created_ms=int(plan.get("created_ms") or row.get("created_ms") or 0),
+            outcome={"scored": True, **o, "audit": audit}, lesson=note,
+            hit=False, memory_path=memory_path, payload=plan)
     return audit
 
 
@@ -257,6 +285,14 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
             return None
         return int(matches["timestamp"].astype("int64").iloc[0]) + bar_ms
 
+    def target_was_touched(target: dict) -> bool:
+        return target_touch_ms(target) is not None
+
+    def invalidation_hit(levels: dict) -> bool:
+        return bool(
+            levels.get("below") is not None and lo <= float(levels["below"])
+            or levels.get("above") is not None and hi >= float(levels["above"]))
+
     sequence = payload.get("path_sequence") or {}
     first_target = sequence.get("first_target") or payload.get("first_target") or {}
     second_target = sequence.get("second_target") or payload.get("second_target") or {}
@@ -272,6 +308,19 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     ]
     target_hit_ms = (int(target_hits["timestamp"].astype("int64").iloc[0]) + bar_ms
                      if not target_hits.empty else None)
+    scenario_a = payload.get("scenario_a") or {}
+    a_targets = (
+        scenario_a.get("first_target") or first_target,
+        scenario_a.get("second_target") or second_target,
+    )
+    scenario_a_hit = any(target_was_touched(target) for target in a_targets)
+    scenario_b_target = payload.get("scenario_b_target") or (
+        payload.get("scenario_b_plan") or {}).get("target") or {}
+    invalidation_a_breached = invalidation_hit(
+        payload.get("invalidation_a") or payload.get("invalidation") or {})
+    invalidation_b_breached = invalidation_hit(payload.get("invalidation_b") or {})
+    double_invalidated = invalidation_a_breached and invalidation_b_breached
+    scenario_b_recovery = invalidation_a_breached and target_was_touched(scenario_b_target)
     closes = actual["close"].astype(float).to_numpy()
     if len(closes) > 1:
         returns = np.diff(np.log(closes))
@@ -336,6 +385,11 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         "first_target_touch_ms": first_target_touch_ms,
         "second_target_touch_ms": second_target_touch_ms,
         "target_hit_ms": target_hit_ms,
+        "scenario_a_hit": bool(scenario_a_hit),
+        "scenario_b_recovery": bool(scenario_b_recovery),
+        "invalidation_a_breached": bool(invalidation_a_breached),
+        "invalidation_b_breached": bool(invalidation_b_breached),
+        "double_invalidated": bool(double_invalidated),
         "volatility_tier_hit": bool(tier_hit),
         "predicted_volatility_tier": predicted_tier,
         "actual_volatility_tier": actual_tier,
@@ -354,10 +408,11 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     return outcome
 
 
-def get_calibrated_sigma_multiplier(store, horizon: str) -> dict[str, float | int]:
+def get_calibrated_sigma_multiplier(store, horizon: str) -> dict[str, Any]:
     """Blend recent realized ranges with a neutral prior and estimate directional close drift."""
     if store is None:
-        return {"sigma_multiplier": 1.0, "drift_bias_adjustment": 0.0, "samples": 0}
+        return {"sigma_multiplier": 1.0, "drift_bias_adjustment": 0.0, "samples": 0,
+                "factor_weight_multipliers": {}}
     ratios = []
     drift_errors = []
     for row in store.qf_selfaudits(horizon=horizon, limit=1000):
@@ -402,10 +457,18 @@ def get_calibrated_sigma_multiplier(store, horizon: str) -> dict[str, float | in
             if consistency >= 0.60:
                 mean_error = sum(drift_errors) / len(drift_errors)
                 drift_bias_adjustment = max(-0.15, min(0.15, mean_error * 0.25))
+    state = (store.qf_calibration_state(horizon)
+             if hasattr(store, "qf_calibration_state") else None)
+    if state:
+        sigma_multiplier = max(0.85, min(1.35, float(state["sigma_multiplier"])))
+        drift_bias_adjustment = max(
+            -0.25, min(0.25, float(state["drift_bias_adjustment"])))
     return {
         "sigma_multiplier": round(sigma_multiplier, 4),
         "drift_bias_adjustment": round(drift_bias_adjustment, 4),
         "samples": len(ratios),
+        "factor_weight_multipliers": dict(
+            (state or {}).get("factor_multipliers") or {}),
     }
 
 
@@ -414,16 +477,30 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
     rows = store.qf_horizon_plans(horizon=horizon, limit=50)
     scored = [row for row in rows if row.get("scored_ms") is not None and row.get("outcome")]
     logbook = store.qf_selfaudits(horizon=horizon, limit=10)
+    double_windows = {
+        int(item.get("window_open_ms") or 0) for item in logbook
+        if (item.get("outcome") or {}).get("double_invalidated")
+    }
+    double_failures = len(double_windows)
     if not scored:
         calibration = get_calibrated_sigma_multiplier(store, horizon)
         return {"horizon": horizon, "windows": 0, "direction_hit": 0,
                 "invalidation_held": 0, "high_hit": 0, "low_hit": 0,
+                "scenario_a_hits": 0, "scenario_b_recoveries": 0,
+                "double_failures": double_failures,
                 "latest": None, "mistake": "No closed-window result yet.", "logbook": logbook,
                 "calibration_multiplier": calibration["sigma_multiplier"],
                 "drift_bias_adjustment": calibration["drift_bias_adjustment"]}
     keys = ("direction_hit", "invalidation_held", "high_hit", "low_hit", "volatility_tier_hit")
     out = {"horizon": horizon, "windows": len(scored)}
     out.update({key: sum(1 for row in scored if row["outcome"].get(key)) for key in keys})
+    out["scenario_a_hits"] = sum(
+        1 for row in scored if row["outcome"].get("scenario_a_hit"))
+    out["scenario_b_recoveries"] = sum(
+        1 for row in scored if row["outcome"].get("scenario_b_recovery"))
+    out["double_failures"] = max(
+        double_failures,
+        sum(1 for row in scored if row["outcome"].get("double_invalidated")))
     latest = scored[0]["outcome"]
     out["latest"] = latest
     out["mistake"] = latest.get("mistake") or latest.get("lesson") or \
@@ -431,6 +508,8 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
     out["latest_verdict"] = latest.get("verdict") or (
         "MISSED" if latest.get("mistake") else "MET")
     out["root_cause"] = latest.get("root_cause") or out["mistake"]
+    out["rectification_summary"] = latest.get("rectification_summary") or \
+        "No Audit Team rectification recorded."
     out["logbook"] = logbook
     calibration = get_calibrated_sigma_multiplier(store, horizon)
     out["calibration_multiplier"] = calibration["sigma_multiplier"]
@@ -493,28 +572,6 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
     if store is not None:
         row = store.qf_horizon_plan(horizon, open_ms)
         if row is not None:
-            if horizon != "1d" or not (row.get("payload") or {}).get("delegated"):
-                return row
-            existing = {}
-            for other in ("1M", "1w", "4h"):
-                other_open, _ = qf_horizons.window_bounds(other, now_ms)
-                other_row = store.qf_horizon_plan(other, other_open)
-                if other_row is not None:
-                    existing[other] = other_row.get("payload") or {}
-            migrated = qf_horizons.build_horizon_bundle(
-                m, now_ms, daily_plan=daily_plan, existing_horizons=existing, store=store).get("1d")
-            if migrated and migrated.get("available"):
-                migrated = qf_horizons.json_safe_copy(migrated)
-                migrated["window_open_ms"], migrated["window_close_ms"] = open_ms, close_ms
-                version = int(row.get("version") or 0) + 1
-                store.update_qf_horizon_plan(row["id"], "SUPERSEDED", now_ms)
-                new_id = store.put_qf_horizon_plan(
-                    horizon, open_ms, close_ms, now_ms, version, migrated)
-                if new_id and row.get("target_hit_ms"):
-                    store.update_qf_horizon_plan(
-                        new_id, "TARGET HIT", int(row["target_hit_ms"]),
-                        target_hit_ms=int(row["target_hit_ms"]))
-                return store.qf_horizon_plan(horizon, open_ms)
             return row
     if prebuilt_payload is None:
         prebuilt_payload = qf_horizons.build_horizon_bundle(
@@ -526,15 +583,16 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
     payload["window_open_ms"], payload["window_close_ms"] = open_ms, close_ms
     if store is None:
         return {"horizon": horizon, "window_open_ms": open_ms, "window_close_ms": close_ms,
-                "version": 0, "status": "ON-TRACK", "payload": payload}
-    store.put_qf_horizon_plan(horizon, open_ms, close_ms, now_ms, 0, payload)
+                "version": 0, "status": "SCENARIO A ACTIVE", "payload": payload}
+    store.put_qf_horizon_plan(
+        horizon, open_ms, close_ms, now_ms, 0, payload, status="SCENARIO A ACTIVE")
     return store.qf_horizon_plan(horizon, open_ms)
 
 
 def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
                          daily_plan: dict | None = None) -> tuple[dict | None, str | None]:
-    """Silently check a pinned forecast; re-anchor only after its invalidation is crossed."""
-    from core import qf_horizons
+    """Advance the locked scenario state without changing its anchor payload."""
+    from core import qf_audit_team, qf_horizons
     row = ensure_horizon_plan(store, m, horizon, now_ms, daily_plan)
     if row is None:
         return None, None
@@ -543,78 +601,132 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
     if int(row.get("window_close_ms") or 0) <= int(now_ms):
         return row, None
     payload = row.get("payload") or {}
-    if str(row.get("status") or "").upper() in ("INVALIDATED", "CLOSED", "GRADED", "SUPERSEDED"):
+    status = str(row.get("status") or "SCENARIO A ACTIVE").upper()
+    if status in ("SCENARIO B TARGET HIT", "DOUBLE INVALIDATION — DRAWING BOARD",
+                  "CLOSED", "GRADED", "SUPERSEDED"):
         return row, None
     price = getattr(getattr(m, "spot", None), "last", None)
-    if not row.get("target_hit_ms"):
-        candle_tf = {"4h": "1h", "1d": "4h", "1w": "1d", "1M": "1d"}[horizon]
-        candle_ms = {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}[candle_tf]
-        candles = (getattr(getattr(m, "spot", None), "frames", None) or {}).get(candle_tf)
-        if candles is not None and not candles.empty:
-            ts = candles["timestamp"].astype("int64")
-            created = max(int(row["window_open_ms"]), int(row.get("created_ms") or row["window_open_ms"]))
-            observed = candles[(ts >= created) & (ts < min(int(now_ms), int(row["window_close_ms"])))]
-            high = (payload.get("projected_high") or {}).get("price")
-            low = (payload.get("projected_low") or {}).get("price")
-            hit_rows = observed[
-                ((observed["high"].astype(float) >= float(high)) if high is not None else False)
-                | ((observed["low"].astype(float) <= float(low)) if low is not None else False)
-            ]
-            if not hit_rows.empty:
-                hit_ms = min(int(hit_rows["timestamp"].astype("int64").iloc[0]) + candle_ms,
-                             int(now_ms), int(row["window_close_ms"]))
-                store.update_qf_horizon_plan(row["id"], "TARGET HIT", hit_ms,
-                                             target_hit_ms=hit_ms)
-                row["status"], row["target_hit_ms"] = "TARGET HIT", hit_ms
-    if price is None:
-        return row, None
-    price = float(price)
-    invalidation = payload.get("invalidation") or {}
-    regime = str(payload.get("directional_regime") or payload.get("regime") or "neutral").lower()
-    breached = ((invalidation.get("below") is not None and price <= float(invalidation["below"]))
-                or (invalidation.get("above") is not None and price >= float(invalidation["above"])))
-    if breached:
-        if row.get("status") == "INVALIDATED":
-            return row, None
-        outcome = {"invalidation_breached": True, "price": round(price, 2),
-                   "direction": regime, "mistake": "The anchored invalidation level was breached."}
-        store.update_qf_horizon_plan(row["id"], "INVALIDATED", now_ms, outcome)
-        new_payload = qf_horizons.build_horizon_bundle(
-            m, now_ms, daily_plan=daily_plan, store=store).get(horizon) or {}
-        if new_payload.get("available"):
-            if horizon == "1d":
-                shift = price - float(new_payload.get("origin") or price)
-                new_payload["origin"] = price
-                for key in ("projected_high", "projected_low"):
-                    level = new_payload.get(key) or {}
-                    if level.get("price") is not None:
-                        level["price"] = round(float(level["price"]) + shift, 2)
-                new_payload["invalidation"] = {
-                    side: round(float(value) + shift, 2)
-                    for side, value in (new_payload.get("invalidation") or {}).items()
-                }
-            new_payload = qf_horizons.json_safe_copy(new_payload)
-            new_payload["window_open_ms"] = int(row["window_open_ms"])
-            new_payload["window_close_ms"] = int(row["window_close_ms"])
-            new_version = int(row.get("version") or 0) + 1
-            store.put_qf_horizon_plan(
-                horizon, row["window_open_ms"], row["window_close_ms"],
-                now_ms, new_version, new_payload)
-            updated = store.qf_horizon_plan(horizon, row["window_open_ms"])
-            return updated or row, "INVALIDATED"
-        return row, "INVALIDATED"
+    candle_tf = {"4h": "1h", "1d": "4h", "1w": "1d", "1M": "1d"}[horizon]
+    candle_ms = {"1h": 3_600_000, "4h": 14_400_000, "1d": 86_400_000}[candle_tf]
+    candles = (getattr(getattr(m, "spot", None), "frames", None) or {}).get(candle_tf)
+    observed = None
+    if candles is not None and not candles.empty:
+        ts = candles["timestamp"].astype("int64")
+        created = max(int(row["window_open_ms"]),
+                      int(row.get("created_ms") or row["window_open_ms"]))
+        observed = candles[(ts >= created) & (
+            ts < min(int(now_ms), int(row["window_close_ms"])))]
 
-    if row.get("target_hit_ms") or row.get("status") == "TARGET HIT":
-        return row, None
-    high = (payload.get("projected_high") or {}).get("price")
-    low = (payload.get("projected_low") or {}).get("price")
-    if (high is not None and price >= float(high)) or (low is not None and price <= float(low)):
-        store.update_qf_horizon_plan(row["id"], "TARGET HIT", now_ms, target_hit_ms=now_ms)
-        row["status"], row["target_hit_ms"] = "TARGET HIT", now_ms
-    elif row.get("status") != "ON-TRACK":
-        store.update_qf_horizon_plan(row["id"], "ON-TRACK", now_ms)
-        row["status"] = "ON-TRACK"
-    return row, None
+    def breached(levels: dict) -> bool:
+        if price is not None:
+            live = float(price)
+            if (levels.get("below") is not None and live <= float(levels["below"])
+                    or levels.get("above") is not None and live >= float(levels["above"])):
+                return True
+        if observed is None or observed.empty:
+            return False
+        highs = observed["high"].astype(float)
+        lows = observed["low"].astype(float)
+        return bool(
+            levels.get("below") is not None and lows.min() <= float(levels["below"])
+            or levels.get("above") is not None and highs.max() >= float(levels["above"]))
+
+    def target_hit_ms(target: dict) -> int | None:
+        if not target or target.get("price") is None:
+            return None
+        target_price = float(target["price"])
+        name = str(target.get("name") or "").lower()
+        anchor_price = payload.get("origin") or price or target_price
+        high_target = "high" in name or (
+            not name and target_price >= float(anchor_price))
+        if observed is not None and not observed.empty:
+            touched = (observed["high"].astype(float) >= target_price if high_target
+                       else observed["low"].astype(float) <= target_price)
+            matches = observed.loc[touched]
+            if not matches.empty:
+                return min(
+                    int(matches["timestamp"].astype("int64").iloc[0]) + candle_ms,
+                    int(now_ms), int(row["window_close_ms"]))
+        if price is not None and high_target and float(price) >= target_price:
+            return int(now_ms)
+        if price is not None and not high_target and float(price) <= target_price:
+            return int(now_ms)
+        return None
+
+    invalidation_a = payload.get("invalidation_a") or payload.get("invalidation") or {}
+    invalidation_b = payload.get("invalidation_b") or {}
+    current_price = round(float(price), 2) if price is not None else None
+    if status in ("ON-TRACK", "TARGET HIT", "INVALIDATED"):
+        status = "SCENARIO A ACTIVE"
+
+    if status in ("SCENARIO A ACTIVE", "SCENARIO A TARGET HIT") and breached(invalidation_a):
+        store.update_qf_horizon_plan(
+            row["id"], "SCENARIO B ACTIVE", now_ms,
+            {"state": "SCENARIO B ACTIVE", "invalidation_a_breached": True,
+             "price": current_price})
+        row = store.qf_horizon_plan(horizon, row["window_open_ms"]) or row
+        status = "SCENARIO B ACTIVE"
+        invalidated = "INVALIDATED"
+    else:
+        invalidated = None
+
+    if status == "SCENARIO B ACTIVE" and breached(invalidation_b):
+        outcome = {
+            "state": "DOUBLE INVALIDATION — DRAWING BOARD",
+            "double_invalidated": True,
+            "price": current_price,
+            "invalidation_a": invalidation_a,
+            "invalidation_b": invalidation_b,
+            "root_cause": "double_invalidation_regime_shock",
+            "mistake": "Both pre-committed scenarios were invalidated; stand down until the next anchor.",
+        }
+        audit = qf_audit_team.rectify(
+            store, horizon, payload, outcome, "DOUBLE INVALIDATION — DRAWING BOARD", now_ms)
+        outcome.update(audit)
+        store.update_qf_horizon_plan(
+            row["id"], "DOUBLE INVALIDATION — DRAWING BOARD", now_ms, outcome)
+        store.put_qf_selfaudit(
+            "horizon_double", horizon, int(row["window_open_ms"]),
+            int(row.get("version") or 0), int(row.get("created_ms") or now_ms),
+            outcome, str(outcome["rectification_summary"]))
+        return (store.qf_horizon_plan(horizon, row["window_open_ms"]) or row,
+                "DOUBLE INVALIDATION — DRAWING BOARD")
+
+    if status == "SCENARIO B ACTIVE":
+        b_target = payload.get("scenario_b_target") or (
+            payload.get("scenario_b_plan") or {}).get("target") or {}
+        b_hit_ms = target_hit_ms(b_target)
+        if b_hit_ms is not None:
+            store.update_qf_horizon_plan(
+                row["id"], "SCENARIO B TARGET HIT", now_ms,
+                {"state": "SCENARIO B TARGET HIT", "target": b_target,
+                 "price": current_price}, target_hit_ms=b_hit_ms)
+            return store.qf_horizon_plan(horizon, row["window_open_ms"]) or row, invalidated
+        return row, invalidated
+
+    if status == "SCENARIO A ACTIVE":
+        a = payload.get("scenario_a") or {}
+        targets = [a.get("first_target") or {}, a.get("second_target") or {}]
+        if not any(targets):
+            sequence = payload.get("path_sequence") or {}
+            targets = [
+                sequence.get("first_target") or {
+                    "name": "projected_high", **(payload.get("projected_high") or {})},
+                sequence.get("second_target") or {
+                    "name": "projected_low", **(payload.get("projected_low") or {})},
+            ]
+        if not any(targets) and row.get("target_hit_ms"):
+            return row, None
+        hit = next(((target, target_hit_ms(target)) for target in targets
+                    if target_hit_ms(target) is not None), None)
+        if hit:
+            target, hit_ms = hit
+            store.update_qf_horizon_plan(
+                row["id"], "SCENARIO A TARGET HIT", hit_ms,
+                {"state": "SCENARIO A TARGET HIT", "target": target,
+                 "price": current_price}, target_hit_ms=hit_ms)
+            return store.qf_horizon_plan(horizon, row["window_open_ms"]) or row, None
+    return row, invalidated
 
 
 def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> dict:
@@ -637,14 +749,28 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
         outcome = grade_horizon_forecast(row, frames)
         if outcome is not None:
             status = str(row.get("status") or "").upper()
-            final_status = ("INVALIDATED" if status == "INVALIDATED" else
-                            "TARGET HIT" if status == "TARGET HIT" or outcome.get("target_hit_ms")
-                            else "CLOSED")
+            if outcome.get("double_invalidated"):
+                final_status = "DOUBLE INVALIDATION — DRAWING BOARD"
+            elif outcome.get("invalidation_a_breached"):
+                final_status = ("SCENARIO B TARGET HIT" if outcome.get("scenario_b_recovery")
+                                else "SCENARIO B ACTIVE")
+            elif outcome.get("scenario_a_hit"):
+                final_status = "SCENARIO A TARGET HIT"
+            elif status == "TARGET HIT" or outcome.get("target_hit_ms"):
+                final_status = "SCENARIO A TARGET HIT"
+            else:
+                final_status = "CLOSED"
+            outcome["scenario_state"] = final_status
+            lesson = outcome.get("lesson") or outcome.get("mistake") or \
+                "The forecast matched direction, levels, close, sequence and volatility."
+            from core import qf_audit_team
+            audit = qf_audit_team.rectify(
+                store, str(row.get("horizon") or ""), row.get("payload") or {},
+                outcome, final_status, now_ms)
+            outcome.update(audit)
             store.update_qf_horizon_plan(row["id"], final_status, now_ms, outcome, score=True,
                                          target_hit_ms=outcome.get("target_hit_ms"))
             graded.append(row["id"])
-            lesson = outcome.get("lesson") or outcome.get("mistake") or \
-                "The forecast matched direction, levels, close, sequence and volatility."
             inserted = store.put_qf_selfaudit(
                 "horizon", str(row.get("horizon") or ""), int(row.get("window_open_ms") or 0),
                 int(row.get("version") or 0), int(row.get("created_ms") or now_ms), outcome, lesson)

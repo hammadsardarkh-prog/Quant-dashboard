@@ -2813,26 +2813,51 @@ def qf_horizon_audit_html(audit: dict) -> str:
     logbook = audit.get("logbook") or []
     multiplier = float(audit.get("calibration_multiplier") or 1.0)
     drift = float(audit.get("drift_bias_adjustment") or 0.0)
+
+    def hit_rate(count: int) -> str:
+        return f"{count}/{windows} ({100 * count / windows:.0f}%)" if windows else f"{count}/0"
+
+    def audit_history() -> str:
+        if not logbook:
+            return ""
+        entries = []
+        for item in logbook[:5]:
+            outcome = item.get("outcome") or {}
+            diagnosis = outcome.get("root_cause") or item.get("lesson") or "Graded outcome saved"
+            rectification = outcome.get("rectification_summary") or \
+                "No rectification summary recorded."
+            entries.append(
+                "<li><strong>Mistake diagnosis:</strong> "
+                f"{html.escape(str(diagnosis))}<br><strong>Audit Team rectification:</strong> "
+                f"{html.escape(str(rectification))}</li>")
+        return "<p class='muted'>Audit Team post-mortems</p><ul>" + "".join(entries) + "</ul>"
+
     if not windows:
         body = ("<div class='ti-grid3'>"
                 + _kv("Graded windows", "0")
                 + _kv("Direction hits", "0/0")
+                + _kv("Scenario A Hit %", "0/0")
+                + _kv("Scenario B Recovery %", "0/0")
+                + _kv("Double Failures", str(int(audit.get("double_failures") or 0)))
                 + _kv("Active sigma multiplier", f"×{multiplier:.2f}")
                 + _kv("Drift bias adjustment", f"{drift:+.3f}")
                 + "</div><p class='muted'>No closed horizon window has been graded yet.</p>")
-        if logbook:
-            body += "<p class='muted'>Persisted audit history</p><ul>" + "".join(
-                f"<li>{html.escape(str(item.get('lesson') or 'Graded outcome saved'))}</li>"
-                for item in logbook[:5]) + "</ul>"
+        body += audit_history()
         return card_html("Horizon Self-Audit & Mistake Review", body)
     direction = int(audit.get("direction_hit") or 0)
     invalid = int(audit.get("invalidation_held") or 0)
     high = int(audit.get("high_hit") or 0)
     low = int(audit.get("low_hit") or 0)
     tier = int(audit.get("volatility_tier_hit") or 0)
+    scenario_a_hits = int(audit.get("scenario_a_hits") or 0)
+    scenario_b_recoveries = int(audit.get("scenario_b_recoveries") or 0)
+    double_failures = int(audit.get("double_failures") or 0)
     body = ("<div class='ti-grid3'>"
             + _kv("Closed windows", str(windows))
             + _kv("Direction hits", f"{direction}/{windows}")
+            + _kv("Scenario A Hit %", hit_rate(scenario_a_hits))
+            + _kv("Scenario B Recovery %", hit_rate(scenario_b_recoveries))
+            + _kv("Double Failures", f"{double_failures}/{windows}")
             + _kv("Active sigma multiplier", f"×{multiplier:.2f}")
             + _kv("Drift bias adjustment", f"{drift:+.3f}")
             + "</div><div class='ti-grid3'>"
@@ -2847,10 +2872,9 @@ def qf_horizon_audit_html(audit: dict) -> str:
              if verdict == "MISSED" else "")
     body += (f"<p>{badge} <strong>Latest root cause:</strong> "
              f"{html.escape(str(audit.get('root_cause') or audit.get('mistake') or '—'))}</p>")
-    if logbook:
-        body += "<p class='muted'>Persisted audit history</p><ul>" + "".join(
-            f"<li>{html.escape(str(item.get('lesson') or 'Graded outcome saved'))}</li>"
-            for item in logbook[:5]) + "</ul>"
+    body += (f"<p><strong>Latest Audit Team rectification:</strong> "
+             f"{html.escape(str(audit.get('rectification_summary') or '—'))}</p>")
+    body += audit_history()
     return card_html("Horizon Self-Audit & Mistake Review", body,
                      "warn" if audit.get("mistake") else "neutral")
 
@@ -2933,6 +2957,51 @@ def qf_horizon_overview_html(sim: dict) -> str:
                  f"1st: Hit {money(first.get('price'))} at {html.escape(first_time)} "
                  f"→ 2nd: Move to {money(second.get('price'))} at {html.escape(second_time)} "
                  f"→ Close ~{money(close_price)}</p>")
+    scenario_a = sim.get("scenario_a") or {}
+    scenario_b = sim.get("scenario_b_plan") or {}
+    scenario_state = str(sim.get("plan_status") or "SCENARIO A ACTIVE")
+
+    def levels_text(levels: dict) -> str:
+        return " / ".join(
+            f"{side} {money(value)}" for side, value in levels.items()) or "—"
+
+    if scenario_a:
+        a_first = scenario_a.get("first_target") or {}
+        a_second = scenario_a.get("second_target") or {}
+        a_first_time = a_first.get("time_pkt") or (
+            at_label(a_first.get("t_ms"), include_date) if a_first.get("t_ms") else "—")
+        a_second_time = a_second.get("time_pkt") or (
+            at_label(a_second.get("t_ms"), include_date) if a_second.get("t_ms") else "—")
+        body += (
+            "<div class='ti-wire-line'><strong>Scenario A · Locked at anchor</strong>"
+            f"<p>{html.escape(str(scenario_a.get('direction') or 'RANGE'))} "
+            f"{html.escape(str(scenario_a.get('sigma_band') or '1σ'))} · "
+            f"Target 1 {money(a_first.get('price'))} at {html.escape(str(a_first_time))} · "
+            f"Target 2 {money(a_second.get('price'))} at {html.escape(str(a_second_time))} · "
+            f"Expected close {money(scenario_a.get('expected_close'))}</p>"
+            f"<p>Invalidation A: {html.escape(levels_text(scenario_a.get('invalidation_a') or {}))}</p>"
+            "</div>")
+    if scenario_b:
+        trigger = (scenario_b.get("trigger") or {}).get("levels") or {}
+        b_target = scenario_b.get("target") or {}
+        body += (
+            "<div class='ti-wire-line'><strong>Scenario B · Locked contingency</strong>"
+            f"<p>Trigger only if Invalidation A breaks "
+            f"({html.escape(levels_text(trigger))}) · "
+            f"{html.escape(str(scenario_b.get('direction') or '—'))} target "
+            f"{money(b_target.get('price'))} · Expected close "
+            f"{money(scenario_b.get('expected_close'))}</p>"
+            f"<p>Invalidation B: "
+            f"{html.escape(levels_text(scenario_b.get('invalidation_b') or {}))}</p>"
+            "</div>")
+    status_text = html.escape(scenario_state)
+    if "DOUBLE INVALIDATION" in scenario_state.upper():
+        body += (
+            "<div class='ti-wire-line down' role='alert'><strong>DRAWING BOARD / STAND-DOWN</strong>"
+            "<p>Both locked scenarios failed. No new directional call until the next scheduled anchor.</p>"
+            f"<p>State: {status_text}</p></div>")
+    elif scenario_a or scenario_b:
+        body += f"<p class='muted'><strong>Double-Failure Status:</strong> {status_text}</p>"
     zones = sim.get("trade_zones") or {}
     short_zone, long_zone = zones.get("short_zone") or {}, zones.get("long_zone") or {}
     if short_zone or long_zone:
