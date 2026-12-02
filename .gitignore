@@ -6,4 +6,5 @@ __pycache__/
 streamlit.log
 .pytest_cache/
 /data/
+/papu_memory/
 /research/.cache/
