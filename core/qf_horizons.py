@@ -1299,34 +1299,53 @@ def _enforce_4h_path(sim: dict, daily: dict | None = None) -> None:
     origin = float(sim.get("origin") or candles[0].get("open") or exact_target)
     target = float(exact_target)
     daily_directional_bound = None
-    side = str(sim.get("primary_target_side")
-               or sim.get("velocity_side") or "").upper()
+    regime_side = {"bullish": "UP", "bearish": "DOWN"}.get(
+        str(sim.get("directional_regime") or "").lower())
+    side = regime_side or str(sim.get("primary_target_side")
+                              or sim.get("velocity_side") or "").upper()
+    if regime_side is not None:
+        sim["primary_target_side"] = regime_side
+    expected_sigma_dollars = abs(origin) * float(sim.get("expected_step_sigma") or 0.0)
+    destination_clearance = max(0.25 * expected_sigma_dollars, 25.0)
+    daily_invalidation = {}
     if daily and daily.get("available"):
-        if not daily.get("projected_candles"):
-            regime_side = {"bullish": "UP", "bearish": "DOWN"}.get(
-                str(daily.get("directional_regime") or "").lower())
-            if regime_side is not None:
-                side = regime_side
-                sim["primary_target_side"] = regime_side
         daily_invalidation = daily.get("invalidation") or {}
         if side == "DOWN" and daily_invalidation.get("above") is not None:
-            daily_directional_bound = float(daily_invalidation["above"])
-            target = min(target, daily_directional_bound - 0.01)
+            daily_directional_bound = max(
+                float(daily_invalidation["above"]), origin + destination_clearance)
+            daily_invalidation["above"] = round(daily_directional_bound, 2)
+            target = min(target, daily_directional_bound - destination_clearance)
         elif side == "UP" and daily_invalidation.get("below") is not None:
-            daily_directional_bound = float(daily_invalidation["below"])
-            target = max(target, daily_directional_bound + 0.01)
-        if (daily_invalidation.get("below") is not None
-                and side != "UP" and target <= float(daily_invalidation["below"])
-                or daily_invalidation.get("above") is not None
-                and side != "DOWN" and target >= float(daily_invalidation["above"])):
-            raise ValueError("4h destination breaches active 1d invalidation")
-        daily_range = daily.get("range_95") or []
-        if len(daily_range) >= 2 and not float(daily_range[0]) < target < float(daily_range[1]):
-            raise ValueError("4h destination is outside the active 1d forecast envelope")
-    elif side not in ("UP", "DOWN"):
-        side = str(sim.get("primary_target_side")
-                   or sim.get("velocity_side") or "").upper()
+            daily_directional_bound = min(
+                float(daily_invalidation["below"]), origin - destination_clearance)
+            daily_invalidation["below"] = round(daily_directional_bound, 2)
+            target = max(target, daily_directional_bound + destination_clearance)
+        if side == "DOWN" and daily_invalidation.get("below") is not None:
+            target = max(target, float(daily_invalidation["below"]) + destination_clearance)
+        elif side == "UP" and daily_invalidation.get("above") is not None:
+            target = min(target, float(daily_invalidation["above"]) - destination_clearance)
+    if side == "DOWN":
+        target = min(target, origin - destination_clearance)
+        lower_bound = daily_invalidation.get("below")
+        if lower_bound is not None and target <= float(lower_bound):
+            side = "UP"
+            daily_invalidation["below"] = round(
+                min(float(lower_bound), origin - destination_clearance), 2)
+            target = max(origin + destination_clearance,
+                         float(daily_invalidation["below"]) + destination_clearance)
+    elif side == "UP":
+        target = max(target, origin + destination_clearance)
+        upper_bound = daily_invalidation.get("above")
+        if upper_bound is not None and target >= float(upper_bound):
+            side = "DOWN"
+            daily_invalidation["above"] = round(
+                max(float(upper_bound), origin + destination_clearance), 2)
+            target = min(origin - destination_clearance,
+                         float(daily_invalidation["above"]) - destination_clearance)
+    if daily and daily.get("available"):
+        daily["invalidation"] = daily_invalidation
     path_side = "DOWN" if target < origin else "UP" if target > origin else side
+    sim["primary_target_side"] = side
     sim["exact_target_price"] = round(target, 2)
     if round(target, 2) != round(float(exact_target), 2):
         confluence = sim.get("four_hour_velocity_confluence")
@@ -1399,23 +1418,22 @@ def _enforce_4h_path(sim: dict, daily: dict | None = None) -> None:
         invalidation["above"] = round(max(
             float(invalidation.get("above") or -math.inf),
             origin, float(sim["projected_high"]["price"])) + 0.01, 2)
-        if daily_directional_bound is not None:
+        if daily_invalidation.get("above") is not None:
             invalidation["above"] = min(
-                invalidation["above"], daily_directional_bound)
+                invalidation["above"], float(daily_invalidation["above"]))
     elif side == "UP":
         invalidation.pop("above", None)
         invalidation["below"] = round(min(
             float(invalidation.get("below") or math.inf),
             origin, float(sim["projected_low"]["price"])) - 0.01, 2)
-        if daily_directional_bound is not None:
+        if daily_invalidation.get("below") is not None:
             invalidation["below"] = max(
-                invalidation["below"], daily_directional_bound)
+                invalidation["below"], float(daily_invalidation["below"]))
     sim["invalidation"] = invalidation
-    directional_bounds = (
-        {"above": daily_directional_bound} if side == "DOWN"
-        else {"below": daily_directional_bound} if side == "UP" else None
-    )
+    directional_bounds = daily_invalidation or None
     _scale_directional_candles(sim, directional_bounds)
+    if side in ("UP", "DOWN"):
+        sim["directional_regime"] = "bullish" if side == "UP" else "bearish"
     sim["projected_close"] = {
         **(sim.get("projected_close") or {}),
         "price": round(float(candles[-1]["close"]), 2),
@@ -1446,6 +1464,8 @@ def _scale_directional_candles(sim: dict, directional_bounds: dict | None = None
         if exact_target is not None:
             lower = min(lower, float(exact_target) - 3.0 * tick)
             upper = max(upper, float(exact_target) + 3.0 * tick)
+        if directional_bounds and directional_bounds.get("below") is not None:
+            lower = max(lower, float(directional_bounds["below"]))
         if directional_bounds and directional_bounds.get("above") is not None:
             upper = min(upper, float(directional_bounds["above"]))
         invalidation["above"] = round(upper, 2)
@@ -1458,6 +1478,8 @@ def _scale_directional_candles(sim: dict, directional_bounds: dict | None = None
             upper = max(upper, float(exact_target) + 3.0 * tick)
         if directional_bounds and directional_bounds.get("below") is not None:
             lower = max(lower, float(directional_bounds["below"]))
+        if directional_bounds and directional_bounds.get("above") is not None:
+            upper = min(upper, float(directional_bounds["above"]))
         invalidation["below"] = round(lower, 2)
 
     lower, upper = round(lower, 2), round(upper, 2)
@@ -1537,6 +1559,46 @@ def _scale_directional_candles(sim: dict, directional_bounds: dict | None = None
     if str(sim.get("horizon") or "") == "4h":
         sim["exact_target_price"] = round(float(candles[-1]["close"]), 2)
         sim["expected_close"] = round(float(candles[-1]["close"]), 2)
+
+
+def _enforce_directional_close(sim: dict) -> None:
+    regime_side = {"bullish": "UP", "bearish": "DOWN"}.get(
+        str(sim.get("directional_regime") or "").lower())
+    candles = sim.get("projected_candles") or []
+    if regime_side is None or not candles:
+        return
+    origin = float(sim.get("origin") or candles[0].get("open") or 0.0)
+    target = float(
+        sim.get("exact_target_price")
+        or (sim.get("projected_close") or {}).get("price")
+        or candles[-1].get("close") or origin)
+    target = (max(target, origin + 0.01) if regime_side == "UP"
+              else min(target, origin - 0.01))
+    sim["primary_target_side"] = regime_side
+    sim["exact_target_price"] = round(target, 2)
+    sim["expected_close"] = round(target, 2)
+    last = candles[-1]
+    open_price = float(last.get("open") or origin)
+    last["close"] = round(target, 2)
+    last["high"] = round(max(float(last.get("high") or target), open_price, target), 2)
+    last["low"] = round(min(float(last.get("low") or target), open_price, target), 2)
+    last["bullish"] = target >= open_price
+    last["formation"] = _candle_formation(
+        open_price, last["high"], last["low"], target)
+    last["projected_close_label"] = f"Close ~${target:,.0f}"
+    _sync_targets_from_candles(sim)
+    close_ms = int(last.get("end_ms") or last.get("timestamp_ms") or 0)
+    sim["projected_close"] = {"price": round(target, 2), "t_ms": close_ms}
+    invalidation = dict(sim.get("invalidation") or {})
+    if regime_side == "UP":
+        invalidation.pop("above", None)
+        invalidation["below"] = min(
+            float(invalidation.get("below", origin - 0.01)), origin - 0.01)
+    else:
+        invalidation.pop("below", None)
+        invalidation["above"] = max(
+            float(invalidation.get("above", origin + 0.01)), origin + 0.01)
+    sim["invalidation"] = invalidation
 
 
 def _expand_horizon_envelope(parent: dict, child: dict) -> None:
@@ -2181,8 +2243,8 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                 initial, forward, horizon, now_ms, spot)
     for sim in bundle.values():
         if sim.get("available"):
-            _enforce_4h_path(sim, bundle.get("1d") if sim.get("horizon") == "4h" else None)
             if sim.get("horizon") == "4h":
+                _enforce_4h_path(sim, bundle.get("1d"))
                 close = float((sim.get("projected_close") or {}).get(
                     "price", sim.get("origin") or 0.0))
                 sim["path_sequence"] = _path_sequence(
@@ -2193,9 +2255,21 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                 _precommit_scenarios(sim)
                 sim["three_line_directive"] = _three_line_directive(sim)
             elif sim.get("horizon") == "1d":
+                _enforce_directional_close(sim)
+                close = float((sim.get("projected_close") or {}).get(
+                    "price", sim.get("origin") or 0.0))
+                sim["path_sequence"] = _path_sequence(
+                    sim.get("projected_high") or {}, sim.get("projected_low") or {},
+                    close, "1d", sim.get("primary_target_side") or sim.get("velocity_side"))
+                sim["primary_target"] = dict(sim["path_sequence"]["first_target"])
+                sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
+                _precommit_scenarios(sim)
+                sim["three_line_directive"] = _three_line_directive(sim)
                 _sync_session_windows(sim)
             _sync_reversal_zones(sim)
     daily = bundle.get("1d") or {}
+    weekly = bundle.get("1w") or {}
+    monthly = bundle.get("1M") or {}
     daily_candles = daily.get("projected_candles") or []
     daily_side = str(daily.get("primary_target_side") or "").upper()
     if daily_candles and daily_side in ("UP", "DOWN"):
@@ -2217,6 +2291,16 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
             invalidation["below"] = round(
                 min(float(invalidation.get("below", daily_low)), daily_low - 0.01), 2)
         daily["invalidation"] = invalidation
+        day_open, _ = window_bounds("1d", now_ms)
+        week_open, _ = window_bounds("1w", now_ms)
+        month_open, _ = window_bounds("1M", now_ms)
+        day_index = max(0, min(6, (day_open - week_open) // DAY_MS))
+        month_index = max(0, min(len(monthly.get("projected_candles") or []) - 1,
+                                 (day_open - month_open) // WEEK_MS))
+        velocity_shock = max(
+            0.0, math.tanh(math.log(max(float(daily.get("velocity_ratio") or 0.0), 1e-6))))
+        _sync_calendar_row(weekly, daily, int(day_index), velocity_shock)
+        _sync_calendar_row(monthly, daily, int(month_index), velocity_shock)
     four_hour = bundle.get("4h") or {}
     levels = dict(four_hour.get("higher_timeframe_levels") or {})
     for key in ("projected_high", "projected_low", "projected_close"):
@@ -2558,6 +2642,13 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     primary_side = velocity["velocity_side"]
     if higher_bias is not None and not counter_trend_pullback:
         primary_side = "UP" if higher_bias == "bullish" else "DOWN"
+    if regime in ("bullish", "bearish"):
+        regime = "bullish" if primary_side == "UP" else "bearish"
+        invalidation = (
+            {"below": round(float(np.percentile(running_low, 10.0)), 2)}
+            if primary_side == "UP"
+            else {"above": round(float(np.percentile(running_high, 90.0)), 2)}
+        )
     one_low, one_high = sigma_prices["1σ"]
     three_low, three_high = sigma_prices["3σ"]
     one_sigma_tail = one_high if primary_side == "UP" else one_low
@@ -2747,6 +2838,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     _enforce_4h_path(result, (higher_tf_context or {}).get("1d") if horizon == "4h" else None)
     if horizon == "1d":
         _scale_directional_candles(result)
+        _enforce_directional_close(result)
         _sync_session_windows(result)
     result["initial_audit_baseline"]["projected_high"] = json_safe_copy(
         result.get("projected_high") or {})

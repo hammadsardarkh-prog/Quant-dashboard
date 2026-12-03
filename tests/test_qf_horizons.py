@@ -280,7 +280,8 @@ def test_four_hour_destination_clamps_inside_daily_invalidation(monkeypatch, dir
         if candle["timestamp_ms"] == block_open and candle["end_ms"] == block_close
     )
     origin = float(four_hour["origin"])
-    margin = max(abs(origin) * 0.001, 1.0)
+    clearance = max(0.25 * abs(origin) * four_hour["expected_step_sigma"], 25.0)
+    margin = 3 * clearance
     if direction == "DOWN":
         daily_invalidation = {"above": round(origin + margin, 2)}
         active_step["close"] = round(origin + 2 * margin, 2)
@@ -289,11 +290,25 @@ def test_four_hour_destination_clamps_inside_daily_invalidation(monkeypatch, dir
         active_step["close"] = round(origin - 2 * margin, 2)
     active_step["high"] = max(active_step["high"], active_step["close"] + 0.01)
     active_step["low"] = min(active_step["low"], active_step["close"] - 0.01)
-    daily["range_95"] = [round(origin - 3 * margin, 2), round(origin + 3 * margin, 2)]
+    daily["range_95"] = [round(origin - 10 * margin, 2), round(origin + 10 * margin, 2)]
     daily["invalidation"] = daily_invalidation
     four_hour["exact_target_price"] = active_step["close"]
 
     qf_horizons._enforce_4h_path(four_hour, daily)
+
+    for sim in (daily, four_hour):
+        assert sim["directional_regime"] == (
+            "bullish" if direction == "UP" else "bearish")
+        direction_sign = 1 if sim["directional_regime"] == "bullish" else -1
+        expected_side = "UP" if direction_sign > 0 else "DOWN"
+        active_key = "below" if direction_sign > 0 else "above"
+        inactive_key = "above" if direction_sign > 0 else "below"
+        assert sim["primary_target_side"] == expected_side
+        assert direction_sign * (sim["exact_target_price"] - sim["origin"]) > 0
+        assert direction_sign * (
+            sim["projected_close"]["price"] - sim["origin"]) > 0
+        assert active_key in sim["invalidation"]
+        assert inactive_key not in sim["invalidation"]
 
     boundary = next(iter(daily_invalidation.values()))
     if direction == "DOWN":
@@ -302,10 +317,15 @@ def test_four_hour_destination_clamps_inside_daily_invalidation(monkeypatch, dir
     else:
         assert active_step["close"] < boundary
         assert four_hour["exact_target_price"] > boundary
+    assert abs(four_hour["exact_target_price"] - boundary) >= clearance
     assert four_hour["origin"] == origin
     assert four_hour["exact_target_price"] == four_hour["projected_close"]["price"]
     candles = four_hour["projected_candles"]
     assert len(candles) == 4
+    assert [row["step"].split(" · ")[0] for row in four_hour["step_breakdown"]] == [
+        "H1", "H2", "H3", "H4"]
+    assert [row["close"] for row in four_hour["step_breakdown"]] == [
+        candle["close"] for candle in candles]
     assert candles[0]["open"] == origin
     assert all(candle["high"] > candle["low"] for candle in candles)
     if direction == "DOWN":
@@ -588,7 +608,7 @@ def test_four_hour_inherits_top_down_context_and_locks_bounded_exact_destination
         assert all(candle["low"] >= lower_bound for candle in candles)
 
 
-def test_four_hour_bearish_parent_keeps_call_and_invalidation_consistent(monkeypatch):
+def test_four_hour_countertrend_call_keeps_regime_and_invalidation_consistent(monkeypatch):
     def fixed_factors(_df, _m, _spec, *_args):
         score = 0.6
         return {
@@ -616,13 +636,13 @@ def test_four_hour_bearish_parent_keeps_call_and_invalidation_consistent(monkeyp
             "1d": bearish_parent, "1w": bearish_parent, "1M": bearish_parent,
         })
 
-    assert sim["directional_regime"] == "bearish"
-    assert sim["primary_target_side"] == "DOWN"
-    assert sim["scenario_a"]["direction"] == "BEARISH"
-    assert sim["invalidation"]["above"] > max(
-        sim["origin"], sim["projected_high"]["price"])
-    assert sim["scenario_b_plan"]["direction"] == "BULLISH"
-    assert sim["scenario_b_plan"]["target"]["price"] > sim["invalidation"]["above"]
+    assert sim["directional_regime"] == "bullish"
+    assert sim["primary_target_side"] == "UP"
+    assert sim["scenario_a"]["direction"] == "BULLISH"
+    assert sim["invalidation"]["below"] < min(
+        sim["origin"], sim["projected_low"]["price"])
+    assert sim["scenario_b_plan"]["direction"] == "BEARISH"
+    assert sim["scenario_b_plan"]["target"]["price"] < sim["invalidation"]["below"]
 
 
 def test_four_hour_open_does_not_double_invalidate_before_scenario_b_activates():
@@ -942,7 +962,7 @@ def test_velocity_tail_scaling_and_directional_targets_are_smooth(monkeypatch):
                 "projected_low": {"price": 1.0},
                 "range_68": [1.0, 200_000.0],
             }
-            for horizon in ("1w", "1M")
+            for horizon in ("1d", "1w", "1M")
         }
         cases = []
         for ratio in (1.0, 1.3, 1.8):
@@ -961,10 +981,10 @@ def test_velocity_tail_scaling_and_directional_targets_are_smooth(monkeypatch):
         assert cases[0]["velocity_expansion_factor"] < \
             cases[1]["velocity_expansion_factor"] < cases[2]["velocity_expansion_factor"]
         if side == "UP":
-            tail_distances = [case["projected_high"]["price"] - case["origin"]
+            tail_distances = [case["primary_target_price"] - case["origin"]
                               for case in cases]
         else:
-            tail_distances = [case["origin"] - case["projected_low"]["price"]
+            tail_distances = [case["origin"] - case["primary_target_price"]
                               for case in cases]
         increments = [tail_distances[index + 1] - tail_distances[index]
                       for index in range(len(tail_distances) - 1)]
@@ -1315,9 +1335,32 @@ def test_full_top_down_cascade_inherits_bias_levels_and_flags_only_strong_pullba
     assert bundle["1M"]["directional_regime"] == "bullish"
     assert bundle["1w"]["directional_regime"] == "bullish"
     assert bundle["1d"]["directional_regime"] == "bullish"
-    assert bundle["4h"]["directional_regime"] == "bullish"
+    assert bundle["4h"]["directional_regime"] == "bearish"
     assert bundle["4h"]["scenario_b"] == "Counter-trend pullback"
     assert bundle["4h"]["higher_timeframe_bias"] == "bullish"
+    for horizon in ("1d", "4h"):
+        sim = bundle[horizon]
+        origin = sim["origin"]
+        direction = 1 if sim["directional_regime"] == "bullish" else -1
+        expected_side = "UP" if direction > 0 else "DOWN"
+        invalidation_key = "below" if direction > 0 else "above"
+        other_key = "above" if direction > 0 else "below"
+        assert sim["primary_target_side"] == expected_side
+        assert direction * (sim["exact_target_price"] - origin) > 0
+        assert direction * (sim["projected_close"]["price"] - origin) > 0
+        assert invalidation_key in sim["invalidation"]
+        assert other_key not in sim["invalidation"]
+        if horizon == "4h":
+            clearance = max(
+                0.25 * origin * sim["expected_step_sigma"], 25.0)
+            assert abs(
+                sim["exact_target_price"] - sim["invalidation"][invalidation_key]
+            ) >= clearance
+    hourly_closes = [candle["close"] for candle in bundle["4h"]["projected_candles"]]
+    assert len(set(hourly_closes)) == 4
+    assert max(hourly_closes) - min(hourly_closes) > 1.0
+    drift = panels.qf_drift_attribution_html(bundle["4h"])
+    assert "BEARISH" in drift
     assert bundle["1w"]["higher_timeframe_levels"]["projected_high"] == \
         bundle["1M"]["projected_high"]["price"]
     assert bundle["1d"]["higher_timeframe_levels"]["projected_high"] == \
