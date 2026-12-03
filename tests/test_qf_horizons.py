@@ -151,6 +151,10 @@ def test_qf_horizon_panels_and_chart_render():
         panels.qf_horizon_overview_html(sim),
     ):
         assert "ti-card" in rendered
+    overview = panels.qf_horizon_overview_html(sim)
+    assert "Velocity tail Eᵥ" in overview
+    assert "HTF clamp w" in overview
+    assert "Effective sigma μ" in overview
     html = build_qf_chart_html(sim, _market().spot.frames["15m"])
     assert "LightweightCharts" in html
     assert "__PAYLOAD__" not in html
@@ -293,11 +297,8 @@ def test_horizon_sequence_chart_overlays_and_correlation():
 def test_velocity_selects_primary_sigma_and_decisive_directive(monkeypatch):
     m = _market()
     now = 1_700_100_000_000
-    for ratio, band, sigma_key in (
-        (1.14, "1σ", "sigma1_up"),
-        (1.15, "2σ", "sigma2_up"),
-        (1.65, "3σ", "sigma3_up"),
-    ):
+    for ratio in (1.14, 1.15, 1.65):
+        band = f"{1.0 + 2.0 * max(0.0, math.tanh(math.log(ratio))):.2f}σ"
         monkeypatch.setattr(
             qf_horizons, "_velocity_metrics",
             lambda *_args, _ratio=ratio, _band=band: {
@@ -307,7 +308,7 @@ def test_velocity_selects_primary_sigma_and_decisive_directive(monkeypatch):
             })
         sim = qf_horizons.build_horizon("4h", m, now)
         assert sim["active_sigma_band"] == band
-        assert sim["primary_target_price"] == sim[sigma_key]
+        assert sim["sigma1_up"] <= sim["primary_target_price"] <= sim["sigma3_up"]
         assert sim["projected_high"]["price"] == max(
             candle["high"] for candle in sim["projected_candles"])
         primary, escalation, invalidation = sim["three_line_directive"]
@@ -318,14 +319,127 @@ def test_velocity_selects_primary_sigma_and_decisive_directive(monkeypatch):
         assert "Hard Invalidation & Refresh Anchor:" in invalidation and "$" in invalidation
         first, second = sim["path_sequence"]["first_target"], sim["path_sequence"]["second_target"]
         assert first["t_ms"] <= second["t_ms"]
-        if ratio >= 1.65:
-            assert "Liquidation Cascade — No Bounce" in escalation
-            assert abs(sim["projected_close"]["price"] - sim["primary_target_price"]) <= 0.02
+        assert "Continuous tail expansion" in escalation
+        assert sim["projected_low"]["price"] < sim["projected_close"]["price"]
+        assert sim["projected_close"]["price"] < sim["projected_high"]["price"]
+
+
+def test_velocity_tail_scaling_and_directional_targets_are_smooth(monkeypatch):
+    expansion_at_calm, _, _ = qf_horizons._velocity_tail_scaling(
+        1.0, 0.8, 0.4, 1.0, 0.65)
+    nearby_a, _, _ = qf_horizons._velocity_tail_scaling(
+        1.3, 0.4, 0.4, 1.0, 0.65)
+    nearby_b, _, _ = qf_horizons._velocity_tail_scaling(
+        1.300001, 0.4, 0.4, 1.0, 0.65)
+    assert expansion_at_calm == 1.0
+    assert abs(nearby_b - nearby_a) < 1e-6
+
+    monkeypatch.setattr(
+        qf_horizons, "_garch_sigmas",
+        lambda _df, spec: ([0.01] * spec.projected_steps, {"rv_ann": 0.5}),
+    )
+    monkeypatch.setattr(qf_horizons, "_annualized_rv", lambda *_args: 0.5)
+    market = _market(skew=-30.0)
+    now = 1_700_100_000_000
+    results = {}
+    for side, skew, drift in (("UP", -30.0, 0.8), ("DOWN", 30.0, -0.8)):
+        context = {
+            horizon: {
+                "available": True, "directional_regime": "bullish" if drift > 0 else "bearish",
+                "net_drift": drift,
+                "projected_high": {"price": 200_000.0},
+                "projected_low": {"price": 1.0},
+                "range_68": [1.0, 200_000.0],
+            }
+            for horizon in ("1w", "1M")
+        }
+        cases = []
+        for ratio in (1.0, 1.3, 1.8):
+            monkeypatch.setattr(
+                qf_horizons, "_velocity_metrics",
+                lambda *_args, _ratio=ratio, _side=side: {
+                    "velocity_ratio": _ratio, "velocity_side": _side,
+                    "live_step_velocity": 0.02, "expected_step_sigma": 0.01,
+                    "active_sigma_band": "1σ",
+                },
+            )
+            market.options.iv_skew = skew
+            cases.append(qf_horizons.build_horizon(
+                "4h", market, now, higher_tf_context=context))
+        assert cases[0]["velocity_expansion_factor"] == 1.0
+        assert cases[0]["velocity_expansion_factor"] < \
+            cases[1]["velocity_expansion_factor"] < cases[2]["velocity_expansion_factor"]
+        if side == "UP":
+            tail_distances = [case["projected_high"]["price"] - case["origin"]
+                              for case in cases]
         else:
-            width = sim["projected_high"]["price"] - sim["projected_low"]["price"]
-            bounce = ((sim["projected_high"]["price"] - sim["projected_close"]["price"])
-                      / width)
-            assert 0.15 <= bounce <= 0.30
+            tail_distances = [case["origin"] - case["projected_low"]["price"]
+                              for case in cases]
+        increments = [tail_distances[index + 1] - tail_distances[index]
+                      for index in range(len(tail_distances) - 1)]
+        assert increments[0] > 0 and increments[1] > 0
+        assert max(increments) / min(increments) < 10.0
+        results[side] = cases
+    assert results["UP"][-1]["projected_high"]["price"] > \
+        results["UP"][0]["projected_high"]["price"]
+    assert results["DOWN"][-1]["projected_low"]["price"] < \
+        results["DOWN"][0]["projected_low"]["price"]
+
+
+def test_higher_timeframe_clamp_release_is_gaussian_and_continuous():
+    parent = {
+        "available": True,
+        "projected_high": {"price": 105.0},
+        "projected_low": {"price": 95.0},
+        "range_68": [98.0, 102.0],
+    }
+
+    def child():
+        return {
+            "horizon": "1d", "origin": 100.0,
+            "projected_high": {"price": 110.0, "t_ms": 1},
+            "projected_low": {"price": 90.0, "t_ms": 2},
+            "projected_close": {"price": 100.0, "t_ms": 3},
+            "projected_candles": [
+                {"open": 100.0, "high": 110.0, "low": 90.0, "close": 100.0,
+                 "timestamp_ms": 1, "end_ms": 3}
+            ],
+        }
+
+    inside = child()
+    qf_horizons._apply_htf_clamp_release(inside, parent, 100.0)
+    slight_breach = child()
+    qf_horizons._apply_htf_clamp_release(slight_breach, parent, 94.0)
+    deep_breach = child()
+    qf_horizons._apply_htf_clamp_release(deep_breach, parent, 90.0)
+    assert inside["htf_clamp_weight"] == 1.0
+    assert slight_breach["htf_clamp_weight"] < inside["htf_clamp_weight"]
+    assert deep_breach["htf_clamp_weight"] < slight_breach["htf_clamp_weight"]
+    assert 90.0 < slight_breach["projected_low"]["price"] < 95.0
+    assert deep_breach["projected_low"]["price"] < slight_breach["projected_low"]["price"]
+
+
+def test_live_range_innovation_raises_effective_sigma_immediately():
+    from core.qf_selfaudit import effective_sigma_calibration
+    from core.store import Store
+
+    store = Store(":memory:")
+    market = _market()
+    now = 1_700_100_000_000
+    opened, _ = qf_horizons.window_bounds("4h", now)
+    market.spot.frames["15m"] = pd.DataFrame({
+        "timestamp": [opened - 900_000, opened + 900_000],
+        "high": [110.0, 105.0], "low": [90.0, 95.0],
+        "close": [100.0, 100.0],
+    })
+    market.spot.last = 100.0
+    calm = effective_sigma_calibration(store, "4h", market, opened + HOUR, 100.0)
+    market.spot.frames["15m"].loc[1, ["high", "low"]] = [150.0, 50.0]
+    market.spot.last = 150.0
+    expanded = effective_sigma_calibration(store, "4h", market, opened + HOUR, 100.0)
+    assert expanded["rho_live"] > calm["rho_live"]
+    assert expanded["effective_sigma_mult"] > calm["effective_sigma_mult"]
+    store.close()
 
 
 def test_path_sequence_uses_epoch_order_across_pkt_midnight_and_step_timestamps():
@@ -419,7 +533,7 @@ def test_full_top_down_cascade_inherits_bias_levels_and_flags_only_strong_pullba
         return {
             "velocity_ratio": ratio, "velocity_side": side,
             "live_step_velocity": 0.02, "expected_step_sigma": 0.01,
-            "active_sigma_band": "2σ" if ratio >= 1.15 else "1σ",
+            "active_sigma_band": f"{1.0 + 2.0 * max(0.0, math.tanh(math.log(ratio))):.2f}σ",
             "velocity_expansion_factor": 1.0,
         }
 
@@ -447,7 +561,7 @@ def test_bundle_envelopes_and_daily_velocity_shock_reconcile_calendar_rows(monke
         return {
             "velocity_ratio": ratio, "velocity_side": "DOWN",
             "live_step_velocity": 0.02, "expected_step_sigma": 0.01,
-            "active_sigma_band": "2σ" if ratio >= 1.15 else "1σ",
+            "active_sigma_band": f"{1.0 + 2.0 * max(0.0, math.tanh(math.log(ratio))):.2f}σ",
             "velocity_expansion_factor": 1.0,
         }
 
@@ -470,9 +584,9 @@ def test_bundle_envelopes_and_daily_velocity_shock_reconcile_calendar_rows(monke
                         else parent_invalidation >= child_invalidation)
 
     daily = bundle["1d"]
-    assert daily["active_sigma_band"] == "2σ"
-    assert bundle["1w"]["scenario_b"] == "Scenario B: Accelerated Weekly Breakdown"
-    assert bundle["1M"]["scenario_b"] == "Scenario B: Accelerated Weekly Breakdown"
+    assert daily["active_sigma_band"] == "1.38σ"
+    assert 0.0 < bundle["1w"]["velocity_acceleration_strength"] < 1.0
+    assert 0.0 < bundle["1M"]["velocity_acceleration_strength"] < 1.0
     day_open, _ = qf_horizons.window_bounds("1d", now)
     week_open, _ = qf_horizons.window_bounds("1w", now)
     month_open, _ = qf_horizons.window_bounds("1M", now)
@@ -1078,11 +1192,13 @@ def test_audit_team_rectifies_factor_sigma_and_drift_after_miss(monkeypatch):
     assert state["factor_multipliers"]["Taker Delta"] == 1.1
     assert state["sigma_multiplier"] == 1.08
     assert state["drift_bias_adjustment"] == 0.24
+    assert abs(state["velocity_elasticity"] - 0.675) < 0.001
     audit = store.qf_selfaudits("4h", limit=1)[0]["outcome"]
     expected = (
         "Reduced Momentum weight 1.00x -> 0.90x, "
         "Increased Taker Delta weight 1.00x -> 1.10x, "
-        "widened Sigma 1.00x -> 1.08x, shifted Drift Bias +0.00 -> +0.24")
+        "widened Sigma 1.00x -> 1.08x, shifted Drift Bias +0.00 -> +0.24, "
+        "updated velocity elasticity 0.650x -> 0.675x")
     assert audit["root_cause"] == "volatility_underestimate"
     assert audit["rectification_summary"] == expected
     assert state["rectification_summary"] == expected
@@ -1162,9 +1278,10 @@ def test_horizon_bundle_uses_calibration_and_pkt_projected_closes():
 
     assert set(bundle) == {"4h", "1d", "1w", "1M"}
     for horizon, sim in bundle.items():
-        assert sim["sigma_calibration_multiplier"] == get_calibrated_sigma_multiplier(
+        assert sim["historical_sigma_multiplier"] == get_calibrated_sigma_multiplier(
             store, horizon)["sigma_multiplier"]
-        assert sim["sigma_calibration_multiplier"] == 1.1156
+        assert sim["historical_sigma_multiplier"] == 1.1156
+        assert sim["sigma_calibration_multiplier"] == sim["effective_sigma_mult"]
         assert sim["projected_close"]["price"] == sim["projected_candles"][-1]["close"]
         assert sim["projected_close"]["price"] > sim["projected_low"]["price"]
         assert sim["projected_close"]["price"] < sim["projected_high"]["price"]
@@ -1177,6 +1294,8 @@ def test_horizon_bundle_uses_calibration_and_pkt_projected_closes():
         "scenario_a_hits": 1, "scenario_b_recoveries": 1, "double_failures": 1,
         "rectification_summary": "Reduced Momentum weight 1.00x -> 0.90x",
         "calibration_multiplier": 1.2, "drift_bias_adjustment": 0.025,
+        "velocity_elasticity": 0.75, "velocity_expansion_factor": 1.3,
+        "htf_clamp_weight": 0.42, "effective_sigma_mult": 1.15,
         "latest_verdict": "MISSED", "root_cause": "Close missed by 0.8%.",
         "logbook": [{
             "lesson": "Momentum was wrong",
@@ -1190,6 +1309,10 @@ def test_horizon_bundle_uses_calibration_and_pkt_projected_closes():
     assert "Direction hits" in audit_html and "2/3" in audit_html
     assert "Scenario A Hit %" in audit_html and "Scenario B Recovery %" in audit_html
     assert "Double Failures" in audit_html
+    assert "Velocity elasticity κ" in audit_html and "0.750" in audit_html
+    assert "Velocity tail Eᵥ" in audit_html and "1.300" in audit_html
+    assert "HTF clamp weight" in audit_html and "0.420" in audit_html
+    assert "Effective sigma μ" in audit_html and "1.150" in audit_html
     assert "Mistake diagnosis" in audit_html and "Audit Team rectification" in audit_html
     store.close()
 
