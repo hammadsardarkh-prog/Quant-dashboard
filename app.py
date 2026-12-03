@@ -1531,7 +1531,7 @@ if screen == "qf":
                 else:
                     st.info("The context candle feed is unavailable for this horizon.")
         with _qf_side:
-            panels.render(panels.qf_horizon_overview_html(_qf_sim))
+            panels.render(panels.qf_horizon_overview_html(_qf_sim, now_ms=now_ms))
             panels.render(panels.qf_volatility_regime_html(_qf_sim))
             panels.render(panels.qf_drift_attribution_html(_qf_sim))
             panels.render(panels.qf_plain_outlook_html(_qf_sim))
@@ -1603,8 +1603,9 @@ if screen == "qf":
                 _qf_self = qf_selfaudit.latest(store, now_ms)
             except Exception as _e:  # noqa: BLE001
                 _qf_self, _qf_problem = None, _qf_problem or f"Self-audit unavailable: {_e}"
-            panels.render(panels.qf_monday_html(_qf_week))
-            panels.render(panels.qf_horizon_overview_html(_qf_1d_sim))
+            panels.render(panels.qf_monday_html(
+                _qf_week, _qf_bundle.get("1w"), now_ms=now_ms))
+            panels.render(panels.qf_horizon_overview_html(_qf_1d_sim, now_ms=now_ms))
             panels.render(panels.qf_wire_html(_qf_plan, _qf_audit["status"], live=_qf_live))
             _qf_audit_card = panels.qf_audit_html(_qf_self)
             if _qf_audit_card:
