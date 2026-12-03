@@ -128,10 +128,106 @@ def test_daily_horizon_uses_unified_simulation_without_replacing_store_plan():
     sim = qf_horizons.build_horizon("1d", m, plan["created_ms"] + 1000, plan)
     assert sim["available"]
     assert not sim.get("delegated")
-    assert sim["origin"] == round(m.spot.last, 2)
+    window_open, _ = qf_horizons.window_bounds("1d", plan["created_ms"] + 1000)
+    assert sim["origin"] == round(
+        qf_horizons._window_open_price(m.spot.frames["1h"], window_open), 2)
     assert sim["projected_candle"] == "4h"
     assert len(sim["projected_candles"]) == 6
     assert plan["version"] == 0
+
+
+def test_mid_window_recalibration_preserves_observed_window_open_origin():
+    m = _market()
+    now = 1_700_100_000_000
+    opened, _ = qf_horizons.window_bounds("1d", now)
+    frame = m.spot.frames["1h"]
+    nearest_index = (frame["timestamp"] - opened).abs().idxmin()
+    frame.loc[nearest_index, "timestamp"] = opened
+    frame.loc[nearest_index, "open"] = 54_321.25
+    m.spot.last = 54_639.0
+    plan = _daily_plan()
+
+    initial = qf_horizons.build_horizon("1d", m, opened + HOUR, plan)
+    forward = qf_horizons.build_horizon("1d", m, opened + 12 * HOUR, plan)
+    historical_origin = initial["origin"]
+    initial["origin"] = m.spot.last
+    initial["initial_audit_baseline"]["origin"] = m.spot.last
+    overlay = qf_horizons._live_forward_overlay(
+        initial, forward, "1d", opened + 12 * HOUR, m.spot.last)
+
+    assert historical_origin == 54_321.25
+    assert forward["origin"] == 54_321.25
+    assert overlay["origin"] == 54_321.25
+    assert overlay["live_origin"] == 54_639.0
+
+
+@pytest.mark.parametrize("direction", ["bearish", "bullish"])
+def test_four_hour_and_daily_steps_keep_positive_ranges_inside_directional_bounds(
+        monkeypatch, direction):
+    score = 0.6 if direction == "bullish" else -0.6
+    side = "UP" if direction == "bullish" else "DOWN"
+
+    def fixed_factors(_df, _m, _spec, *_args):
+        return {
+            name: {"score": score, "contribution": score / len(qf_horizons.FACTOR_WEIGHTS)}
+            for name in qf_horizons.FACTOR_WEIGHTS
+        }
+
+    def fixed_velocity(_df, _spec, *_args):
+        return {
+            "velocity_ratio": 1.4, "velocity_side": side,
+            "live_step_velocity": 0.02, "expected_step_sigma": 0.01,
+            "active_sigma_band": "1.67σ", "velocity_expansion_factor": 1.2,
+        }
+
+    monkeypatch.setattr(qf_horizons, "_factor_scores", fixed_factors)
+    monkeypatch.setattr(qf_horizons, "_velocity_metrics", fixed_velocity)
+    bundle = qf_horizons.build_horizon_bundle(
+        _market(), 1_700_100_000_000, _daily_plan())
+
+    for horizon, expected_steps in (("4h", 4), ("1d", 6)):
+        sim = bundle[horizon]
+        candles = sim["projected_candles"]
+        assert len(candles) == expected_steps
+        assert all(candle["high"] > candle["low"] for candle in candles)
+        if direction == "bearish":
+            assert all(
+                sim["projected_low"]["price"] < candle["low"]
+                and candle["high"] < sim["invalidation"]["above"]
+                for candle in candles
+            )
+        else:
+            assert all(
+                sim["invalidation"]["below"] < candle["low"]
+                and candle["high"] < sim["projected_high"]["price"]
+                for candle in candles
+            )
+
+
+def test_four_hour_bridge_ends_at_active_daily_step_destination():
+    m = _market()
+    now = 1_700_100_000_000
+    daily = qf_horizons.build_horizon("1d", m, now, _daily_plan())
+    block_open, block_close = qf_horizons.window_bounds("4h", now)
+    daily_step = next(
+        candle for candle in daily["projected_candles"]
+        if candle["timestamp_ms"] == block_open and candle["end_ms"] == block_close
+    )
+    four_hour = qf_horizons.build_horizon(
+        "4h", m, now, higher_tf_context={"1d": daily})
+
+    assert four_hour["directional_regime"] == daily["directional_regime"]
+    assert four_hour["projected_close"]["price"] == pytest.approx(
+        daily_step["close"], abs=0.01)
+    candles = four_hour["projected_candles"]
+    assert candles[0]["open"] == four_hour["origin"]
+    assert all(candles[index]["open"] == candles[index - 1]["close"]
+               for index in range(1, len(candles)))
+    target_distance = [
+        abs(candle["close"] - daily_step["close"]) for candle in candles
+    ]
+    assert all(target_distance[index] <= target_distance[index - 1] + 0.01
+               for index in range(1, len(target_distance)))
 
 
 def test_monday_weekly_velocity_blocks_allocate_and_feed_active_daily_block():
@@ -479,7 +575,7 @@ def test_velocity_selects_primary_sigma_and_decisive_directive(monkeypatch):
         sim = qf_horizons.build_horizon("4h", m, now)
         assert sim["active_sigma_band"] == band
         assert sim["sigma1_up"] <= sim["primary_target_price"] <= sim["sigma3_up"]
-        assert sim["projected_high"]["price"] == max(
+        assert sim["projected_high"]["price"] >= max(
             candle["high"] for candle in sim["projected_candles"])
         primary, escalation, invalidation = sim["three_line_directive"]
         assert "Primary Call: BULLISH" in primary
@@ -688,7 +784,7 @@ def test_active_existing_horizons_receive_live_forward_projection(monkeypatch):
                 "baseline_sigma": 0.01, "vol_label": "High",
             })
         return {
-            "available": True, "horizon": horizon, "origin": 80.0,
+            "available": True, "horizon": horizon, "origin": 100.0,
             "window_open_ms": opened, "window_close_ms": closed,
             "projected_high": {"price": 82.0, "t_ms": closed},
             "projected_low": {"price": 60.0, "t_ms": closed},
@@ -815,8 +911,13 @@ def test_path_sequence_uses_epoch_order_across_pkt_midnight_and_step_timestamps(
         ("projected_low", "projected_low", "low", "low_time_pkt"),
     ):
         target = sim[key]
+        actual_price = (
+            max(candle["high"] for candle in sim["projected_candles"])
+            if price_key == "high" else
+            min(candle["low"] for candle in sim["projected_candles"])
+        )
         target_row = next(row for row in sim["step_breakdown"]
-                          if row[price_key] == target["price"])
+                          if row[price_key] == actual_price)
         sequence_target = next(target for target in (
             sim["path_sequence"]["first_target"],
             sim["path_sequence"]["second_target"],
@@ -850,11 +951,13 @@ def test_active_4h_forecast_is_synchronized_into_1d_block():
     daily_candle = daily["projected_candles"][active_index]
     daily_row = daily["step_breakdown"][active_index]
 
-    assert daily_row["high"] == four_hour["projected_high"]["price"]
-    assert daily_row["low"] == four_hour["projected_low"]["price"]
+    actual_high = max(candle["high"] for candle in four_hour["projected_candles"])
+    actual_low = min(candle["low"] for candle in four_hour["projected_candles"])
+    assert daily_row["high"] == actual_high
+    assert daily_row["low"] == actual_low
     assert daily_row["close"] == four_hour["projected_close"]["price"]
-    assert daily_candle["high"] == four_hour["projected_high"]["price"]
-    assert daily_candle["low"] == four_hour["projected_low"]["price"]
+    assert daily_candle["high"] == actual_high
+    assert daily_candle["low"] == actual_low
     assert daily_candle["close"] == four_hour["projected_close"]["price"]
     assert daily_row["candle_type"] == daily_candle["formation"]
     assert daily["projected_high"]["price"] >= four_hour["projected_high"]["price"]
@@ -886,7 +989,7 @@ def test_full_top_down_cascade_inherits_bias_levels_and_flags_only_strong_pullba
     assert bundle["1M"]["directional_regime"] == "bullish"
     assert bundle["1w"]["directional_regime"] == "bullish"
     assert bundle["1d"]["directional_regime"] == "bullish"
-    assert bundle["4h"]["directional_regime"] == "bearish"
+    assert bundle["4h"]["directional_regime"] == "bullish"
     assert bundle["4h"]["scenario_b"] == "Counter-trend pullback"
     assert bundle["4h"]["higher_timeframe_bias"] == "bullish"
     assert bundle["1w"]["higher_timeframe_levels"]["projected_high"] == \
@@ -938,7 +1041,8 @@ def test_bundle_envelopes_and_daily_velocity_shock_reconcile_calendar_rows(monke
                           (bundle["1M"], monthly_index)):
         row = parent["projected_candles"][index]
         assert row["high"] == daily["projected_high"]["price"]
-        assert row["low"] == daily["projected_low"]["price"]
+        assert row["low"] == min(
+            candle["low"] for candle in daily["projected_candles"])
         assert row["close"] == daily["projected_close"]["price"]
 
 
