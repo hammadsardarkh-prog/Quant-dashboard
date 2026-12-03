@@ -1470,6 +1470,23 @@ if screen == "qf":
         "The day's plan anchored at 05:00 PKT: direction or range, the one-line directive, the low and high "
         "with their times, the whole-day invalidation. Set your levels and walk away; the bot watches every "
         "minute and lights up Scenario B if the day's structure breaks."))
+    _qf_recalibration_notice = st.session_state.pop("qf_recalibration_notice", None)
+    if _qf_recalibration_notice:
+        st.success(_qf_recalibration_notice)
+    if st.button(
+            "Recalibrate Anchor Once",
+            key="qf_recalibrate_anchor_once",
+            help="Create one replacement version of the active Monday and daily plans, "
+                 "without changing their 05:00 PKT anchors."):
+        _qf_reset = qf_selfaudit.recalibrate_horizon_anchors_once(
+            store, m, now_ms, _qf_daily_context)
+        _qf_reset_names = ", ".join(name.upper() for name in _qf_reset["recalibrated"])
+        st.session_state["qf_recalibration_notice"] = (
+            f"Recalibrated {_qf_reset_names} at their existing 05:00 PKT anchors."
+            if _qf_reset_names else
+            "The active Monday and daily anchors have already been recalibrated once.")
+        st.session_state.get("qf_horizon_bundle_cache", {}).clear()
+        st.rerun()
     _qf_horizon_label = st.segmented_control(
         "Quant Forecast horizon",
         ["4-Hour", "1-Day (24h)", "1-Week", "1-Month"],
