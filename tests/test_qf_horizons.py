@@ -204,6 +204,29 @@ def test_four_hour_and_daily_steps_keep_positive_ranges_inside_directional_bound
             )
 
 
+def test_extreme_directional_affine_compression_keeps_post_rounding_wicks():
+    sim = {
+        "horizon": "1d",
+        "origin": 100.0,
+        "primary_target_side": "DOWN",
+        "projected_low": {"price": 99.0},
+        "invalidation": {"above": 100.03},
+        "projected_candles": [{
+            "open": 100.0, "high": 1_000.0, "low": 99.99, "close": 100.01,
+            "end_ms": HOUR,
+        }],
+    }
+
+    qf_horizons._scale_directional_candles(sim)
+
+    candle = sim["projected_candles"][0]
+    assert candle["high"] > max(candle["open"], candle["close"])
+    assert candle["low"] < min(candle["open"], candle["close"])
+    assert candle["high"] > candle["low"]
+    assert sim["projected_low"]["price"] < candle["low"]
+    assert candle["high"] < sim["invalidation"]["above"]
+
+
 def test_four_hour_bridge_ends_at_active_daily_step_destination():
     m = _market()
     now = 1_700_100_000_000
@@ -816,6 +839,10 @@ def test_active_existing_horizons_receive_live_forward_projection(monkeypatch):
     assert len(daily["projected_candles"]) == len(existing["1d"]["projected_candles"])
     assert all(candle["end_ms"] >= now for candle in daily["projected_candles"][3:])
     assert daily["projected_candles"][3]["low"] < 90.0
+    active_open, active_close = qf_horizons.window_bounds("4h", now)
+    assert any(candle["timestamp_ms"] == active_open
+               and candle["end_ms"] == active_close
+               for candle in daily["projected_candles"])
 
 
 def test_closed_window_grading_uses_immutable_initial_projection_baseline():
@@ -938,30 +965,27 @@ def test_daily_horizon_is_unified_six_step_cascade_and_top_down_aligned():
         assert daily["directional_regime"] == higher
 
 
-def test_active_4h_forecast_is_synchronized_into_1d_block():
+def test_active_4h_bridges_to_1d_block_without_mutating_daily_projection():
     now = 1_700_100_000_000
-    bundle = qf_horizons.build_horizon_bundle(_market(), now, _daily_plan())
-    four_hour = bundle["4h"]
-    daily = bundle["1d"]
+    m = _market()
+    daily = qf_horizons.build_horizon("1d", m, now, _daily_plan())
     block_open, block_close = qf_horizons.window_bounds("4h", now)
-    active_index = next(
-        index for index, candle in enumerate(daily["projected_candles"])
+    daily_candle = next(
+        candle for candle in daily["projected_candles"]
         if candle["timestamp_ms"] == block_open and candle["end_ms"] == block_close
     )
-    daily_candle = daily["projected_candles"][active_index]
-    daily_row = daily["step_breakdown"][active_index]
+    daily_candles_before = qf_horizons.json_safe_copy(daily["projected_candles"])
+    four_hour = qf_horizons.build_horizon(
+        "4h", m, now, higher_tf_context={"1d": daily})
+    bundle = {"1d": daily, "4h": four_hour}
 
-    actual_high = max(candle["high"] for candle in four_hour["projected_candles"])
-    actual_low = min(candle["low"] for candle in four_hour["projected_candles"])
-    assert daily_row["high"] == actual_high
-    assert daily_row["low"] == actual_low
-    assert daily_row["close"] == four_hour["projected_close"]["price"]
-    assert daily_candle["high"] == actual_high
-    assert daily_candle["low"] == actual_low
-    assert daily_candle["close"] == four_hour["projected_close"]["price"]
-    assert daily_row["candle_type"] == daily_candle["formation"]
-    assert daily["projected_high"]["price"] >= four_hour["projected_high"]["price"]
-    assert daily["projected_low"]["price"] <= four_hour["projected_low"]["price"]
+    qf_horizons._reconcile_horizon_bundle(bundle, now)
+
+    assert daily["projected_candles"] == daily_candles_before
+    assert four_hour["projected_candles"][-1]["close"] == pytest.approx(
+        daily_candle["close"], abs=0.01)
+    assert four_hour["projected_close"]["price"] == pytest.approx(
+        daily_candle["close"], abs=0.01)
 
 
 def test_full_top_down_cascade_inherits_bias_levels_and_flags_only_strong_pullbacks(monkeypatch):
@@ -1018,6 +1042,15 @@ def test_bundle_envelopes_and_daily_velocity_shock_reconcile_calendar_rows(monke
         child = bundle[child_name]
         parent = bundle[parent_name]
         lower, upper = parent["range_95"]
+        if child_name == "4h":
+            destination = float(child["projected_close"]["price"])
+            assert lower < destination < upper
+            parent_invalidation = parent.get("invalidation") or {}
+            assert (parent_invalidation.get("below") is None
+                    or destination > parent_invalidation["below"])
+            assert (parent_invalidation.get("above") is None
+                    or destination < parent_invalidation["above"])
+            continue
         assert lower <= child["projected_low"]["price"]
         assert child["projected_high"]["price"] <= upper
         for side in ("below", "above"):
@@ -1498,13 +1531,16 @@ def test_horizon_grade_excludes_precreation_bars_and_uses_daily_monthly_candles(
     daily_times = [i * DAY for i in range(7)]
     daily = frame(daily_times, [900.0, 800.0, 110.0, 120.0, 130.0, 9_999.0, 8_888.0])
     weekly = frame([0, 7 * DAY], [50_000.0, 60_000.0])
-    month_payload = {**payload, "created_ms": 2 * DAY}
+    month_payload = {**payload, "created_ms": 2 * DAY, "exact_target_price": 115.0}
     month = grade_horizon_forecast({"horizon": "1M", "window_open_ms": 0,
                                     "window_close_ms": 5 * DAY, "created_ms": 2 * DAY,
                                     "payload": month_payload}, {"1d": daily, "1w": weekly})
     assert month["high"] == 130.0
     assert month["actual_start_ms"] == 2 * DAY
     assert month["actual_end_ms"] == 5 * DAY
+    assert month["exact_target_price"] == 115.0
+    assert month["exact_target_touch_ms"] is not None
+    assert month["scenario_a_hit"]
 
 
 def test_daily_weekly_closed_forecasts_grade_exact_destination_and_update_kappa():
@@ -1600,6 +1636,23 @@ def test_closed_four_hour_forecast_is_graded_against_exact_destination():
     audit = rectify(None, "4h", payload, outcome, "CLOSED", closed)
     assert audit["tail_velocity_capture"]["exact_level_capture_ratio"] == pytest.approx(1.0)
     assert audit["tail_velocity_capture"]["updated"]
+
+
+def test_volatility_root_cause_uses_continuous_log_range_severity():
+    from core.qf_audit_team import rectify
+
+    audit = rectify(
+        None, "4h",
+        {"projected_high": {"price": 110.0}, "projected_low": {"price": 90.0}},
+        {"actual_high": 111.0, "actual_low": 89.0, "close": 100.0,
+         "actual_direction": "RANGE", "invalidation_held": True},
+        "CLOSED", 1,
+    )
+
+    assert audit["root_cause"] == "volatility_underestimate"
+    assert audit["volatility_range_log_ratio"] == pytest.approx(math.log(1.1), abs=1e-6)
+    assert audit["volatility_range_severity"] == pytest.approx(
+        math.tanh(math.log(1.1)), abs=1e-6)
 
 
 def test_horizon_target_hit_status_is_permanent_after_pullback():

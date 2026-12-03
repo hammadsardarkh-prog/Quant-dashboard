@@ -15,6 +15,18 @@ def _bounded(value: float, lower: float, upper: float) -> float:
     return max(lower, min(upper, float(value)))
 
 
+def _volatility_range_log_ratio(payload: dict, outcome: dict) -> float | None:
+    actual_range = float(outcome.get("actual_high") or outcome.get("high") or 0.0) - float(
+        outcome.get("actual_low") or outcome.get("low") or 0.0)
+    projected_range = float(
+        (payload.get("projected_high") or {}).get("price") or 0.0) - float(
+        (payload.get("projected_low") or {}).get("price") or 0.0)
+    if (not math.isfinite(actual_range) or not math.isfinite(projected_range)
+            or actual_range <= 0.0 or projected_range <= 0.0):
+        return None
+    return math.log(actual_range / projected_range)
+
+
 def _root_cause(payload: dict, outcome: dict, status: str) -> str:
     if "DOUBLE INVALIDATION" in status.upper() or outcome.get("double_invalidated"):
         return "double_invalidation_regime_shock"
@@ -34,17 +46,10 @@ def _root_cause(payload: dict, outcome: dict, status: str) -> str:
             or actual_low <= price < projected_low and actual_close > price
         ):
             return "dealer_wall_rejection_ignored"
-    actual_range = float(outcome.get("actual_high") or outcome.get("high") or 0.0) - float(
-        outcome.get("actual_low") or outcome.get("low") or 0.0)
-    projected_range = float(
-        (payload.get("projected_high") or {}).get("price") or 0.0) - float(
-        (payload.get("projected_low") or {}).get("price") or 0.0)
-    if actual_range > 0 and projected_range > 0:
-        ratio = actual_range / projected_range
-        if ratio >= 1.20:
-            return "volatility_underestimate"
-        if ratio <= 0.80:
-            return "volatility_overestimate"
+    range_log_ratio = _volatility_range_log_ratio(payload, outcome)
+    if range_log_ratio is not None and range_log_ratio != 0.0:
+        return ("volatility_underestimate" if range_log_ratio > 0.0
+                else "volatility_overestimate")
     predicted = str(payload.get("directional_regime") or payload.get("regime")
                     or "neutral").lower()
     realized = str(outcome.get("actual_direction") or "").upper()
@@ -62,6 +67,7 @@ def rectify(store, horizon: str, payload: dict, outcome: dict,
             status: str, now_ms: int) -> dict:
     """Grade stored factor signals against the realized path and persist bounded learning."""
     root_cause = _root_cause(payload, outcome, status)
+    volatility_range_log_ratio = _volatility_range_log_ratio(payload, outcome)
     previous = store.qf_calibration_state(horizon) if store is not None else None
     previous = previous or {}
     multipliers = dict(previous.get("factor_multipliers") or {})
@@ -226,6 +232,12 @@ def rectify(store, horizon: str, payload: dict, outcome: dict,
         "sigma_calibration_multiplier": round(new_sigma, 4),
         "drift_bias_adjustment": round(new_drift, 4),
         "velocity_elasticity": round(new_elasticity, 4),
+        "volatility_range_log_ratio": (
+            round(volatility_range_log_ratio, 6)
+            if volatility_range_log_ratio is not None else None),
+        "volatility_range_severity": (
+            round(math.tanh(volatility_range_log_ratio), 6)
+            if volatility_range_log_ratio is not None else None),
         "velocity_expansion_factor": payload.get("velocity_expansion_factor"),
         "htf_clamp_weight": payload.get("htf_clamp_weight"),
         "effective_sigma_mult": payload.get("effective_sigma_mult"),

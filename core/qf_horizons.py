@@ -1020,6 +1020,9 @@ def _apply_exact_target(sim: dict, now_ms: int,
             and int(candle.get("end_ms") or -1) == block_close
         ), {})
         allocated_level = active_daily_step.get("close")
+        if (daily.get("available") and daily.get("projected_candles")
+                and allocated_level is None):
+            raise ValueError("1d forecast is missing its active 4h destination candle")
         if allocated_level is None:
             allocated_level = block.get("exact_level") or daily.get("exact_target_price")
         if allocated_level is not None:
@@ -1234,7 +1237,7 @@ def _sync_targets_from_candles(sim: dict) -> None:
         horizon, candles, sim.get("volatility_schedule") or {})
 
 
-def _enforce_4h_path(sim: dict) -> None:
+def _enforce_4h_path(sim: dict, daily: dict | None = None) -> None:
     """Keep hourly steps monotone toward the locked destination and inside their envelope."""
     candles = sim.get("projected_candles") or []
     exact_target = sim.get("exact_target_price")
@@ -1242,12 +1245,18 @@ def _enforce_4h_path(sim: dict) -> None:
         return
     origin = float(sim.get("origin") or candles[0].get("open") or exact_target)
     target = float(exact_target)
+    if daily and daily.get("available"):
+        daily_range = daily.get("range_95") or []
+        if len(daily_range) >= 2 and not float(daily_range[0]) < target < float(daily_range[1]):
+            raise ValueError("4h destination is outside the active 1d forecast envelope")
+        daily_invalidation = daily.get("invalidation") or {}
+        if (daily_invalidation.get("below") is not None
+                and target <= float(daily_invalidation["below"])
+                or daily_invalidation.get("above") is not None
+                and target >= float(daily_invalidation["above"])):
+            raise ValueError("4h destination breaches active 1d invalidation")
     side = str(sim.get("primary_target_side") or sim.get("velocity_side") or "").upper()
     path_side = "DOWN" if target < origin else "UP" if target > origin else side
-    if path_side == "DOWN":
-        target = min(target, round(origin - len(candles) * 0.01, 2))
-    elif path_side == "UP":
-        target = max(target, round(origin + len(candles) * 0.01, 2))
     sim["exact_target_price"] = round(target, 2)
     previous_close = origin
     step_variances = [
@@ -1336,6 +1345,8 @@ def _scale_directional_candles(sim: dict) -> None:
         return
 
     origin = float(sim.get("origin") or candles[0].get("open") or 0.0)
+    horizon = str(sim.get("horizon") or "")
+    exact_target = sim.get("exact_target_price") if horizon == "4h" else None
     old_high = dict(sim.get("projected_high") or {})
     old_low = dict(sim.get("projected_low") or {})
     invalidation = dict(sim.get("invalidation") or {})
@@ -1344,13 +1355,26 @@ def _scale_directional_candles(sim: dict) -> None:
     tick = 0.01
 
     if side == "DOWN":
-        lower = min(float(old_low.get("price", source_low)), origin - 2.0 * tick)
-        upper = max(float(invalidation.get("above", source_high)), origin + 2.0 * tick)
+        lower = min(float(old_low.get("price", source_low)), origin - 3.0 * tick)
+        upper = max(float(invalidation.get("above", source_high)), origin + 3.0 * tick)
+        if exact_target is not None:
+            lower = min(lower, float(exact_target) - 3.0 * tick)
+            upper = max(upper, float(exact_target) + 3.0 * tick)
         invalidation["above"] = round(upper, 2)
     else:
-        lower = min(float(invalidation.get("below", source_low)), origin - 2.0 * tick)
-        upper = max(float(old_high.get("price", source_high)), origin + 2.0 * tick)
+        lower = min(
+            float(invalidation.get("below", source_low)), source_low, origin - 3.0 * tick)
+        upper = max(float(old_high.get("price", source_high)), origin + 3.0 * tick)
+        if exact_target is not None:
+            lower = min(lower, float(exact_target) - 3.0 * tick)
+            upper = max(upper, float(exact_target) + 3.0 * tick)
         invalidation["below"] = round(lower, 2)
+
+    lower, upper = round(lower, 2), round(upper, 2)
+    if side == "DOWN":
+        invalidation["above"] = upper
+    else:
+        invalidation["below"] = lower
 
     lower_room = origin - lower - tick
     upper_room = upper - origin - tick
@@ -1379,27 +1403,40 @@ def _scale_directional_candles(sim: dict) -> None:
         if sim.get(key) is not None:
             sim[key] = round(affine(sim[key]), 2)
 
-    for candle in candles:
+    body_lower, body_upper = lower + 2.0 * tick, upper - 2.0 * tick
+    previous_close = None
+    for index, candle in enumerate(candles):
         mapped = {
             key: round(origin + scale * (float(candle[key]) - origin), 2)
             for key in ("open", "high", "low", "close")
         }
-        mapped["high"] = max(mapped["high"], mapped["open"], mapped["close"])
-        mapped["low"] = min(mapped["low"], mapped["open"], mapped["close"])
+        mapped["open"] = round(max(body_lower, min(body_upper, mapped["open"])), 2)
+        if previous_close is not None:
+            mapped["open"] = previous_close
+        mapped["close"] = round(max(body_lower, min(body_upper, mapped["close"])), 2)
+        if exact_target is not None and index == len(candles) - 1:
+            mapped["close"] = round(float(exact_target), 2)
+        body_high = max(mapped["open"], mapped["close"])
+        body_low = min(mapped["open"], mapped["close"])
+        mapped["high"] = round(min(
+            max(mapped["high"], body_high + tick), upper - tick), 2)
+        mapped["low"] = round(max(
+            min(mapped["low"], body_low - tick), lower + tick), 2)
         candle.update(mapped)
         candle["bullish"] = mapped["close"] >= mapped["open"]
         candle["formation"] = _candle_formation(
             mapped["open"], mapped["high"], mapped["low"], mapped["close"])
         candle["projected_close_label"] = f"Close ~${mapped['close']:,.0f}"
+        previous_close = mapped["close"]
 
     _sync_targets_from_candles(sim)
     if side == "DOWN":
         sim["projected_low"] = {
-            **old_low, "price": round(lower, 2),
+            **old_low, "price": lower,
         }
     else:
         sim["projected_high"] = {
-            **old_high, "price": round(upper, 2),
+            **old_high, "price": upper,
         }
     sim["invalidation"] = invalidation
     sim["projected_close"] = {
@@ -1492,58 +1529,13 @@ def _sync_calendar_row(parent: dict, child: dict, row_index: int,
         }
 
 
-def _sync_active_4h_into_daily(bundle: dict[str, dict], now_ms: int) -> None:
-    daily = bundle.get("1d") or {}
-    four_hour = bundle.get("4h") or {}
-    daily_candles = daily.get("projected_candles") or []
-    high = four_hour.get("projected_high") or {}
-    low = four_hour.get("projected_low") or {}
-    close = (four_hour.get("projected_close") or {}).get("price")
-    if (not daily.get("available") or not four_hour.get("available")
-            or not daily_candles or close is None
-            or high.get("price") is None or low.get("price") is None):
-        return
-
-    block_open_ms, block_close_ms = window_bounds("4h", now_ms)
-    active_index = next((
-        index for index, candle in enumerate(daily_candles)
-        if int(candle.get("timestamp_ms") or -1) == block_open_ms
-        and int(candle.get("end_ms") or -1) == block_close_ms
-    ), None)
-    if active_index is None:
-        return
-
-    candle = daily_candles[active_index]
-    candle_open = float(four_hour.get("origin") or candle.get("open") or close)
-    four_hour_candles = four_hour.get("projected_candles") or []
-    candle_high = max(float(item["high"]) for item in four_hour_candles)
-    candle_low = min(float(item["low"]) for item in four_hour_candles)
-    candle_close = float(close)
-    candle.update({
-        "open": round(candle_open, 2),
-        "high": round(candle_high, 2),
-        "low": round(candle_low, 2),
-        "close": round(candle_close, 2),
-        "bullish": candle_close >= candle_open,
-        "formation": _candle_formation(
-            candle_open, candle_high, candle_low, candle_close),
-        "projected_close_label": f"Close ~${candle_close:,.0f}",
-    })
-    _sync_targets_from_candles(daily)
-    if active_index == len(daily_candles) - 1:
-        daily["projected_close"] = {
-            "price": round(candle_close, 2), "t_ms": block_close_ms,
-        }
-
-
 def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int,
                               newly_built: set[str] | None = None) -> None:
     daily = bundle.get("1d") or {}
     weekly = bundle.get("1w") or {}
     monthly = bundle.get("1M") or {}
-    _enforce_4h_path(bundle.get("4h") or {})
+    _enforce_4h_path(bundle.get("4h") or {}, daily)
     if daily.get("available"):
-        _sync_active_4h_into_daily(bundle, now_ms)
         day_open, _ = window_bounds("1d", now_ms)
         week_open, _ = window_bounds("1w", now_ms)
         month_open, _ = window_bounds("1M", now_ms)
@@ -1555,7 +1547,7 @@ def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int,
             0.0, math.tanh(math.log(max(float(daily.get("velocity_ratio") or 0.0), 1e-6))))
         _sync_calendar_row(weekly, daily, int(weekly_index), velocity_shock)
         _sync_calendar_row(monthly, daily, int(monthly_index), velocity_shock)
-    for child_name, parent_name in (("4h", "1d"), ("1d", "1w"), ("1w", "1M")):
+    for child_name, parent_name in (("1d", "1w"), ("1w", "1M")):
         _expand_horizon_envelope(bundle.get(parent_name) or {}, bundle.get(child_name) or {})
     for horizon in ("4h", "1d"):
         sim = bundle.get(horizon) or {}
@@ -1806,6 +1798,11 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
         if horizon == "4h":
             end_ms = opening + (completed_count + index + 1) * HOUR_MS
             start_ms = end_ms - HOUR_MS
+        elif horizon == "1d":
+            slot = original_candles[
+                min(completed_count + index, len(original_candles) - 1)]
+            start_ms = int(slot["timestamp_ms"])
+            end_ms = int(slot.get("end_ms") or (start_ms + HORIZONS["1d"].projected_candle_ms))
         else:
             start_ms = int(now_ms + (closing - now_ms) * index / remaining_count)
             end_ms = int(now_ms + (closing - now_ms) * (index + 1) / remaining_count)
@@ -2061,7 +2058,7 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                 initial, forward, horizon, now_ms, spot)
     for sim in bundle.values():
         if sim.get("available"):
-            _enforce_4h_path(sim)
+            _enforce_4h_path(sim, bundle.get("1d") if sim.get("horizon") == "4h" else None)
             if sim.get("horizon") == "4h":
                 close = float((sim.get("projected_close") or {}).get(
                     "price", sim.get("origin") or 0.0))
@@ -2073,7 +2070,6 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                 _precommit_scenarios(sim)
                 sim["three_line_directive"] = _three_line_directive(sim)
             _sync_reversal_zones(sim)
-    _sync_active_4h_into_daily(bundle, now_ms)
     daily = bundle.get("1d") or {}
     daily_candles = daily.get("projected_candles") or []
     daily_side = str(daily.get("primary_target_side") or "").upper()
@@ -2623,7 +2619,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         result.get("projected_close") or {})
     _apply_htf_clamp_release(result, inherited_payload, origin)
     _apply_exact_target(result, now_ms, higher_tf_context)
-    _enforce_4h_path(result)
+    _enforce_4h_path(result, (higher_tf_context or {}).get("1d") if horizon == "4h" else None)
     if horizon == "1d":
         _scale_directional_candles(result)
     result["initial_audit_baseline"]["projected_high"] = json_safe_copy(
