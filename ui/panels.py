@@ -2726,7 +2726,8 @@ def qf_drift_attribution_html(sim: dict) -> str:
         return card_html("Directional Drift", "<p class='muted'>Simulation unavailable.</p>")
     attribution = sim.get("factor_attribution") or {}
     net = float(attribution.get("net_score", sim.get("net_drift", 0.0)))
-    regime = str(attribution.get("regime") or sim.get("directional_regime") or "neutral").upper()
+    regime = str(sim.get("directional_regime") or attribution.get("regime")
+                 or "neutral").upper()
     tone = "up" if regime == "BULLISH" else "down" if regime == "BEARISH" else "neutral"
     factors = attribution.get("factors") or {}
     rows = ""
