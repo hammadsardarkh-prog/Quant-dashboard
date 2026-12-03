@@ -209,15 +209,18 @@ def self_audit(row: dict, persist: bool = True, memory_path: Path | None = None,
 def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     """Grade one closed 4h/1d/1w/1M horizon forecast against actual spot candles."""
     payload = row.get("payload") or {}
+    audit_baseline = payload.get("initial_audit_baseline") or {}
     horizon = str(row.get("horizon") or payload.get("horizon") or "")
     tf = {"4h": "1h", "1d": "4h", "1w": "1d", "1M": "1d"}[horizon]
     df = frames.get(tf)
     if df is None or df.empty:
         return None
-    window_open = int(row.get("window_open_ms") or payload.get("window_open_ms") or 0)
+    window_open = int(row.get("window_open_ms") or audit_baseline.get(
+        "window_open_ms") or payload.get("window_open_ms") or 0)
     created = int(row.get("created_ms") or payload.get("created_ms") or window_open)
     start = max(window_open, created)
-    close = int(row.get("window_close_ms") or payload.get("window_close_ms") or 0)
+    close = int(row.get("window_close_ms") or audit_baseline.get(
+        "window_close_ms") or payload.get("window_close_ms") or 0)
     if not start or not close:
         return None
     bar_ms = {"1h": 3_600_000, "4h": 14_400_000,
@@ -229,12 +232,13 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     hi = float(actual["high"].astype(float).max())
     lo = float(actual["low"].astype(float).min())
     end = float(actual["close"].astype(float).iloc[-1])
-    origin = float(payload.get("origin") or actual["close"].astype(float).iloc[0])
-    high_level = payload.get("projected_high") or {}
-    low_level = payload.get("projected_low") or {}
+    origin = float(audit_baseline.get("origin") or payload.get("origin")
+                   or actual["close"].astype(float).iloc[0])
+    high_level = audit_baseline.get("projected_high") or payload.get("projected_high") or {}
+    low_level = audit_baseline.get("projected_low") or payload.get("projected_low") or {}
     projected_hi = float(high_level.get("price", origin) if isinstance(high_level, dict) else high_level)
     projected_lo = float(low_level.get("price", origin) if isinstance(low_level, dict) else low_level)
-    close_level = payload.get("projected_close")
+    close_level = audit_baseline.get("projected_close") or payload.get("projected_close")
     projected_close = (float(close_level.get("price")) if isinstance(close_level, dict)
                        and close_level.get("price") is not None
                        else float(close_level) if close_level is not None else None)
@@ -525,15 +529,38 @@ def effective_sigma_calibration(store, horizon: str, market, now_ms: int,
             low = min(low, float(price)) if price is not None else low
             realized_range = max(high - low, 0.0)
     rho_live = realized_range / expected_elapsed
+    drift_bias = float(history["drift_bias_adjustment"])
+    spot = float(getattr(getattr(market, "spot", None), "last", 0.0) or 0.0)
+    window_origin = spot
+    if frame is not None and not frame.empty:
+        timestamps = frame["timestamp"].astype("int64")
+        first_candle = frame.loc[timestamps >= window_open]
+        if not first_candle.empty:
+            row = first_candle.iloc[0]
+            window_origin = float(row.get("open") or row.get("close") or spot)
+    follow_through_z = (
+        math.copysign(1.0, drift_bias)
+        * math.log(max(spot, 1e-6) / max(window_origin, 1e-6))
+        / max(float(expected_range) / max(2.0 * window_origin, 1e-6), 1e-6)
+        if drift_bias and spot > 0.0 and window_origin > 0.0 else 0.0
+    )
+    follow_through_discount = math.exp(
+        -0.5 * max(0.0, follow_through_z) ** 2)
+    effective_history = 1.0 + (
+        history["sigma_multiplier"] - 1.0) * follow_through_discount
+    effective_drift_bias = drift_bias * follow_through_discount
     effective = max(
         0.65,
-        min(2.25, history["sigma_multiplier"]
+        min(2.25, effective_history
             * math.exp(0.35 * math.log(max(1.0, rho_live)))),
     )
     return {
         "sigma_multiplier": history["sigma_multiplier"],
+        "effective_drift_bias_adjustment": effective_drift_bias,
         "effective_sigma_mult": effective,
         "rho_live": rho_live,
+        "z_follow_through": follow_through_z,
+        "follow_through_discount": follow_through_discount,
         "realized_range_so_far": realized_range,
         "expected_range_elapsed": expected_elapsed,
         "velocity_elasticity": history["velocity_elasticity"],
