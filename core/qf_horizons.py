@@ -698,12 +698,14 @@ def _finalize_projected_close(sim: dict, mean_revert_range: bool = True) -> dict
     candle_open = float(last.get("open") or close)
     candle_high = max(float(last.get("high") or close), candle_open, close)
     candle_low = min(float(last.get("low") or close), candle_open, close)
+    candle_open, candle_high, candle_low, close, formation = _realistic_ohlc(
+        candle_open, close, candle_high, candle_low)
     last.update({
         "close": close,
         "high": candle_high,
         "low": candle_low,
         "bullish": close >= candle_open,
-        "formation": _candle_formation(candle_open, candle_high, candle_low, close),
+        "formation": formation,
         "projected_close_label": f"Close ~${close:,.0f}",
     })
     close_ms = int(last.get("timestamp_ms") or 0)
@@ -1196,8 +1198,6 @@ def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int,
             if str(sim.get("horizon") or "") in (newly_built or set()):
                 _precommit_scenarios(sim)
             sim["three_line_directive"] = _three_line_directive(sim)
-
-
 def _realistic_ohlc(open_price: float, close_price: float, high: float, low: float
                     ) -> tuple[float, float, float, float, str]:
     open_r, close_r = round(open_price, 2), round(close_price, 2)
@@ -1255,18 +1255,58 @@ def _step_breakdown(horizon: str, candles: list[dict], schedule: dict) -> list[d
             int(candle.get("timestamp_ms") or 0)
             + (HORIZONS[horizon].projected_candle_ms if horizon == "1d" else 0)))
         target_time = _pkt_time(end_ms, horizon in ("1w", "1M")) if end_ms else None
+        step_sigma = max(float(candle.get("step_sigma") or 0.0), 1e-9)
+        baseline_sigma = max(float(candle.get("baseline_sigma") or step_sigma), 1e-9)
+        sigma_ratio = step_sigma / baseline_sigma
+        tier_score = 1.5 + 1.5 * math.tanh(math.log(max(sigma_ratio, 1e-6)))
         row = {"step": step,
                "high": candle.get("high"), "low": candle.get("low"),
                "close": candle.get("close"), "direction": direction,
                "candle_type": candle.get("formation") or direction,
                "time_pkt": candle.get("time_pkt"),
                "high_time_pkt": target_time, "low_time_pkt": target_time,
-               "volatility": candle.get("vol_label") or "Moderate"}
+               "volatility": candle.get("vol_label") or "Moderate",
+               "volatility_tier": tier_score,
+               "step_sigma_ratio": sigma_ratio}
         if index < len(scheduled):
             row["volatility"] = scheduled[index].get("label", row["volatility"])
             row["reason"] = scheduled[index].get("reason", "")
         rows.append(row)
     return rows
+
+
+def _apply_momentum_persistence(candles: list[dict], velocity_side: str,
+                                velocity_score: float,
+                                align_score: float) -> float:
+    """Carry prior directional candle displacement smoothly into each following step."""
+    phi = math.tanh(float(velocity_score) * float(align_score))
+    direction = 1.0 if str(velocity_side).upper() == "UP" else -1.0
+    for index in range(1, len(candles)):
+        previous = candles[index - 1]
+        current = candles[index]
+        prior_displacement = float(previous.get("close") or 0.0) - float(
+            previous.get("open") or 0.0)
+        persistence_move = direction * phi * abs(prior_displacement)
+        old_open = float(current.get("open") or 0.0)
+        old_close = float(current.get("close") or 0.0)
+        new_open = float(previous.get("close") or old_open)
+        new_close = new_open + (old_close - old_open) + persistence_move
+        open_shift = new_open - old_open
+        new_high = max(
+            float(current.get("high") or new_open) + open_shift + persistence_move,
+            new_open, new_close)
+        new_low = min(
+            float(current.get("low") or new_open) + open_shift + persistence_move,
+            new_open, new_close)
+        open_r, high_r, low_r, close_r, formation = _realistic_ohlc(
+            new_open, new_close, new_high, new_low)
+        current.update({
+            "open": open_r, "high": high_r, "low": low_r, "close": close_r,
+            "bullish": close_r >= open_r,
+            "formation": formation,
+            "projected_close_label": f"Close ~${close_r:,.0f}",
+        })
+    return phi
 
 
 def _higher_tf_alignment(horizon: str, net_score: float,
@@ -1300,6 +1340,171 @@ def _higher_tf_alignment(horizon: str, net_score: float,
     if aligned:
         return "Aligned with " + " & ".join(labels), 1.15
     return "Higher-timeframe context: " + " & ".join(labels), 1.0
+
+
+def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
+                          now_ms: int, spot: float) -> dict:
+    """Overlay a live remaining-window projection without changing the saved anchor."""
+    opening, closing = window_bounds(horizon, now_ms)
+    window_duration = max(closing - opening, 1)
+    remaining_fraction = max(0.0, min(
+        1.0, (closing - int(now_ms)) / window_duration))
+    original = json_safe_copy(initial)
+    baseline = original.get("initial_audit_baseline") or {
+        "origin": original.get("origin"),
+        "window_open_ms": original.get("window_open_ms", opening),
+        "window_close_ms": original.get("window_close_ms", closing),
+        "projected_high": json_safe_copy(original.get("projected_high") or {}),
+        "projected_low": json_safe_copy(original.get("projected_low") or {}),
+        "projected_close": json_safe_copy(original.get("projected_close") or {}),
+    }
+    original["initial_audit_baseline"] = baseline
+
+    original_candles = original.get("projected_candles") or []
+    completed = [
+        candle for candle in original_candles
+        if int(candle.get("end_ms") or candle.get("timestamp_ms") or 0) <= now_ms
+    ]
+    forward_candles = forward.get("projected_candles") or []
+    remaining_count = max(1, len(original_candles) - len(completed))
+    completed_count = len(completed)
+    forward_origin = float(forward.get("origin") or spot)
+    distance_scale = math.sqrt(remaining_fraction)
+
+    def transform(value: float) -> float:
+        return spot + (float(value) - forward_origin) * distance_scale
+
+    tail = []
+    for index in range(remaining_count):
+        source = forward_candles[min(index, len(forward_candles) - 1)] if forward_candles else {}
+        start_ms = int(now_ms + (closing - now_ms) * index / remaining_count)
+        end_ms = int(now_ms + (closing - now_ms) * (index + 1) / remaining_count)
+        open_price = transform(source.get("open", forward_origin))
+        close_price = transform(source.get("close", forward_origin))
+        high_price = max(transform(source.get("high", forward_origin)), open_price, close_price)
+        low_price = min(transform(source.get("low", forward_origin)), open_price, close_price)
+        source_sigma = float(source.get("step_sigma") or 0.0)
+        source_baseline_sigma = float(source.get("baseline_sigma") or source_sigma)
+        tail.append({
+            **json_safe_copy(source),
+            "timestamp_ms": start_ms if horizon == "1d" else end_ms,
+            "end_ms": end_ms,
+            "open": round(open_price, 2),
+            "high": round(high_price, 2),
+            "low": round(low_price, 2),
+            "close": round(close_price, 2),
+            "step_sigma": source_sigma * distance_scale,
+            "baseline_sigma": source_baseline_sigma * distance_scale,
+            "bullish": close_price >= open_price,
+            "time_pkt": _pkt_time(start_ms if horizon == "1d" else end_ms,
+                                  horizon in ("1w", "1M")),
+        })
+
+    candles = completed + tail
+    original_high = float(
+        (baseline.get("projected_high") or {}).get("price")
+        or (original.get("projected_high") or {}).get("price") or spot)
+    original_low = float(
+        (baseline.get("projected_low") or {}).get("price")
+        or (original.get("projected_low") or {}).get("price") or spot)
+    projected_high = max(
+        [spot, original_high, *[float(candle["high"]) for candle in candles]])
+    projected_low = min(
+        [spot, original_low, *[float(candle["low"]) for candle in candles]])
+    high_candle = max(candles, key=lambda candle: float(candle["high"]))
+    low_candle = min(candles, key=lambda candle: float(candle["low"]))
+    original_high_time = int(
+        (baseline.get("projected_high") or {}).get("t_ms")
+        or (original.get("projected_high") or {}).get("t_ms") or closing)
+    original_low_time = int(
+        (baseline.get("projected_low") or {}).get("t_ms")
+        or (original.get("projected_low") or {}).get("t_ms") or closing)
+    high_time = (original_high_time if original_high >=
+                 max(float(candle["high"]) for candle in candles)
+                 else int(high_candle.get("end_ms") or closing))
+    low_time = (original_low_time if original_low <=
+                min(float(candle["low"]) for candle in candles)
+                else int(low_candle.get("end_ms") or closing))
+    forward_close = float(
+        (forward.get("projected_close") or {}).get("price") or spot)
+    projected_close = spot + remaining_fraction * (forward_close - spot)
+    projected_close = min(max(projected_close, projected_low), projected_high)
+    for key in ("trajectory", "band68_low", "band68_high", "band95_low",
+                "band95_high", "band997_low", "band997_high"):
+        initial_values = list(original.get(key) or [])
+        forward_values = list(forward.get(key) or [])
+        if not initial_values or not forward_values:
+            continue
+        for index in range(completed_count, len(initial_values)):
+            forward_index = min(index - completed_count, len(forward_values) - 1)
+            initial_values[index] = round(transform(forward_values[forward_index]), 2)
+        original[key] = initial_values
+    for key in ("timestamps", "step_timestamps"):
+        initial_times = list(original.get(key) or [])
+        if initial_times:
+            future_times = [int(candle.get("end_ms") or closing) for candle in tail]
+            original[key] = initial_times[:completed_count] + future_times
+    for key in ("range_68", "range_95", "range997"):
+        initial_range = list(original.get(key) or [])
+        forward_range = list(forward.get(key) or [])
+        if len(initial_range) < 2 or len(forward_range) < 2:
+            continue
+        live_range = [transform(forward_range[0]), transform(forward_range[1])]
+        original[key] = [
+            round(min(float(initial_range[0]), *live_range, projected_low), 2),
+            round(max(float(initial_range[1]), *live_range, projected_high), 2),
+        ]
+
+    original.update({
+        "live_origin": round(spot, 2),
+        "live_forward_projection": True,
+        "remaining_time_fraction": remaining_fraction,
+        "projected_candles": candles,
+        "projected_high": {
+            **(original.get("projected_high") or {}),
+            "price": round(projected_high, 2),
+            "t_ms": high_time,
+        },
+        "projected_low": {
+            **(original.get("projected_low") or {}),
+            "price": round(projected_low, 2),
+            "t_ms": low_time,
+        },
+        "projected_close": {
+            **(original.get("projected_close") or {}),
+            "price": round(projected_close, 2),
+            "t_ms": closing,
+        },
+    })
+    for key in ("velocity_ratio", "velocity_side", "velocity_expansion_factor",
+                "velocity_elasticity", "align_score", "effective_sigma_mult",
+                "rho_live", "htf_clamp_weight", "sigma_per_bar", "step_sigmas",
+                "step_timestamps", "volatility_schedule", "step_breakdown",
+                "active_sigma_band", "primary_target_side", "primary_target_price",
+                "net_drift", "directional_regime", "higher_timeframe_bias",
+                "higher_tf_alignment", "momentum_persistence",
+                "follow_through_discount", "z_follow_through",
+                "drift_bias_adjustment", "sigma_calibration_multiplier"):
+        if key in forward:
+            original[key] = json_safe_copy(forward[key])
+    original["range_68"] = list(original.get("range_68") or [projected_low, projected_high])
+    original["range_95"] = list(original.get("range_95") or [projected_low, projected_high])
+    original["range997"] = list(original.get("range997") or [projected_low, projected_high])
+    original["sigma1_dn"], original["sigma1_up"] = original["range_68"]
+    original["sigma2_dn"], original["sigma2_up"] = original["range_95"]
+    original["sigma3_dn"], original["sigma3_up"] = original["range997"]
+    original["primary_target_price"] = round(
+        projected_high if str(original.get("primary_target_side") or "").upper() == "UP"
+        else projected_low, 2)
+    original["step_breakdown"] = _step_breakdown(
+        horizon, candles, original.get("volatility_schedule") or {})
+    original["path_sequence"] = _path_sequence(
+        original["projected_high"], original["projected_low"], projected_close,
+        horizon, original.get("primary_target_side") or original.get("velocity_side"))
+    original["primary_target"] = dict(original["path_sequence"]["first_target"])
+    original["secondary_target"] = dict(original["path_sequence"]["second_target"])
+    original["three_line_directive"] = _three_line_directive(original)
+    return original
 
 
 def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
@@ -1391,6 +1596,27 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
             sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
         sim["three_line_directive"] = _three_line_directive(sim)
     _reconcile_horizon_bundle(bundle, now_ms, newly_built)
+    for horizon in ("1M", "1w", "1d", "4h"):
+        initial = (existing_horizons or {}).get(horizon)
+        if not initial or not initial.get("available"):
+            continue
+        _, window_end = window_bounds(horizon, now_ms)
+        if int(now_ms) >= window_end:
+            continue
+        context = {
+            key: bundle[key]
+            for key in {"1M": (), "1w": ("1M",), "1d": ("1w", "1M"),
+                        "4h": ("1d", "1w", "1M")}[horizon]
+            if key in bundle
+        }
+        forward = build_horizon(
+            horizon, m, now_ms, daily_plan=daily_plan,
+            higher_tf_context=context, store=store)
+        if forward.get("available"):
+            spot = float(getattr(getattr(m, "spot", None), "last", None)
+                         or forward.get("origin") or 0.0)
+            bundle[horizon] = _live_forward_overlay(
+                initial, forward, horizon, now_ms, spot)
     return bundle
 
 
@@ -1434,6 +1660,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     gamma_scale = 0.88 if gamma.get("available") and gamma.get("regime") == "positive" else \
                   1.12 if gamma.get("available") and gamma.get("regime") == "negative" else 1.0
     sigmas = [s * gamma_scale for s in sigmas]
+    baseline_sigmas = list(sigmas)
     base_terminal_sigma = math.sqrt(sum(s * s for s in sigmas))
     expected_projected_range = spot * (
         math.exp(min(base_terminal_sigma, 20.0))
@@ -1442,6 +1669,8 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         store, horizon, m, now_ms, expected_projected_range)
     calibration_multiplier = float(live_calibration["effective_sigma_mult"])
     velocity_elasticity = float(live_calibration["velocity_elasticity"])
+    drift_bias_adjustment = float(
+        live_calibration["effective_drift_bias_adjustment"])
     sigmas = [s * calibration_multiplier for s in sigmas]
 
     skew_tail = _clip((iv_skew or 0.0) / 40.0, -0.25, 0.25)
@@ -1619,6 +1848,8 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             "high": high_r,
             "low": low_r,
             "close": close_r,
+            "step_sigma": float(sigmas[k]),
+            "baseline_sigma": float(baseline_sigmas[k]),
             "bullish": bool(close_r >= open_r),
             "vol_label": vol_tier,
             "formation": candle_formation,
@@ -1628,6 +1859,11 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             "is_pivot_window": bool(is_pivot),
         })
         candle_open = close_r
+
+    velocity_score = abs(math.tanh(math.log(
+        max(float(velocity["velocity_ratio"]), 1e-6))))
+    momentum_persistence = _apply_momentum_persistence(
+        projected_candles, velocity["velocity_side"], velocity_score, align_score)
 
     if regime == "bullish":
         invalidation = {"below": round(float(np.percentile(running_low, 10.0)), 2)}
@@ -1755,6 +1991,13 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         "base_candle": spec.base_candle,
         "projected_candle": "1h" if horizon == "4h" else "4h" if horizon == "1d" else "1d" if horizon == "1w" else "1w",
         "created_ms": int(now_ms),
+        "initial_audit_baseline": {
+            "origin": round(spot, 2),
+            "window_open_ms": window_open_ms,
+            "window_close_ms": window_close_ms,
+            "projected_high": {"price": round(projected_high, 2), "t_ms": hi_t},
+            "projected_low": {"price": round(projected_low, 2), "t_ms": lo_t},
+        },
         "window_open_ms": window_open_ms,
         "window_close_ms": window_close_ms,
         "origin": round(spot, 2),
@@ -1783,6 +2026,12 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             float(live_calibration["realized_range_so_far"]), 6),
         "expected_range_elapsed": round(
             float(live_calibration["expected_range_elapsed"]), 6),
+        "z_follow_through": float(live_calibration["z_follow_through"]),
+        "follow_through_discount": float(
+            live_calibration["follow_through_discount"]),
+        "expected_step_sigma": float(velocity["expected_step_sigma"]),
+        "momentum_persistence": momentum_persistence,
+        "baseline_sigma_per_bar": [round(s, 8) for s in baseline_sigmas],
         "projected_candle_ms": spec.projected_candle_ms,
         "velocity_elasticity": velocity_elasticity,
         "velocity_expansion_factor": velocity_expansion_factor,
@@ -1841,6 +2090,8 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         "touch_probabilities": {lv["label"]: lv["p_touch"] for lv in levels},
     }
     _finalize_projected_close(result)
+    result["initial_audit_baseline"]["projected_close"] = json_safe_copy(
+        result.get("projected_close") or {})
     _apply_htf_clamp_release(result, inherited_payload, spot)
     final_close = float(result["projected_close"]["price"])
     result["path_sequence"] = _path_sequence(

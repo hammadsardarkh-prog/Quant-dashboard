@@ -442,6 +442,175 @@ def test_live_range_innovation_raises_effective_sigma_immediately():
     store.close()
 
 
+def test_live_follow_through_discounts_prior_directional_bias_penalty():
+    from core.qf_selfaudit import effective_sigma_calibration
+    from core.store import Store
+
+    store = Store(":memory:")
+    store.put_qf_calibration_state("4h", {}, 0.85, -0.2, 1, "prior-window bias")
+    market = _market()
+    now = 1_700_100_000_000
+    opened, _ = qf_horizons.window_bounds("4h", now)
+    market.spot.frames["15m"] = pd.DataFrame({
+        "timestamp": [opened, opened + HOUR],
+        "open": [100.0, 90.0], "high": [101.0, 91.0],
+        "low": [89.0, 79.0], "close": [90.0, 80.0],
+    })
+    market.spot.last = 80.0
+    calibration = effective_sigma_calibration(
+        store, "4h", market, opened + HOUR, expected_range=20.0)
+    assert calibration["z_follow_through"] > 0.0
+    assert calibration["follow_through_discount"] < 1.0
+    assert -0.2 < calibration["effective_drift_bias_adjustment"] < 0.0
+    assert calibration["effective_sigma_mult"] > 0.85
+    store.close()
+
+
+def test_active_existing_horizons_receive_live_forward_projection(monkeypatch):
+    now = 1_700_100_000_000
+    market = _market()
+    market.spot.last = 80.0
+    existing = {}
+    for horizon, spec in qf_horizons.HORIZONS.items():
+        opened, closed = qf_horizons.window_bounds(horizon, now)
+        candles = []
+        for index in range(spec.projected_steps):
+            start = opened + index * spec.projected_candle_ms
+            end = min(start + spec.projected_candle_ms, closed)
+            candles.append({
+                "timestamp_ms": start, "end_ms": end, "open": 100.0,
+                "high": 110.0, "low": 90.0, "close": 100.0,
+                "step_sigma": 0.01, "baseline_sigma": 0.01,
+            })
+        existing[horizon] = {
+            "available": True, "horizon": horizon, "origin": 100.0,
+            "window_open_ms": opened, "window_close_ms": closed,
+            "projected_high": {"price": 110.0, "t_ms": closed},
+            "projected_low": {"price": 90.0, "t_ms": closed},
+            "projected_close": {"price": 100.0, "t_ms": closed},
+            "projected_candles": candles, "projected_candle_ms": spec.projected_candle_ms,
+            "range_68": [90.0, 110.0], "range_95": [80.0, 120.0],
+            "invalidation": {"below": 70.0, "above": 130.0},
+            "velocity_ratio": 1.0, "velocity_side": "DOWN",
+            "velocity_expansion_factor": 1.0, "velocity_elasticity": 0.65,
+            "active_sigma_band": "1σ", "primary_target_side": "DOWN",
+            "primary_target_price": 90.0, "net_drift": -0.5,
+            "directional_regime": "bearish", "higher_timeframe_bias": "bearish",
+            "higher_tf_drift_scale": 1.0, "sigma1_dn": 90.0, "sigma1_up": 110.0,
+            "sigma2_dn": 80.0, "sigma2_up": 120.0, "sigma3_dn": 70.0,
+            "sigma3_up": 130.0,
+        }
+
+    def fake_forward(horizon, _market, stamp, **_kwargs):
+        opened, closed = qf_horizons.window_bounds(horizon, stamp)
+        spec = qf_horizons.HORIZONS[horizon]
+        candles = []
+        for index in range(spec.projected_steps):
+            start = opened + index * spec.projected_candle_ms
+            end = min(start + spec.projected_candle_ms, closed)
+            candles.append({
+                "timestamp_ms": start, "end_ms": end, "open": 80.0 - index,
+                "high": 82.0 - index, "low": 78.0 - index,
+                "close": 79.0 - index, "step_sigma": 0.02,
+                "baseline_sigma": 0.01, "vol_label": "High",
+            })
+        return {
+            "available": True, "horizon": horizon, "origin": 80.0,
+            "window_open_ms": opened, "window_close_ms": closed,
+            "projected_high": {"price": 82.0, "t_ms": closed},
+            "projected_low": {"price": 60.0, "t_ms": closed},
+            "projected_close": {"price": 65.0, "t_ms": closed},
+            "projected_candles": candles, "velocity_ratio": 1.8,
+            "velocity_side": "DOWN", "velocity_expansion_factor": 1.2,
+            "velocity_elasticity": 0.65, "align_score": 0.8,
+            "effective_sigma_mult": 1.2, "rho_live": 2.0,
+            "htf_clamp_weight": 0.5, "active_sigma_band": "2σ",
+            "primary_target_side": "DOWN", "primary_target_price": 60.0,
+            "net_drift": -0.8, "directional_regime": "bearish",
+            "higher_timeframe_bias": "bearish", "higher_tf_alignment": "aligned",
+            "volatility_schedule": {"schedule": []},
+        }
+
+    monkeypatch.setattr(qf_horizons, "build_horizon", fake_forward)
+    monkeypatch.setattr(qf_horizons, "_reconcile_horizon_bundle", lambda *_args, **_kwargs: None)
+    daily_open, _ = qf_horizons.window_bounds("1d", now)
+    now = daily_open + 12 * HOUR
+    bundle = qf_horizons.build_horizon_bundle(
+        market, now, existing_horizons=existing)
+    daily = bundle["1d"]
+
+    assert daily["origin"] == 100.0
+    assert daily["initial_audit_baseline"]["origin"] == 100.0
+    assert daily["live_origin"] == 80.0
+    assert daily["projected_low"]["price"] < 90.0
+    assert daily["remaining_time_fraction"] == 0.5
+    assert len(daily["projected_candles"]) == len(existing["1d"]["projected_candles"])
+    assert all(candle["end_ms"] >= now for candle in daily["projected_candles"][3:])
+    assert daily["projected_candles"][3]["low"] < 90.0
+
+
+def test_closed_window_grading_uses_immutable_initial_projection_baseline():
+    from core.qf_selfaudit import grade_horizon_forecast
+
+    opened, closed = qf_horizons.window_bounds("4h", 1_700_100_000_000)
+    payload = {
+        "horizon": "4h", "origin": 120.0,
+        "window_open_ms": opened, "window_close_ms": closed,
+        "initial_audit_baseline": {
+            "origin": 100.0,
+            "window_open_ms": opened,
+            "window_close_ms": closed,
+            "projected_high": {"price": 110.0},
+            "projected_low": {"price": 90.0},
+            "projected_close": {"price": 100.0},
+        },
+        "projected_high": {"price": 130.0},
+        "projected_low": {"price": 70.0},
+        "projected_close": {"price": 120.0},
+        "directional_regime": "bullish", "range_68": [90.0, 110.0],
+        "invalidation": {}, "path_sequence": {},
+        "volatility_tier": "Moderate",
+    }
+    frame = pd.DataFrame({
+        "timestamp": [opened + index * HOUR for index in range(4)],
+        "high": [105.0, 106.0, 107.0, 108.0],
+        "low": [95.0, 96.0, 97.0, 98.0],
+        "close": [101.0, 102.0, 103.0, 104.0],
+    })
+    outcome = grade_horizon_forecast(
+        {"horizon": "4h", "window_open_ms": opened,
+         "window_close_ms": closed, "created_ms": opened, "payload": payload},
+        {"1h": frame})
+    assert outcome["projected_high"] == 110.0
+    assert outcome["projected_low"] == 90.0
+
+
+def test_momentum_persistence_carries_directional_displacement_between_steps():
+    candles = [
+        {"open": 100.0, "high": 111.0, "low": 99.0, "close": 110.0},
+        {"open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0},
+        {"open": 100.0, "high": 102.0, "low": 99.0, "close": 101.0},
+    ]
+    phi = qf_horizons._apply_momentum_persistence(candles, "UP", 0.9, 1.0)
+    assert phi == math.tanh(0.9)
+    assert candles[1]["open"] == candles[0]["close"]
+    assert candles[2]["open"] == candles[1]["close"]
+    assert candles[0]["close"] < candles[1]["close"] < candles[2]["close"]
+    assert candles[2]["close"] > 100.0
+
+
+def test_step_volatility_tier_score_tracks_step_to_baseline_sigma_ratio():
+    candles = [
+        {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5,
+         "step_sigma": sigma, "baseline_sigma": 0.01}
+        for sigma in (0.01, 0.02, 0.04)
+    ]
+    rows = qf_horizons._step_breakdown("1d", candles, {})
+    assert rows[0]["volatility_tier"] < rows[1]["volatility_tier"] < \
+        rows[2]["volatility_tier"]
+    assert rows[0]["step_sigma_ratio"] == 1.0
+
+
 def test_path_sequence_uses_epoch_order_across_pkt_midnight_and_step_timestamps():
     from datetime import datetime, timezone
 
