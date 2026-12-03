@@ -7,6 +7,8 @@ FACTOR_ALPHA = 0.20
 FACTOR_MIN, FACTOR_MAX = 0.50, 1.50
 SIGMA_MIN, SIGMA_MAX = 0.85, 1.35
 DRIFT_MIN, DRIFT_MAX = -0.25, 0.25
+VELOCITY_ELASTICITY_MIN, VELOCITY_ELASTICITY_MAX = 0.25, 1.25
+VELOCITY_ELASTICITY_ALPHA = 0.20
 
 
 def _bounded(value: float, lower: float, upper: float) -> float:
@@ -117,6 +119,64 @@ def rectify(store, horizon: str, payload: dict, outcome: dict,
     new_drift = _bounded(
         old_drift + FACTOR_ALPHA * (drift_target - old_drift), DRIFT_MIN, DRIFT_MAX)
 
+    try:
+        old_elasticity = float(previous.get("velocity_elasticity", 0.65))
+    except (TypeError, ValueError):
+        old_elasticity = 0.65
+    old_elasticity = _bounded(
+        old_elasticity, VELOCITY_ELASTICITY_MIN, VELOCITY_ELASTICITY_MAX)
+    origin = float(payload.get("origin") or 0.0)
+    actual_high = float(outcome.get("actual_high") or outcome.get("high") or origin)
+    actual_low = float(outcome.get("actual_low") or outcome.get("low") or origin)
+    projected_high = float((payload.get("projected_high") or {}).get("price") or origin)
+    projected_low = float((payload.get("projected_low") or {}).get("price") or origin)
+    velocity_side = str(payload.get("velocity_side") or "UP").upper()
+    upward = velocity_side == "UP"
+    velocity_sign = 1.0 if upward else -1.0
+    realized_velocity = float(
+        outcome.get("realized_velocity_ratio")
+        or payload.get("velocity_ratio") or 0.0)
+    log_velocity = math.log(max(realized_velocity, 1e-6))
+    log_sigma_ratio = float(payload.get("velocity_sigma_log_ratio") or 0.0)
+    align_score = max(-1.0, min(1.0, float(payload.get("align_score") or 0.0)))
+    tail_signal = (
+        max(0.0, math.tanh(log_velocity + 0.5 * log_sigma_ratio))
+        * max(0.0, math.tanh(log_velocity))
+        * max(0.0, align_score)
+    )
+    one_sigma_key, three_sigma_key = (
+        ("sigma1_up", "sigma3_up") if upward else ("sigma1_dn", "sigma3_dn"))
+    one_sigma = float(payload.get(one_sigma_key) or (projected_high if upward else projected_low))
+    three_sigma = float(payload.get(three_sigma_key) or (projected_high if upward else projected_low))
+    one_sigma_excursion = max(0.0, velocity_sign * (one_sigma - origin))
+    three_sigma_excursion = max(0.0, velocity_sign * (three_sigma - origin))
+    projected_tail_excursion = max(
+        1e-6,
+        one_sigma_excursion + old_elasticity * tail_signal
+        * (three_sigma_excursion - one_sigma_excursion),
+    )
+    realized_tail_excursion = max(
+        0.0,
+        velocity_sign * ((actual_high if upward else actual_low) - origin),
+    )
+    tail_capture_ratio = max(realized_tail_excursion, 1e-6) / projected_tail_excursion
+    has_tail_observation = (
+        outcome.get("actual_high", outcome.get("high")) is not None
+        and outcome.get("actual_low", outcome.get("low")) is not None
+        and origin > 0.0
+    )
+    elasticity_target = _bounded(
+        old_elasticity * math.exp(
+            VELOCITY_ELASTICITY_ALPHA * math.log(max(tail_capture_ratio, 1e-6))),
+        VELOCITY_ELASTICITY_MIN, VELOCITY_ELASTICITY_MAX,
+    )
+    new_elasticity = _bounded(
+        old_elasticity + VELOCITY_ELASTICITY_ALPHA
+        * (elasticity_target - old_elasticity)
+        if has_tail_observation else old_elasticity,
+        VELOCITY_ELASTICITY_MIN, VELOCITY_ELASTICITY_MAX,
+    )
+
     changes = [
         f"{'Increased' if new > old else 'Reduced'} {name} weight "
         f"{old:.2f}x -> {new:.2f}x"
@@ -128,11 +188,15 @@ def rectify(store, horizon: str, payload: dict, outcome: dict,
             f"{old_sigma:.2f}x -> {new_sigma:.2f}x")
     if abs(new_drift - old_drift) >= 0.00005:
         changes.append(f"shifted Drift Bias {old_drift:+.2f} -> {new_drift:+.2f}")
+    if abs(new_elasticity - old_elasticity) >= 0.00005:
+        changes.append(
+            f"updated velocity elasticity {old_elasticity:.3f}x -> {new_elasticity:.3f}x")
     rectification_summary = (", ".join(changes) if changes
                              else "No parameter changes (within calibration bounds)")
     if store is not None:
         store.put_qf_calibration_state(
-            horizon, multipliers, new_sigma, new_drift, now_ms, rectification_summary)
+            horizon, multipliers, new_sigma, new_drift, now_ms, rectification_summary,
+            velocity_elasticity=new_elasticity)
     return {
         "root_cause": root_cause,
         "rectification_summary": rectification_summary,
@@ -145,4 +209,16 @@ def rectify(store, horizon: str, payload: dict, outcome: dict,
         "factor_multipliers": multipliers,
         "sigma_calibration_multiplier": round(new_sigma, 4),
         "drift_bias_adjustment": round(new_drift, 4),
+        "velocity_elasticity": round(new_elasticity, 4),
+        "velocity_expansion_factor": payload.get("velocity_expansion_factor"),
+        "htf_clamp_weight": payload.get("htf_clamp_weight"),
+        "effective_sigma_mult": payload.get("effective_sigma_mult"),
+        "align_score": payload.get("align_score"),
+        "tail_velocity_capture": {
+            "realized_velocity_ratio": round(realized_velocity, 6),
+            "projected_tail_excursion": round(projected_tail_excursion, 6),
+            "realized_tail_excursion": round(realized_tail_excursion, 6),
+            "capture_ratio": round(tail_capture_ratio, 6),
+            "updated": bool(has_tail_observation),
+        },
     }

@@ -326,8 +326,25 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         returns = np.diff(np.log(closes))
         annualized = float(np.std(returns, ddof=1)) * math.sqrt(365 * 86_400_000 / bar_ms)
     else:
+        returns = np.asarray([], dtype=float)
         annualized = max(hi - lo, 0.0) / max(origin, 1e-9) * math.sqrt(
             365 * 86_400_000 / max(close - start, 1))
+    expected_step_sigma = float(payload.get("expected_step_sigma") or 0.0)
+    projected_candle_ms = int(
+        payload.get("projected_candle_ms")
+        or {"4h": 3_600_000, "1d": 14_400_000,
+            "1w": 86_400_000, "1M": 604_800_000}[horizon])
+    realized_velocity_ratio = (
+        max(
+            (abs(float(np.sum(returns[index:index + 3])))
+             * math.sqrt(projected_candle_ms / (3 * bar_ms))
+             / max(expected_step_sigma, 1e-6)
+             for index in range(max(len(returns) - 2, 0))),
+            default=0.0,
+        )
+        if expected_step_sigma > 0.0 else
+        float(payload.get("velocity_ratio") or 0.0)
+    )
 
     def tier(value: float) -> str:
         if value >= 0.80:
@@ -400,6 +417,7 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         "close": round(end, 2),
         "projected_high": round(projected_hi, 2),
         "projected_low": round(projected_lo, 2),
+        "realized_velocity_ratio": round(realized_velocity_ratio, 6),
         "actual_start_ms": int(actual["timestamp"].astype("int64").iloc[0]),
         "actual_end_ms": int(actual["timestamp"].astype("int64").iloc[-1]) + bar_ms,
         "lesson": lesson,
@@ -412,7 +430,7 @@ def get_calibrated_sigma_multiplier(store, horizon: str) -> dict[str, Any]:
     """Blend recent realized ranges with a neutral prior and estimate directional close drift."""
     if store is None:
         return {"sigma_multiplier": 1.0, "drift_bias_adjustment": 0.0, "samples": 0,
-                "factor_weight_multipliers": {}}
+                "factor_weight_multipliers": {}, "velocity_elasticity": 0.65}
     ratios = []
     drift_errors = []
     for row in store.qf_selfaudits(horizon=horizon, limit=1000):
@@ -463,12 +481,62 @@ def get_calibrated_sigma_multiplier(store, horizon: str) -> dict[str, Any]:
         sigma_multiplier = max(0.85, min(1.35, float(state["sigma_multiplier"])))
         drift_bias_adjustment = max(
             -0.25, min(0.25, float(state["drift_bias_adjustment"])))
+    try:
+        velocity_elasticity = float((state or {}).get("velocity_elasticity", 0.65))
+    except (TypeError, ValueError):
+        velocity_elasticity = 0.65
+    velocity_elasticity = max(0.25, min(1.25, velocity_elasticity))
     return {
         "sigma_multiplier": round(sigma_multiplier, 4),
         "drift_bias_adjustment": round(drift_bias_adjustment, 4),
         "samples": len(ratios),
+        "velocity_elasticity": round(velocity_elasticity, 4),
         "factor_weight_multipliers": dict(
             (state or {}).get("factor_multipliers") or {}),
+    }
+
+
+def effective_sigma_calibration(store, horizon: str, market, now_ms: int,
+                                expected_range: float) -> dict[str, float]:
+    """Blend closed-window sigma learning with the current window's range innovation."""
+    from core import qf_horizons
+
+    history = get_calibrated_sigma_multiplier(store, horizon)
+    window_open, window_close = qf_horizons.window_bounds(horizon, now_ms)
+    fraction_elapsed = max(
+        0.0, min(1.0, (int(now_ms) - window_open) / max(window_close - window_open, 1)))
+    expected_elapsed = max(
+        float(expected_range) * history["sigma_multiplier"]
+        * math.sqrt(max(fraction_elapsed, 1e-6)),
+        1e-6,
+    )
+    spec = qf_horizons.HORIZONS[horizon]
+    frames = (getattr(getattr(market, "spot", None), "frames", None) or {})
+    frame = frames.get(spec.base_candle)
+    realized_range = 0.0
+    if frame is not None and not frame.empty:
+        timestamps = frame["timestamp"].astype("int64")
+        observed = frame[(timestamps >= window_open) & (timestamps <= int(now_ms))]
+        if not observed.empty:
+            high = float(observed["high"].astype(float).max())
+            low = float(observed["low"].astype(float).min())
+            price = getattr(getattr(market, "spot", None), "last", None)
+            high = max(high, float(price)) if price is not None else high
+            low = min(low, float(price)) if price is not None else low
+            realized_range = max(high - low, 0.0)
+    rho_live = realized_range / expected_elapsed
+    effective = max(
+        0.65,
+        min(2.25, history["sigma_multiplier"]
+            * math.exp(0.35 * math.log(max(1.0, rho_live)))),
+    )
+    return {
+        "sigma_multiplier": history["sigma_multiplier"],
+        "effective_sigma_mult": effective,
+        "rho_live": rho_live,
+        "realized_range_so_far": realized_range,
+        "expected_range_elapsed": expected_elapsed,
+        "velocity_elasticity": history["velocity_elasticity"],
     }
 
 
@@ -490,7 +558,10 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
                 "double_failures": double_failures,
                 "latest": None, "mistake": "No closed-window result yet.", "logbook": logbook,
                 "calibration_multiplier": calibration["sigma_multiplier"],
-                "drift_bias_adjustment": calibration["drift_bias_adjustment"]}
+                "drift_bias_adjustment": calibration["drift_bias_adjustment"],
+                "velocity_elasticity": calibration["velocity_elasticity"],
+                "velocity_expansion_factor": None, "htf_clamp_weight": None,
+                "effective_sigma_mult": None}
     keys = ("direction_hit", "invalidation_held", "high_hit", "low_hit", "volatility_tier_hit")
     out = {"horizon": horizon, "windows": len(scored)}
     out.update({key: sum(1 for row in scored if row["outcome"].get(key)) for key in keys})
@@ -514,6 +585,10 @@ def horizon_audit(store, horizon: str, frames: dict) -> dict:
     calibration = get_calibrated_sigma_multiplier(store, horizon)
     out["calibration_multiplier"] = calibration["sigma_multiplier"]
     out["drift_bias_adjustment"] = calibration["drift_bias_adjustment"]
+    out["velocity_elasticity"] = calibration["velocity_elasticity"]
+    out["velocity_expansion_factor"] = latest.get("velocity_expansion_factor")
+    out["htf_clamp_weight"] = latest.get("htf_clamp_weight")
+    out["effective_sigma_mult"] = latest.get("effective_sigma_mult")
     return out
 
 

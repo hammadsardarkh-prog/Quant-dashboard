@@ -144,6 +144,7 @@ CREATE TABLE IF NOT EXISTS qf_calibration_state (
     factor_multipliers TEXT NOT NULL,
     sigma_multiplier REAL NOT NULL,
     drift_bias_adjustment REAL NOT NULL,
+    velocity_elasticity REAL NOT NULL DEFAULT 0.65,
     updated_ms INTEGER NOT NULL,
     rectification_summary TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS book_reports (
@@ -261,14 +262,41 @@ class _TursoConnection:
         the account was blocked on 23 Nov. The worker runs direct; the dashboard keeps its replica, where a
         page load must read locally."""
         self.direct = bool(direct)
+        self.path = path
+        self.url = url
+        self.token = token
+        self._conn = self._open()
+
+    def _open(self):
         if self.direct:
-            self._conn = libsql.connect(url, auth_token=token)
-        else:
-            self._conn = libsql.connect(path, sync_url=url, auth_token=token)
-            self._conn.sync()
+            return libsql.connect(self.url, auth_token=self.token)
+        conn = libsql.connect(self.path, sync_url=self.url, auth_token=self.token)
+        conn.sync()
+        return conn
+
+    @staticmethod
+    def _is_expired_stream(exc: Exception) -> bool:
+        message = str(exc).lower()
+        return "stream not found" in message or "404" in message
+
+    def _reconnect(self) -> None:
+        old_conn = self._conn
+        self._conn = self._open()
+        try:
+            old_conn.close()
+        except Exception:
+            log.debug("store: could not close expired Turso connection", exc_info=True)
 
     def execute(self, sql, params=()):
-        return _TursoCursor(self._conn.execute(sql, params))
+        try:
+            cursor = self._conn.execute(sql, params)
+        except Exception as exc:
+            if not self._is_expired_stream(exc):
+                raise
+            log.warning("store: Turso Hrana stream expired; reconnecting and retrying once")
+            self._reconnect()
+            cursor = self._conn.execute(sql, params)
+        return _TursoCursor(cursor)
 
     def executescript(self, script):
         self._conn.executescript(script)
@@ -362,6 +390,7 @@ class Store:
         "reports": {"mode": "TEXT NOT NULL DEFAULT '15-agent'", "snapshot_id": "TEXT", "plan": "TEXT",
                     "plan_outcome": "TEXT", "plan_scored_ms": "INTEGER", "payload": "TEXT"},
         "qf_horizon_plans": {"target_hit_ms": "INTEGER"},
+        "qf_calibration_state": {"velocity_elasticity": "REAL NOT NULL DEFAULT 0.65"},
     }
 
     def _add_missing_columns(self) -> None:
@@ -1264,20 +1293,23 @@ class Store:
 
     def put_qf_calibration_state(self, horizon: str, factor_multipliers: dict,
                                  sigma_multiplier: float, drift_bias_adjustment: float,
-                                 updated_ms: int, rectification_summary: str) -> None:
+                                 updated_ms: int, rectification_summary: str,
+                                 velocity_elasticity: float = 0.65) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO qf_calibration_state "
                 "(horizon, factor_multipliers, sigma_multiplier, drift_bias_adjustment, "
-                "updated_ms, rectification_summary) VALUES (?,?,?,?,?,?) "
+                "velocity_elasticity, updated_ms, rectification_summary) VALUES (?,?,?,?,?,?,?) "
                 "ON CONFLICT(horizon) DO UPDATE SET "
                 "factor_multipliers=excluded.factor_multipliers, "
                 "sigma_multiplier=excluded.sigma_multiplier, "
                 "drift_bias_adjustment=excluded.drift_bias_adjustment, "
+                "velocity_elasticity=excluded.velocity_elasticity, "
                 "updated_ms=excluded.updated_ms, "
                 "rectification_summary=excluded.rectification_summary",
                 (str(horizon), _qf_json(factor_multipliers), float(sigma_multiplier),
-                 float(drift_bias_adjustment), int(updated_ms), str(rectification_summary)))
+                 float(drift_bias_adjustment), float(velocity_elasticity),
+                 int(updated_ms), str(rectification_summary)))
             self._conn.commit()
 
     def qf_horizon_forecasts(self, horizon: str | None = None, limit: int = 100) -> list[dict]:

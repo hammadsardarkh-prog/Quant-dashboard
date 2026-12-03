@@ -2813,6 +2813,13 @@ def qf_horizon_audit_html(audit: dict) -> str:
     logbook = audit.get("logbook") or []
     multiplier = float(audit.get("calibration_multiplier") or 1.0)
     drift = float(audit.get("drift_bias_adjustment") or 0.0)
+    elasticity = float(audit.get("velocity_elasticity") or 0.65)
+    velocity_expansion = audit.get("velocity_expansion_factor")
+    clamp_weight = audit.get("htf_clamp_weight")
+    effective_sigma = audit.get("effective_sigma_mult")
+
+    def diagnostic(value) -> str:
+        return "—" if value is None else f"{float(value):.3f}"
 
     def hit_rate(count: int) -> str:
         return f"{count}/{windows} ({100 * count / windows:.0f}%)" if windows else f"{count}/0"
@@ -2840,6 +2847,10 @@ def qf_horizon_audit_html(audit: dict) -> str:
                 + _kv("Scenario B Recovery %", "0/0")
                 + _kv("Double Failures", str(int(audit.get("double_failures") or 0)))
                 + _kv("Active sigma multiplier", f"×{multiplier:.2f}")
+                + _kv("Velocity elasticity κ", f"{elasticity:.3f}")
+                + _kv("Velocity tail Eᵥ", diagnostic(velocity_expansion))
+                + _kv("HTF clamp weight", diagnostic(clamp_weight))
+                + _kv("Effective sigma μ", diagnostic(effective_sigma))
                 + _kv("Drift bias adjustment", f"{drift:+.3f}")
                 + "</div><p class='muted'>No closed horizon window has been graded yet.</p>")
         body += audit_history()
@@ -2859,6 +2870,10 @@ def qf_horizon_audit_html(audit: dict) -> str:
             + _kv("Scenario B Recovery %", hit_rate(scenario_b_recoveries))
             + _kv("Double Failures", f"{double_failures}/{windows}")
             + _kv("Active sigma multiplier", f"×{multiplier:.2f}")
+            + _kv("Velocity elasticity κ", f"{elasticity:.3f}")
+            + _kv("Velocity tail Eᵥ", diagnostic(velocity_expansion))
+            + _kv("HTF clamp weight", diagnostic(clamp_weight))
+            + _kv("Effective sigma μ", diagnostic(effective_sigma))
             + _kv("Drift bias adjustment", f"{drift:+.3f}")
             + "</div><div class='ti-grid3'>"
             + _kv("Invalidation held", f"{invalid}/{windows}")
@@ -2900,6 +2915,11 @@ def qf_horizon_overview_html(sim: dict) -> str:
     correlation = str(sim.get("cross_horizon_correlation") or sim.get("higher_tf_alignment")
                       or "Higher-horizon context unavailable")
     directive = sim.get("three_line_directive") or []
+
+    def math_value(key: str) -> str:
+        value = sim.get(key)
+        return "—" if value is None else f"{float(value):.3f}"
+
     body = "<div style='overflow-wrap: break-word; max-width: 100%;'>"
     verdict = sim.get("previous_window_verdict") or {}
     if verdict:
@@ -2944,6 +2964,13 @@ def qf_horizon_overview_html(sim: dict) -> str:
                   f"<span class='muted'>{html.escape(at_label(lo.get('t_ms'), include_date) if lo.get('t_ms') else '—')}</span>")
             + _kv("Whole-horizon invalidation", inv_text, "down")
             + "</div>")
+    body += ("<div class='ti-grid3'>"
+             + _kv("Velocity tail Eᵥ", math_value("velocity_expansion_factor"))
+             + _kv("HTF clamp w", math_value("htf_clamp_weight"))
+             + _kv("Effective sigma μ", math_value("effective_sigma_mult"))
+             + _kv("Velocity elasticity κ", math_value("velocity_elasticity"))
+             + _kv("Alignment score", math_value("align_score"))
+             + "</div>")
     sequence = sim.get("path_sequence") or {}
     first, second = sequence.get("first_target") or {}, sequence.get("second_target") or {}
     if first and second:
