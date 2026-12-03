@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import replace
 import html
+import hmac
 import json
 import os
 import time
@@ -16,6 +17,7 @@ import types
 import pandas as pd
 import streamlit as st
 import streamlit.components.v1 as components
+from streamlit.errors import StreamlitSecretNotFoundError
 
 
 def _drop_stale_modules() -> None:
@@ -1473,20 +1475,40 @@ if screen == "qf":
     _qf_recalibration_notice = st.session_state.pop("qf_recalibration_notice", None)
     if _qf_recalibration_notice:
         st.success(_qf_recalibration_notice)
-    if st.button(
-            "Recalibrate Anchor Once",
-            key="qf_recalibrate_anchor_once",
-            help="Create one replacement version of the active Monday and daily plans, "
-                 "without changing their 05:00 PKT anchors."):
-        _qf_reset = qf_selfaudit.recalibrate_horizon_anchors_once(
-            store, m, now_ms, _qf_daily_context)
-        _qf_reset_names = ", ".join(name.upper() for name in _qf_reset["recalibrated"])
-        st.session_state["qf_recalibration_notice"] = (
-            f"Recalibrated {_qf_reset_names} at their existing 05:00 PKT anchors."
-            if _qf_reset_names else
-            "The active Monday and daily anchors have already been recalibrated once.")
-        st.session_state.get("qf_horizon_bundle_cache", {}).clear()
-        st.rerun()
+
+    def _qf_render_admin_controls() -> None:
+        with st.expander("System Diagnostics & Admin", expanded=False):
+            _admin_key = os.getenv("QF_ADMIN_KEY")
+            if not _admin_key:
+                try:
+                    _admin_key = st.secrets.get("QF_ADMIN_KEY")
+                except StreamlitSecretNotFoundError:
+                    _admin_key = None
+            if not _admin_key:
+                st.caption("Admin override is unavailable until QF_ADMIN_KEY is configured.")
+                return
+            _entered_key = st.text_input(
+                "Do Not Touch — Admin Override Key",
+                type="password",
+                key="qf_admin_override_key",
+            )
+            if st.button(
+                    "Recalibrate Anchor Once",
+                    key="qf_recalibrate_anchor_once",
+                    help="Create a versioned replacement while preserving the original PKT anchors."):
+                if not hmac.compare_digest(str(_entered_key), str(_admin_key)):
+                    st.error("Admin override key did not match; no plans were changed.")
+                    return
+                _qf_reset = qf_selfaudit.recalibrate_horizon_anchors_once(
+                    store, m, now_ms, _qf_daily_context)
+                _qf_reset_names = ", ".join(name.upper() for name in _qf_reset["recalibrated"])
+                st.session_state["qf_recalibration_notice"] = (
+                    f"Recalibrated {_qf_reset_names} at their existing 05:00 PKT anchors."
+                    if _qf_reset_names else
+                    "The active Monday and daily anchors have already been recalibrated once.")
+                st.session_state.get("qf_horizon_bundle_cache", {}).clear()
+                st.rerun()
+
     _qf_horizon_label = st.segmented_control(
         "Quant Forecast horizon",
         ["4-Hour", "1-Day (24h)", "1-Week", "1-Month"],
@@ -1530,6 +1552,10 @@ if screen == "qf":
             store, _qf_horizon, now_ms)
         if _qf_horizon in _qf_horizon_rows:
             _qf_sim["plan_status"] = _qf_horizon_rows[_qf_horizon]["status"]
+            _qf_stored_payload = _qf_horizon_rows[_qf_horizon].get("payload") or {}
+            if (_qf_stored_payload.get("auto_recovery")
+                    or "DOUBLE INVALIDATION" in str(_qf_sim["plan_status"]).upper()):
+                panels.render(panels.qf_auto_recovery_notice_html())
         if "DOUBLE INVALIDATION" in str(_qf_sim.get("plan_status") or "").upper():
             st.error("DRAWING BOARD / STAND-DOWN · Both locked scenarios failed. "
                      "No new directional call until the next scheduled PKT anchor.")
@@ -1556,6 +1582,7 @@ if screen == "qf":
             _qf_horizon_audit = qf_selfaudit.horizon_audit(store, _qf_horizon, m.spot.frames)
             panels.render(panels.qf_horizon_audit_html(_qf_horizon_audit))
         panels.render(panels.qf_level_odds_html(_qf_sim))
+        _qf_render_admin_controls()
         st.stop()
     else:
         # The 1-Day sub-page remains the existing live-audited plan and storage path.
@@ -1575,6 +1602,10 @@ if screen == "qf":
             store, "1d", now_ms)
         if "1d" in _qf_horizon_rows:
             _qf_1d_sim["plan_status"] = _qf_horizon_rows["1d"]["status"]
+            _qf_stored_payload = _qf_horizon_rows["1d"].get("payload") or {}
+            if (_qf_stored_payload.get("auto_recovery")
+                    or "DOUBLE INVALIDATION" in str(_qf_1d_sim["plan_status"]).upper()):
+                panels.render(panels.qf_auto_recovery_notice_html())
         if "DOUBLE INVALIDATION" in str(_qf_1d_sim.get("plan_status") or "").upper():
             st.error("DRAWING BOARD / STAND-DOWN · Both locked scenarios failed. "
                      "No new directional call until the next scheduled PKT anchor.")
@@ -1668,6 +1699,7 @@ if screen == "qf":
                        "behind it), with Scenario B; LOCKOUT MODE after the second failed plan. The target widens once "
                        "when open interest or taker flow shows more force than the simulation gave it. The AI writes "
                        "the words once per plan and never sets a number.")
+    _qf_render_admin_controls()
 
 # ---------- phone footer: the feed list, which lives in the folded-away sidebar on a desktop ----------
 if screen == "papu":
