@@ -173,7 +173,7 @@ def rectify(store, horizon: str, payload: dict, outcome: dict,
                           if exact_target is not None and origin > 0.0 else 0.0)
     actual_displacement = actual_close - origin
     has_exact_observation = (
-        str(horizon) in ("1d", "1w") and exact_target is not None
+        str(horizon) in ("4h", "1d", "1w") and exact_target is not None
         and outcome.get("close") is not None and abs(exact_displacement) > 1e-6
     )
     exact_capture_ratio = max(

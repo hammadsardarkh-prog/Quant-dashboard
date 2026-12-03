@@ -2973,7 +2973,7 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
              + "</div>")
     sequence = sim.get("path_sequence") or {}
     first, second = sequence.get("first_target") or {}, sequence.get("second_target") or {}
-    single_destination = sim.get("horizon") in ("1d", "1w")
+    single_destination = sim.get("horizon") in ("4h", "1d", "1w")
     if first and second and not single_destination:
         first_time = first.get("time_pkt") or (
             at_label(int(first["t_ms"])) if first.get("t_ms") else "—")

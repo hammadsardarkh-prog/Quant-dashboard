@@ -314,6 +314,90 @@ def test_exact_projected_candle_resolution_and_ohlc():
     assert " · " in month["path_sequence"]["first_target"]["time_pkt"]
 
 
+def test_four_hour_live_steps_stay_on_hourly_pkt_grid_at_fractional_now():
+    m = _market()
+    now = 1_700_100_000_000
+    opened, closed = qf_horizons.window_bounds("4h", now)
+    initial = qf_horizons.build_horizon("4h", m, opened)
+    assert initial["daily_velocity_block"]
+    assert initial["higher_timeframe_levels"]["projected_high"]
+    minute = 60_000
+    mid_window = opened + 2 * HOUR + 19 * minute
+    forward = qf_horizons.build_horizon("4h", m, mid_window)
+    overlay = qf_horizons._live_forward_overlay(
+        initial, forward, "4h", mid_window, float(m.spot.last))
+
+    expected_ends = [opened + (index + 1) * HOUR for index in range(4)]
+    assert [candle["end_ms"] for candle in overlay["projected_candles"]] == expected_ends
+    assert all(candle["end_ms"] % HOUR == 0
+               for candle in overlay["projected_candles"])
+    assert [candle["time_pkt"][:5] for candle in overlay["projected_candles"]] == [
+        qf_horizons._pkt_time(end)[:5] for end in expected_ends]
+    assert all(row["time_pkt"].endswith(":00 PKT")
+               for row in overlay["projected_candles"])
+    assert closed == opened + 4 * HOUR
+
+
+@pytest.mark.parametrize("direction", ["bearish", "bullish"])
+def test_four_hour_inherits_top_down_context_and_locks_bounded_exact_destination(
+        monkeypatch, direction):
+    def fixed_factors(_df, _m, _spec, *_args):
+        score = 0.6 if direction == "bullish" else -0.6
+        return {
+            name: {"score": score, "contribution": score / len(qf_horizons.FACTOR_WEIGHTS)}
+            for name in qf_horizons.FACTOR_WEIGHTS
+        }
+
+    def fixed_velocity(_df, spec, *_args):
+        side = "UP" if direction == "bullish" else "DOWN"
+        return {
+            "velocity_ratio": 1.4, "velocity_side": side,
+            "live_step_velocity": 0.02, "expected_step_sigma": 0.01,
+            "active_sigma_band": "1.67σ", "velocity_expansion_factor": 1.2,
+        }
+
+    monkeypatch.setattr(qf_horizons, "_factor_scores", fixed_factors)
+    monkeypatch.setattr(qf_horizons, "_velocity_metrics", fixed_velocity)
+    bundle = qf_horizons.build_horizon_bundle(
+        _market(), 1_700_100_000_000, _daily_plan())
+    four_hour, daily, weekly = bundle["4h"], bundle["1d"], bundle["1w"]
+
+    assert four_hour["daily_velocity_block"] == daily["weekly_velocity_block"]
+    assert four_hour["top_down_velocity_context"]["daily_velocity_ratio"] == \
+        daily["velocity_ratio"]
+    assert four_hour["top_down_velocity_context"]["daily_velocity_expansion_factor"] == \
+        daily["velocity_expansion_factor"]
+    assert four_hour["top_down_velocity_context"]["daily_velocity_weight"] > 0.0
+    assert four_hour["higher_timeframe_levels"]["projected_high"] == \
+        daily["projected_high"]["price"]
+    assert four_hour["higher_timeframe_bias"] == daily["directional_regime"]
+    assert four_hour["velocity_expansion_factor"] >= 1.0
+    assert four_hour["htf_clamp_weight"] > 0.0
+    assert four_hour["exact_target_price"] == four_hour["scenario_a"]["exact_target_price"]
+    assert four_hour["exact_target_time_ms"] == four_hour["window_close_ms"]
+    assert four_hour["exact_target_time_pkt"].endswith(":00 PKT")
+    assert not {"first_target", "second_target"}.intersection(four_hour["scenario_a"])
+    assert all("Target 1" not in line and "Target 2" not in line
+               for line in four_hour["three_line_directive"])
+    overview = panels.qf_horizon_overview_html(four_hour)
+    assert "Exact destination" in overview
+    assert "Target 1" not in overview and "Target 2" not in overview
+    assert four_hour["daily_velocity_block"]["day"] == daily["weekly_velocity_block"]["day"]
+    assert weekly["directional_regime"].upper() in four_hour["higher_tf_alignment"].upper()
+
+    candles = four_hour["projected_candles"]
+    if direction == "bearish":
+        upper_bound = min(
+            four_hour["projected_high"]["price"],
+            four_hour["invalidation"]["above"])
+        assert all(candle["high"] <= upper_bound for candle in candles)
+    else:
+        lower_bound = max(
+            four_hour["projected_low"]["price"],
+            four_hour["invalidation"]["below"])
+        assert all(candle["low"] >= lower_bound for candle in candles)
+
+
 def test_horizon_sequence_chart_overlays_and_correlation():
     m = _market()
     sim = qf_horizons.build_horizon(
@@ -464,7 +548,10 @@ def test_velocity_tail_scaling_and_directional_targets_are_smooth(monkeypatch):
         increments = [tail_distances[index + 1] - tail_distances[index]
                       for index in range(len(tail_distances) - 1)]
         assert increments[0] > 0 and increments[1] > 0
-        assert max(increments) / min(increments) < 10.0
+        assert max(increments) / min(increments) < 10.0, (
+            side, increments, tail_distances,
+            [case["exact_target_price"] for case in cases],
+        )
         results[side] = cases
     assert results["UP"][-1]["projected_high"]["price"] > \
         results["UP"][0]["projected_high"]["price"]
@@ -1182,7 +1269,7 @@ def test_open_alerts_use_unique_store_keys_for_all_horizons():
             store, m, fire_at, daily if horizon == "1d" else None)
         event = next(e for e in events if e.dedup_key == f"qf-horizon:{horizon}:{anchor}:open")
         assert "committed outlook · PKT" in event.headline
-        if horizon in ("1d", "1w"):
+        if horizon in ("4h", "1d", "1w"):
             assert "one locked exact destination $" in event.headline
             assert "first touch $" not in event.headline
         else:
@@ -1375,6 +1462,40 @@ def test_daily_weekly_closed_forecasts_grade_exact_destination_and_update_kappa(
     assert audit["root_cause"] == "exact_destination_miss"
     assert audit["tail_velocity_capture"]["exact_level_capture_ratio"] == pytest.approx(0.9)
     assert audit["velocity_elasticity"] < 0.65
+
+
+def test_closed_four_hour_forecast_is_graded_against_exact_destination():
+    from core.qf_audit_team import rectify
+    from core.qf_selfaudit import grade_horizon_forecast
+
+    now = 1_700_100_000_000
+    opened, closed = qf_horizons.window_bounds("4h", now)
+    hourly = pd.DataFrame({
+        "timestamp": [opened + index * HOUR for index in range(4)],
+        "open": [100.0, 100.5, 101.0, 102.0],
+        "high": [101.0, 102.0, 103.0, 104.0],
+        "low": [99.0, 100.0, 100.5, 101.0],
+        "close": [100.5, 101.0, 102.0, 103.0],
+    })
+    payload = {
+        "created_ms": opened, "origin": 100.0, "exact_target_price": 103.0,
+        "projected_high": {"price": 105.0}, "projected_low": {"price": 98.0},
+        "projected_close": {"price": 103.0}, "invalidation": {"below": 95.0},
+        "directional_regime": "bullish", "velocity_side": "UP",
+        "expected_step_sigma": 0.01, "projected_candle_ms": HOUR,
+        "sigma1_up": 102.0, "sigma3_up": 105.0, "velocity_ratio": 1.2,
+    }
+    outcome = grade_horizon_forecast({
+        "horizon": "4h", "window_open_ms": opened,
+        "window_close_ms": closed, "created_ms": opened, "payload": payload,
+    }, {"1h": hourly})
+    assert outcome["exact_target_price"] == 103.0
+    assert outcome["exact_level_error_pct"] == 0.0
+    assert outcome["exact_target_touch_ms"] is not None
+
+    audit = rectify(None, "4h", payload, outcome, "CLOSED", closed)
+    assert audit["tail_velocity_capture"]["exact_level_capture_ratio"] == pytest.approx(1.0)
+    assert audit["tail_velocity_capture"]["updated"]
 
 
 def test_horizon_target_hit_status_is_permanent_after_pullback():

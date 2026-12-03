@@ -277,7 +277,7 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     close_error_usd, close_error_pct = error(end, projected_close)
     exact_level = ((audit_baseline.get("exact_target_price")
                     or payload.get("exact_target_price"))
-                   if horizon in ("1d", "1w") else None)
+                   if horizon in ("4h", "1d", "1w") else None)
     exact_level = float(exact_level) if exact_level is not None else None
     exact_level_error_usd, exact_level_error_pct = error(end, exact_level)
 
@@ -309,7 +309,7 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     exact_target = ({"price": exact_level,
                      "name": "projected_high" if exact_level >= origin else "projected_low"}
                     if exact_level is not None else {})
-    if horizon in ("1d", "1w") and exact_target:
+    if horizon in ("4h", "1d", "1w") and exact_target:
         exact_target_touch_ms = target_touch_ms(exact_target)
         first_target_touch_ms = exact_target_touch_ms
         second_target_touch_ms = None
@@ -327,7 +327,7 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         (actual["high"].astype(float) >= projected_hi)
         | (actual["low"].astype(float) <= projected_lo)
     ]
-    target_hit_ms = (exact_target_touch_ms if horizon in ("1d", "1w") and exact_target
+    target_hit_ms = (exact_target_touch_ms if horizon in ("4h", "1d", "1w") and exact_target
                      else int(target_hits["timestamp"].astype("int64").iloc[0]) + bar_ms
                      if not target_hits.empty else None)
     scenario_a = payload.get("scenario_a") or {}
@@ -336,7 +336,7 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         scenario_a.get("second_target") or second_target,
     )
     scenario_a_hit = (exact_target_touch_ms is not None
-                      if horizon in ("1d", "1w") and exact_target
+                      if horizon in ("4h", "1d", "1w") and exact_target
                       else any(target_was_touched(target) for target in a_targets))
     scenario_b_target = payload.get("scenario_b_target") or (
         payload.get("scenario_b_plan") or {}).get("target") or {}
@@ -391,7 +391,7 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         issues.append(f"low missed by {abs(low_error_pct):.2f}%")
     if close_error_pct is not None and abs(close_error_pct) > 0.5:
         issues.append(f"close error was {abs(close_error_pct):.2f}%")
-    if (horizon in ("1d", "1w") and exact_level_error_pct is not None
+    if (horizon in ("4h", "1d", "1w") and exact_level_error_pct is not None
             and abs(exact_level_error_pct) > 0.5):
         issues.append(f"exact destination error was {abs(exact_level_error_pct):.2f}%")
     if not invalidation_held:
@@ -838,7 +838,7 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
     if status == "SCENARIO A ACTIVE":
         a = payload.get("scenario_a") or {}
         exact_target = payload.get("exact_target_price")
-        if horizon in ("1d", "1w") and exact_target is not None:
+        if horizon in ("4h", "1d", "1w") and exact_target is not None:
             target_name = ("projected_high" if float(exact_target) >= float(
                 payload.get("origin") or price or exact_target) else "projected_low")
             targets = [{"name": target_name, "price": exact_target}]
