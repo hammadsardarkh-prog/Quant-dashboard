@@ -253,6 +253,77 @@ def test_four_hour_bridge_ends_at_active_daily_step_destination():
                for index in range(1, len(target_distance)))
 
 
+@pytest.mark.parametrize("direction", ["DOWN", "UP"])
+def test_four_hour_destination_clamps_inside_daily_invalidation(monkeypatch, direction):
+    def fixed_factors(_df, _m, _spec, *_args):
+        score = -0.6 if direction == "DOWN" else 0.6
+        return {
+            name: {"score": score, "contribution": score / len(qf_horizons.FACTOR_WEIGHTS)}
+            for name in qf_horizons.FACTOR_WEIGHTS
+        }
+
+    def fixed_velocity(_df, _spec, *_args):
+        return {
+            "velocity_ratio": 1.4, "velocity_side": direction,
+            "live_step_velocity": 0.02, "expected_step_sigma": 0.01,
+            "active_sigma_band": "1.67σ", "velocity_expansion_factor": 1.2,
+        }
+
+    monkeypatch.setattr(qf_horizons, "_factor_scores", fixed_factors)
+    monkeypatch.setattr(qf_horizons, "_velocity_metrics", fixed_velocity)
+    now = 1_700_100_000_000
+    bundle = qf_horizons.build_horizon_bundle(_market(), now, _daily_plan())
+    daily, four_hour = bundle["1d"], bundle["4h"]
+    block_open, block_close = qf_horizons.window_bounds("4h", now)
+    active_step = next(
+        candle for candle in daily["projected_candles"]
+        if candle["timestamp_ms"] == block_open and candle["end_ms"] == block_close
+    )
+    origin = float(four_hour["origin"])
+    margin = max(abs(origin) * 0.001, 1.0)
+    if direction == "DOWN":
+        daily_invalidation = {"above": round(origin + margin, 2)}
+        active_step["close"] = round(origin + 2 * margin, 2)
+    else:
+        daily_invalidation = {"below": round(origin - margin, 2)}
+        active_step["close"] = round(origin - 2 * margin, 2)
+    active_step["high"] = max(active_step["high"], active_step["close"] + 0.01)
+    active_step["low"] = min(active_step["low"], active_step["close"] - 0.01)
+    daily["range_95"] = [round(origin - 3 * margin, 2), round(origin + 3 * margin, 2)]
+    daily["invalidation"] = daily_invalidation
+    four_hour["exact_target_price"] = active_step["close"]
+
+    qf_horizons._enforce_4h_path(four_hour, daily)
+
+    boundary = next(iter(daily_invalidation.values()))
+    if direction == "DOWN":
+        assert active_step["close"] > boundary
+        assert four_hour["exact_target_price"] < boundary
+    else:
+        assert active_step["close"] < boundary
+        assert four_hour["exact_target_price"] > boundary
+    assert four_hour["origin"] == origin
+    assert four_hour["exact_target_price"] == four_hour["projected_close"]["price"]
+    candles = four_hour["projected_candles"]
+    assert len(candles) == 4
+    assert candles[0]["open"] == origin
+    assert all(candle["high"] > candle["low"] for candle in candles)
+    if direction == "DOWN":
+        assert all(
+            four_hour["projected_low"]["price"] < candle["low"]
+            and candle["high"] < four_hour["invalidation"]["above"]
+            and candle["high"] < boundary
+            for candle in candles
+        )
+    else:
+        assert all(
+            four_hour["invalidation"]["below"] < candle["low"]
+            and candle["high"] < four_hour["projected_high"]["price"]
+            and boundary < candle["low"]
+            for candle in candles
+        )
+
+
 def test_monday_weekly_velocity_blocks_allocate_and_feed_active_daily_block():
     from core.qf_selfaudit import ensure_horizon_plan
     from core.store import Store

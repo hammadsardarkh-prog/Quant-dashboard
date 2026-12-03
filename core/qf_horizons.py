@@ -1298,34 +1298,40 @@ def _enforce_4h_path(sim: dict, daily: dict | None = None) -> None:
         return
     origin = float(sim.get("origin") or candles[0].get("open") or exact_target)
     target = float(exact_target)
+    daily_directional_bound = None
+    side = str(sim.get("primary_target_side")
+               or sim.get("velocity_side") or "").upper()
     if daily and daily.get("available"):
-        daily_range = daily.get("range_95") or []
-        if len(daily_range) >= 2 and not float(daily_range[0]) < target < float(daily_range[1]):
-            raise ValueError("4h destination is outside the active 1d forecast envelope")
-        daily_invalidation = daily.get("invalidation") or {}
-        if (daily_invalidation.get("below") is not None
-                and target <= float(daily_invalidation["below"])
-                or daily_invalidation.get("above") is not None
-                and target >= float(daily_invalidation["above"])):
-            raise ValueError("4h destination breaches active 1d invalidation")
         if not daily.get("projected_candles"):
             regime_side = {"bullish": "UP", "bearish": "DOWN"}.get(
                 str(daily.get("directional_regime") or "").lower())
             if regime_side is not None:
                 side = regime_side
                 sim["primary_target_side"] = regime_side
-                target = (max(target, round(origin + 0.01, 2)) if side == "UP"
-                          else min(target, round(origin - 0.01, 2)))
-            else:
-                side = str(sim.get("primary_target_side")
-                           or sim.get("velocity_side") or "").upper()
-        else:
-            side = str(sim.get("primary_target_side")
-                       or sim.get("velocity_side") or "").upper()
-    else:
-        side = str(sim.get("primary_target_side") or sim.get("velocity_side") or "").upper()
+        daily_invalidation = daily.get("invalidation") or {}
+        if side == "DOWN" and daily_invalidation.get("above") is not None:
+            daily_directional_bound = float(daily_invalidation["above"])
+            target = min(target, daily_directional_bound - 0.01)
+        elif side == "UP" and daily_invalidation.get("below") is not None:
+            daily_directional_bound = float(daily_invalidation["below"])
+            target = max(target, daily_directional_bound + 0.01)
+        if (daily_invalidation.get("below") is not None
+                and side != "UP" and target <= float(daily_invalidation["below"])
+                or daily_invalidation.get("above") is not None
+                and side != "DOWN" and target >= float(daily_invalidation["above"])):
+            raise ValueError("4h destination breaches active 1d invalidation")
+        daily_range = daily.get("range_95") or []
+        if len(daily_range) >= 2 and not float(daily_range[0]) < target < float(daily_range[1]):
+            raise ValueError("4h destination is outside the active 1d forecast envelope")
+    elif side not in ("UP", "DOWN"):
+        side = str(sim.get("primary_target_side")
+                   or sim.get("velocity_side") or "").upper()
     path_side = "DOWN" if target < origin else "UP" if target > origin else side
     sim["exact_target_price"] = round(target, 2)
+    if round(target, 2) != round(float(exact_target), 2):
+        confluence = sim.get("four_hour_velocity_confluence")
+        if confluence:
+            confluence["projected_block_level"] = round(target, 2)
     previous_close = origin
     step_variances = [
         max(float(candle.get("step_sigma") or 0.0), 1e-9) ** 2
@@ -1393,13 +1399,23 @@ def _enforce_4h_path(sim: dict, daily: dict | None = None) -> None:
         invalidation["above"] = round(max(
             float(invalidation.get("above") or -math.inf),
             origin, float(sim["projected_high"]["price"])) + 0.01, 2)
+        if daily_directional_bound is not None:
+            invalidation["above"] = min(
+                invalidation["above"], daily_directional_bound)
     elif side == "UP":
         invalidation.pop("above", None)
         invalidation["below"] = round(min(
             float(invalidation.get("below") or math.inf),
             origin, float(sim["projected_low"]["price"])) - 0.01, 2)
+        if daily_directional_bound is not None:
+            invalidation["below"] = max(
+                invalidation["below"], daily_directional_bound)
     sim["invalidation"] = invalidation
-    _scale_directional_candles(sim)
+    directional_bounds = (
+        {"above": daily_directional_bound} if side == "DOWN"
+        else {"below": daily_directional_bound} if side == "UP" else None
+    )
+    _scale_directional_candles(sim, directional_bounds)
     sim["projected_close"] = {
         **(sim.get("projected_close") or {}),
         "price": round(float(candles[-1]["close"]), 2),
@@ -1407,7 +1423,7 @@ def _enforce_4h_path(sim: dict, daily: dict | None = None) -> None:
     }
 
 
-def _scale_directional_candles(sim: dict) -> None:
+def _scale_directional_candles(sim: dict, directional_bounds: dict | None = None) -> None:
     """Fit candle ranges inside directional bounds with an origin-anchored affine map."""
     candles = sim.get("projected_candles") or []
     side = str(sim.get("primary_target_side") or sim.get("velocity_side") or "").upper()
@@ -1430,6 +1446,8 @@ def _scale_directional_candles(sim: dict) -> None:
         if exact_target is not None:
             lower = min(lower, float(exact_target) - 3.0 * tick)
             upper = max(upper, float(exact_target) + 3.0 * tick)
+        if directional_bounds and directional_bounds.get("above") is not None:
+            upper = min(upper, float(directional_bounds["above"]))
         invalidation["above"] = round(upper, 2)
     else:
         lower = min(
@@ -1438,6 +1456,8 @@ def _scale_directional_candles(sim: dict) -> None:
         if exact_target is not None:
             lower = min(lower, float(exact_target) - 3.0 * tick)
             upper = max(upper, float(exact_target) + 3.0 * tick)
+        if directional_bounds and directional_bounds.get("below") is not None:
+            lower = max(lower, float(directional_bounds["below"]))
         invalidation["below"] = round(lower, 2)
 
     lower, upper = round(lower, 2), round(upper, 2)
