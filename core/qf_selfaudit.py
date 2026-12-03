@@ -61,6 +61,9 @@ def record_audit_lesson(
     hit: bool = False,
     helpful_clues: list[str] | None = None,
     misleading_clues: list[str] | None = None,
+    entry_id: str | None = None,
+    details: dict[str, Any] | None = None,
+    preserve: bool = False,
     path: Path | None = None,
 ) -> dict[str, Any]:
     """Persist a miss/hit audit lesson and update clue reliability scores in memory."""
@@ -78,9 +81,23 @@ def record_audit_lesson(
         "helpful_clues": list(helpful_clues or []),
         "misleading_clues": list(misleading_clues or []),
     }
+    if entry_id is not None:
+        entry["entry_id"] = str(entry_id)
+        existing = next((item for item in state.setdefault("audit_entries", [])
+                         if item.get("entry_id") == entry["entry_id"]), None)
+        if existing is not None:
+            return existing
+    if details is not None:
+        entry["details"] = details
+    if preserve:
+        entry["preserve"] = True
     entries: list[dict[str, Any]] = state.setdefault("audit_entries", [])
     entries.append(entry)
-    state["audit_entries"] = entries[-100:]
+    state["audit_entries"] = (
+        entries if preserve else
+        [item for item in entries if item.get("preserve")]
+        + [item for item in entries if not item.get("preserve")][-100:]
+    )
     save_memory(state, path)
     return entry
 
@@ -742,6 +759,86 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
     return store.qf_horizon_plan(horizon, open_ms)
 
 
+def _recover_double_invalidated_plan(store, m, row: dict, postmortem: dict,
+                                     now_ms: int, daily_plan: dict | None) -> dict:
+    """Persist a failed version and create an idempotent replacement for its window."""
+    from core import qf_horizons
+
+    horizon = str(row["horizon"])
+    open_ms, close_ms = int(row["window_open_ms"]), int(row["window_close_ms"])
+    version = int(row.get("version") or 0)
+    if not store.update_qf_horizon_plan(
+            row["id"], "DOUBLE INVALIDATION — DRAWING BOARD", now_ms,
+            postmortem, score=True):
+        raise RuntimeError(f"Could not persist {horizon} double-invalidation post-mortem.")
+
+    lesson = (
+        f"{horizon} DOUBLE INVALIDATION: Scenario A breached at "
+        f"{postmortem.get('scenario_a_breach_ms')}; Scenario B breached at "
+        f"{postmortem.get('scenario_b_breach_ms')}. "
+        f"{postmortem.get('root_cause', 'Root cause unavailable.')}"
+    )
+    store.put_qf_selfaudit(
+        "horizon_double", horizon, open_ms, version, now_ms, postmortem, lesson)
+    record_audit_lesson(
+        summary=lesson,
+        root_cause=str(postmortem.get("root_cause") or "DOUBLE INVALIDATION"),
+        helpful_clues=[f"scenario A breach: {postmortem.get('scenario_a_breach_ms')}",
+                       f"scenario B breach: {postmortem.get('scenario_b_breach_ms')}"],
+        entry_id=f"horizon-double:{horizon}:{open_ms}:v{version}",
+        details={"failed_plan": row.get("payload") or {}, "postmortem": postmortem},
+        preserve=True,
+    )
+
+    latest = store.qf_horizon_plan(horizon, open_ms)
+    latest_payload = (latest or {}).get("payload") or {}
+    recovery = latest_payload.get("auto_recovery")
+    if latest is not None and latest.get("id") != row.get("id") and isinstance(recovery, dict):
+        if recovery.get("failed_version") == version:
+            return latest
+
+    existing_horizons: dict[str, dict] = {}
+    for name in ("1M", "1w", "1d", "4h"):
+        if name == horizon:
+            continue
+        other_open_ms, _ = qf_horizons.window_bounds(name, now_ms)
+        other = store.qf_horizon_plan(name, other_open_ms)
+        if other is not None and (other.get("payload") or {}).get("available"):
+            existing_horizons[name] = other["payload"]
+    rebuilt = qf_horizons.build_horizon_bundle(
+        m, now_ms, daily_plan=daily_plan, store=store,
+        existing_horizons=existing_horizons,
+    )
+    replacement = rebuilt.get(horizon) or {}
+    if not replacement.get("available") or replacement.get("origin") is None:
+        raise RuntimeError(f"Could not build an anchored replacement {horizon} plan.")
+
+    replacement = qf_horizons.json_safe_copy(replacement)
+    replacement["window_open_ms"], replacement["window_close_ms"] = open_ms, close_ms
+    replacement["auto_recovery"] = {
+        "source": "horizon_double",
+        "failed_version": version,
+        "recovered_at_ms": int(now_ms),
+        "breach_timestamps": postmortem.get("breach_timestamps", {}),
+        "root_cause": postmortem.get("root_cause"),
+        "velocity_elasticity": postmortem.get("velocity_elasticity"),
+    }
+    versions = store.qf_horizon_plans(horizon=horizon, limit=10000)
+    next_version = max(
+        (int(item["version"]) for item in versions
+         if int(item["window_open_ms"]) == open_ms),
+        default=version,
+    ) + 1
+    store.put_qf_horizon_plan(
+        horizon, open_ms, close_ms, now_ms, next_version, replacement,
+        status="SCENARIO A ACTIVE",
+    )
+    active = store.qf_horizon_plan(horizon, open_ms)
+    if active is None or not isinstance((active.get("payload") or {}).get("auto_recovery"), dict):
+        raise RuntimeError(f"Replacement {horizon} plan was not persisted.")
+    return active
+
+
 def recalibrate_horizon_anchors_once(store, m, now_ms: int,
                                      daily_plan: dict | None = None) -> dict:
     """Create one replacement version of the active Monday and daily horizon anchors."""
@@ -810,8 +907,11 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
         return row, None
     payload = row.get("payload") or {}
     status = str(row.get("status") or "SCENARIO A ACTIVE").upper()
-    if status in ("SCENARIO B TARGET HIT", "DOUBLE INVALIDATION — DRAWING BOARD",
-                  "CLOSED", "GRADED", "SUPERSEDED"):
+    if status == "DOUBLE INVALIDATION — DRAWING BOARD":
+        recovered = _recover_double_invalidated_plan(
+            store, m, row, row.get("outcome") or {}, now_ms, daily_plan)
+        return recovered, "DOUBLE INVALIDATION — DRAWING BOARD"
+    if status in ("SCENARIO B TARGET HIT", "CLOSED", "GRADED", "SUPERSEDED"):
         return row, None
     price = getattr(getattr(m, "spot", None), "last", None)
     candle_tf = {"4h": "1h", "1d": "4h", "1w": "1d", "1M": "1d"}[horizon]
@@ -842,6 +942,30 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
         return bool(
             levels.get("below") is not None and lows.min() <= float(levels["below"])
             or levels.get("above") is not None and highs.max() >= float(levels["above"]))
+
+    def breach_time_ms(levels: dict, earliest_ms: int | None = None) -> int | None:
+        observations = observed
+        if observations is not None and earliest_ms is not None:
+            observations = observations[
+                observations["timestamp"].astype("int64") >= int(earliest_ms)]
+        if observations is not None and not observations.empty:
+            highs = observations["high"].astype(float)
+            lows = observations["low"].astype(float)
+            touched = (
+                (levels.get("below") is not None and lows <= float(levels["below"]))
+                | (levels.get("above") is not None and highs >= float(levels["above"]))
+            )
+            matches = observations.loc[touched]
+            if not matches.empty:
+                return min(
+                    int(matches["timestamp"].astype("int64").iloc[0]) + candle_ms,
+                    int(now_ms), int(row["window_close_ms"]))
+        if price is not None and (earliest_ms is None or int(now_ms) > earliest_ms):
+            live = float(price)
+            if (levels.get("below") is not None and live <= float(levels["below"])
+                    or levels.get("above") is not None and live >= float(levels["above"])):
+                return int(now_ms)
+        return None
 
     def target_hit_ms(target: dict, earliest_ms: int | None = None) -> int | None:
         if not target or target.get("price") is None:
@@ -880,9 +1004,13 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
         status = "SCENARIO A ACTIVE"
 
     if status in ("SCENARIO A ACTIVE", "SCENARIO A TARGET HIT") and breached(invalidation_a):
+        a_breach_ms = breach_time_ms(invalidation_a)
+        if a_breach_ms is None:
+            a_breach_ms = int(now_ms)
         store.update_qf_horizon_plan(
             row["id"], "SCENARIO B ACTIVE", now_ms,
-            {"state": "SCENARIO B ACTIVE", "scenario_b_activated_ms": int(now_ms),
+            {"state": "SCENARIO B ACTIVE", "scenario_b_activated_ms": a_breach_ms,
+             "scenario_a_breach_ms": a_breach_ms,
              "invalidation_a_breached": True,
              "price": current_price})
         row = store.qf_horizon_plan(horizon, row["window_open_ms"]) or row
@@ -895,26 +1023,46 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
         (row.get("outcome") or {}).get("scenario_b_activated_ms") or now_ms)
     if status == "SCENARIO B ACTIVE" and breached(
             invalidation_b, scenario_b_activation):
+        b_breach_ms = breach_time_ms(invalidation_b, scenario_b_activation)
+        if b_breach_ms is None:
+            b_breach_ms = int(now_ms)
+        prior_outcome = row.get("outcome") or {}
+        actual_high = (float(observed["high"].astype(float).max())
+                       if observed is not None and not observed.empty else None)
+        actual_low = (float(observed["low"].astype(float).min())
+                      if observed is not None and not observed.empty else None)
+        if price is not None:
+            actual_high = max(actual_high, float(price)) if actual_high is not None else float(price)
+            actual_low = min(actual_low, float(price)) if actual_low is not None else float(price)
         outcome = {
             "state": "DOUBLE INVALIDATION — DRAWING BOARD",
             "double_invalidated": True,
             "price": current_price,
             "invalidation_a": invalidation_a,
             "invalidation_b": invalidation_b,
+            "scenario_a_breach_ms": prior_outcome.get("scenario_a_breach_ms")
+            or prior_outcome.get("scenario_b_activated_ms"),
+            "scenario_b_breach_ms": b_breach_ms,
+            "breach_timestamps": {
+                "scenario_a": prior_outcome.get("scenario_a_breach_ms")
+                or prior_outcome.get("scenario_b_activated_ms"),
+                "scenario_b": b_breach_ms,
+            },
+            "closed_ms": int(now_ms),
+            "actual_high": actual_high,
+            "actual_low": actual_low,
+            "actual_close": current_price,
+            "close": current_price,
             "root_cause": "double_invalidation_regime_shock",
             "mistake": "Both pre-committed scenarios were invalidated; stand down until the next anchor.",
         }
         audit = qf_audit_team.rectify(
             store, horizon, payload, outcome, "DOUBLE INVALIDATION — DRAWING BOARD", now_ms)
         outcome.update(audit)
-        store.update_qf_horizon_plan(
-            row["id"], "DOUBLE INVALIDATION — DRAWING BOARD", now_ms, outcome)
-        store.put_qf_selfaudit(
-            "horizon_double", horizon, int(row["window_open_ms"]),
-            int(row.get("version") or 0), int(row.get("created_ms") or now_ms),
-            outcome, str(outcome["rectification_summary"]))
-        return (store.qf_horizon_plan(horizon, row["window_open_ms"]) or row,
-                "DOUBLE INVALIDATION — DRAWING BOARD")
+        failed_row = store.qf_horizon_plan(horizon, row["window_open_ms"]) or row
+        recovered = _recover_double_invalidated_plan(
+            store, m, failed_row, outcome, now_ms, daily_plan)
+        return recovered, "DOUBLE INVALIDATION — DRAWING BOARD"
 
     if status == "SCENARIO B ACTIVE":
         b_target = payload.get("scenario_b_target") or (

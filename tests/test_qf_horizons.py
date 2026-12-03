@@ -1568,14 +1568,17 @@ def test_long_horizon_anchor_payloads_are_immutable_inside_the_window():
             store, m, horizon, now + HOUR, prebuilt_payload=changed)
         assert second["id"] == first["id"]
         assert second["version"] == first["version"] == 0
+        assert second["status"] == "SCENARIO A ACTIVE"
         assert second["payload"] == original
+        assert len(store.qf_horizon_plans(horizon, limit=10)) == 1
     store.close()
 
 
-def test_double_invalidation_transitions_to_drawing_board_and_rectifies():
+def test_double_invalidation_preserves_audit_and_creates_anchored_recovery(tmp_path, monkeypatch):
     from core import qf_selfaudit
     from core.store import Store
 
+    monkeypatch.setattr(qf_selfaudit, "_default_memory_path", lambda: tmp_path / "trader_memory.json")
     m = _market()
     store = Store(":memory:")
     now = 1_700_100_000_000
@@ -1608,14 +1611,37 @@ def test_double_invalidation_transitions_to_drawing_board_and_rectifies():
     m.spot.last = 111.0
     row, event = qf_selfaudit.monitor_horizon_plan(store, m, "4h", opened + 2 * HOUR)
     assert event == "DOUBLE INVALIDATION — DRAWING BOARD"
-    assert row["status"] == "DOUBLE INVALIDATION — DRAWING BOARD"
-    assert row["version"] == 0 and row["payload"] == payload
-    assert "double_invalidation_regime_shock" == row["outcome"]["root_cause"]
-    assert "rectification_summary" in row["outcome"]
+    assert row["status"] == "SCENARIO A ACTIVE"
+    assert row["version"] == 1
+    assert row["window_open_ms"] == opened
+    assert row["payload"]["window_open_ms"] == opened
+    assert row["payload"]["auto_recovery"]["failed_version"] == 0
+
+    history = store.qf_horizon_plans("4h", limit=10)
+    failed = next(item for item in history if item["version"] == 0)
+    assert failed["status"] == "DOUBLE INVALIDATION — DRAWING BOARD"
+    assert failed["scored_ms"] == opened + 2 * HOUR
+    assert failed["payload"] == payload
+    assert failed["outcome"]["double_invalidated"]
+    assert failed["outcome"]["scenario_a_breach_ms"] == opened + HOUR
+    assert failed["outcome"]["scenario_b_breach_ms"] == opened + 2 * HOUR
+    assert failed["outcome"]["tail_velocity_capture"]["updated"]
+    assert "rectification_summary" in failed["outcome"]
     assert store.qf_calibration_state("4h")["factor_multipliers"]["Momentum"] == 0.9
+    assert round(store.qf_calibration_state("4h")["velocity_elasticity"], 4) == \
+        failed["outcome"]["velocity_elasticity"]
     double_audit = next(item for item in store.qf_selfaudits("4h")
                         if item["source"] == "horizon_double")
     assert double_audit["outcome"]["double_invalidated"]
+    memory = qf_selfaudit.load_memory(tmp_path / "trader_memory.json")
+    memory_entry = next(item for item in memory["audit_entries"]
+                        if item["entry_id"] == f"horizon-double:4h:{opened}:v0")
+    assert memory_entry["details"]["failed_plan"] == payload
+    assert memory_entry["details"]["postmortem"]["double_invalidated"]
+    qf_selfaudit.record_audit_lesson(summary="later routine lesson", root_cause="routine")
+    retained = qf_selfaudit.load_memory(tmp_path / "trader_memory.json")
+    assert any(item.get("entry_id") == memory_entry["entry_id"]
+               for item in retained["audit_entries"])
     store.close()
 
 

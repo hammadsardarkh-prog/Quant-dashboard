@@ -2894,6 +2894,19 @@ def qf_horizon_audit_html(audit: dict) -> str:
                      "warn" if audit.get("mistake") else "neutral")
 
 
+def qf_auto_recovery_notice_html() -> str:
+    """Explain that a double-invalidated plan was retained and automatically replaced."""
+    message = (
+        "Both Scenario A and Scenario B invalidated — logging post-mortem to audit memory "
+        "and auto-recalibrating."
+    )
+    return card_html(
+        "Automatic plan recovery",
+        f"<p role='status'>{html.escape(message)}</p>",
+        "warn",
+    )
+
+
 def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     """Master overview for a dedicated 4h/1d/1w/1M quantitative forecast page."""
     if not sim or not sim.get("available"):
