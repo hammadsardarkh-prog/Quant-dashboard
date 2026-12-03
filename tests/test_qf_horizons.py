@@ -3,6 +3,7 @@ import json
 
 import numpy as np
 import pandas as pd
+import pytest
 
 from core import qf_horizons
 from core.data.types import (
@@ -131,6 +132,90 @@ def test_daily_horizon_uses_unified_simulation_without_replacing_store_plan():
     assert sim["projected_candle"] == "4h"
     assert len(sim["projected_candles"]) == 6
     assert plan["version"] == 0
+
+
+def test_monday_weekly_velocity_blocks_allocate_and_feed_active_daily_block():
+    from core.qf_selfaudit import ensure_horizon_plan
+    from core.store import Store
+
+    m = _market()
+    week_open, _ = qf_horizons.window_bounds("1w", 1_700_100_000_000)
+    monday_0500_pkt = week_open
+    assert qf_horizons.window_bounds("1d", monday_0500_pkt)[0] == week_open
+    bundle = qf_horizons.build_horizon_bundle(m, monday_0500_pkt, _daily_plan())
+    weekly = bundle["1w"]
+    blocks = weekly["daily_velocity_blocks"]
+
+    assert weekly["exact_level"] == weekly["exact_target_price"]
+    assert [block["day"] for block in blocks] == [
+        "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    assert sum(block["variance_weight"] for block in blocks) == pytest.approx(1.0)
+    repeated = qf_horizons.build_horizon_bundle(m, monday_0500_pkt, _daily_plan())
+    assert blocks == repeated["1w"]["daily_velocity_blocks"]
+    assert bundle["1d"]["weekly_velocity_block"] == blocks[0]
+    assert bundle["1d"]["weekly_velocity_confluence"]["allocated_level"] == blocks[0]["exact_level"]
+    assert bundle["1d"]["weekly_velocity_confluence"]["daily_expected_step_sigma"] > 0
+    sticky = panels.qf_monday_html(
+        {"weekly_bias": "RANGE", "week_ms": week_open}, weekly)
+    assert "Weekly Velocity Blocks" in sticky and "Pre-Allocated Velocity Level" in sticky
+    tuesday_table = panels._weekly_velocity_blocks_table(
+        blocks, now_ms=week_open + DAY)
+    assert "<td>COMPLETE</td>" in tuesday_table
+    assert "<td>ACTIVE</td>" in tuesday_table
+
+    store = Store(":memory:")
+    locked = ensure_horizon_plan(
+        store, m, "1w", monday_0500_pkt, prebuilt_payload=weekly)
+    changed = {**weekly, "daily_velocity_blocks": []}
+    repeated_lock = ensure_horizon_plan(
+        store, m, "1w", monday_0500_pkt, prebuilt_payload=changed)
+    assert repeated_lock["id"] == locked["id"]
+    assert repeated_lock["payload"]["daily_velocity_blocks"] == blocks
+    assert repeated_lock["payload"]["weekly_invalidation"] == weekly["invalidation"]
+    store.close()
+
+
+def test_daily_and_weekly_commit_one_exact_destination_without_target_split():
+    m = _market()
+    now = 1_700_100_000_000
+    bundle = qf_horizons.build_horizon_bundle(m, now, _daily_plan())
+
+    for horizon in ("1d", "1w"):
+        sim = bundle[horizon]
+        scenario = sim["scenario_a"]
+        assert scenario["exact_target_price"] == sim["exact_target_price"]
+        assert scenario["exact_target_time_pkt"] == sim["exact_target_time_pkt"]
+        assert not {"first_target", "second_target"}.intersection(scenario)
+        assert all("Target 1" not in line and "Target 2" not in line
+                   for line in sim["three_line_directive"])
+        rendered = panels.qf_horizon_overview_html(sim)
+        assert "Exact destination" in rendered
+        assert "Target 1" not in rendered and "Target 2" not in rendered
+
+
+def test_reversal_zones_follow_final_projected_extremes():
+    bundle = qf_horizons.build_horizon_bundle(_market(), 1_700_100_000_000)
+
+    for sim in bundle.values():
+        zones = sim["reversal_zones"]
+        high = float(sim["projected_high"]["price"])
+        low = float(sim["projected_low"]["price"])
+        assert (zones["short_zone"]["low"] + zones["short_zone"]["high"]) / 2 == pytest.approx(high)
+        assert (zones["long_zone"]["low"] + zones["long_zone"]["high"]) / 2 == pytest.approx(low)
+        assert sim["trade_zones"] == zones
+
+
+def test_ewma_impulse_retains_velocity_through_one_pause_bar():
+    spec = qf_horizons.HORIZONS["4h"]
+    cascade_returns = np.r_[np.zeros(12), np.full(3, 0.01)]
+    paused_returns = np.r_[cascade_returns, 0.0]
+
+    def velocity(returns):
+        close = 100.0 * np.exp(np.r_[0.0, np.cumsum(returns)])
+        frame = pd.DataFrame({"close": close})
+        return qf_horizons._velocity_metrics(frame, spec, 0.5, 0.5)["velocity_ratio"]
+
+    assert velocity(paused_returns) >= 0.80 * velocity(cascade_returns)
 
 
 def test_iv_missing_fallback_and_probability_bounds():
@@ -284,8 +369,9 @@ def test_horizon_sequence_chart_overlays_and_correlation():
             pkt_close = datetime.fromtimestamp(
                 (payload["window_close_ms"] + 5 * HOUR) / 1000, timezone.utc)
             assert f"{pkt_close:%Y-%m-%d %H:%M} PKT" in payload["three_line_directive"][2]
-            pkt_target = datetime.fromtimestamp(
-                (payload["primary_target"]["t_ms"] + 5 * HOUR) / 1000, timezone.utc)
+            target_ms = (payload["exact_target_time_ms"] if horizon == "1w"
+                         else payload["primary_target"]["t_ms"])
+            pkt_target = datetime.fromtimestamp((target_ms + 5 * HOUR) / 1000, timezone.utc)
             assert f"{pkt_target:%Y-%m-%d %H:%M} PKT" in payload["three_line_directive"][0]
         assert all("UTC" not in row["step"] for row in payload["step_breakdown"])
         assert all(isinstance(row["close"], (int, float)) for row in payload["step_breakdown"])
@@ -946,7 +1032,12 @@ def test_all_horizon_payloads_are_json_safe_and_breakdowns_complete():
     assert all(day in overview for day in ("Monday", "Tuesday", "Wednesday", "Thursday",
                                            "Friday", "Saturday", "Sunday"))
     assert "Projected high" in overview and "Projected low" in overview
-    assert "Expected sequence" in overview and "Short Zone" in overview and "Long Zone" in overview
+    assert "Expected sequence" not in overview
+    assert "Weekly Velocity Blocks" in overview
+    assert "Pre-Allocated Velocity Level" in overview
+    assert "Short Zone" in overview and "Long Zone" in overview
+    assert "Exact destination" in overview
+    assert "Target 1" not in overview and "Target 2" not in overview
     assert all(label in overview for label in (
         "Primary Call:", "Velocity &amp; Sigma Escalation:", "Hard Invalidation"))
     assert "Scenario A" in overview and "Scenario B" in overview
@@ -1091,7 +1182,12 @@ def test_open_alerts_use_unique_store_keys_for_all_horizons():
             store, m, fire_at, daily if horizon == "1d" else None)
         event = next(e for e in events if e.dedup_key == f"qf-horizon:{horizon}:{anchor}:open")
         assert "committed outlook · PKT" in event.headline
-        assert "first touch $" in event.headline and "expected close $" in event.headline
+        if horizon in ("1d", "1w"):
+            assert "one locked exact destination $" in event.headline
+            assert "first touch $" not in event.headline
+        else:
+            assert "first touch $" in event.headline
+        assert "expected close $" in event.headline
         assert "UTC" not in event.headline and " PKT" in event.headline
         assert "1. Primary Call:" in event.headline
         assert "2. Velocity & Sigma Escalation:" in event.headline
@@ -1218,6 +1314,67 @@ def test_horizon_grade_excludes_precreation_bars_and_uses_daily_monthly_candles(
     assert month["high"] == 130.0
     assert month["actual_start_ms"] == 2 * DAY
     assert month["actual_end_ms"] == 5 * DAY
+
+
+def test_daily_weekly_closed_forecasts_grade_exact_destination_and_update_kappa():
+    from core.qf_audit_team import rectify
+    from core.qf_selfaudit import grade_horizon_forecast
+
+    now = 1_700_100_000_000
+    daily_open, daily_close = qf_horizons.window_bounds("1d", now)
+    daily_frame = pd.DataFrame({
+        "timestamp": [daily_open + index * 4 * HOUR for index in range(6)],
+        "open": [100.0, 101.0, 103.0, 105.0, 108.0, 109.0],
+        "high": [101.0, 103.0, 105.0, 108.0, 110.0, 112.0],
+        "low": [99.0, 100.0, 102.0, 104.0, 107.0, 108.0],
+        "close": [101.0, 103.0, 105.0, 108.0, 109.0, 110.0],
+    })
+    daily_payload = {
+        "created_ms": daily_open, "origin": 100.0,
+        "exact_target_price": 110.0, "projected_close": {"price": 109.0},
+        "projected_high": {"price": 115.0}, "projected_low": {"price": 90.0},
+        "range_68": [90.0, 115.0], "directional_regime": "bullish",
+        "invalidation": {"below": 80.0}, "projected_candle_ms": 4 * HOUR,
+        "expected_step_sigma": 0.01,
+    }
+    daily_outcome = grade_horizon_forecast({
+        "horizon": "1d", "window_open_ms": daily_open,
+        "window_close_ms": daily_close, "created_ms": daily_open,
+        "payload": daily_payload,
+    }, {"4h": daily_frame})
+    assert daily_outcome["exact_level_error_pct"] == 0.0
+    assert daily_outcome["exact_target_touch_ms"] is not None
+    assert daily_outcome["scenario_a_hit"]
+
+    weekly_open, weekly_close = qf_horizons.window_bounds("1w", now)
+    weekly_frame = pd.DataFrame({
+        "timestamp": [weekly_open + index * DAY for index in range(7)],
+        "open": [100.0] * 7,
+        "high": [105.0, 107.0, 109.0, 112.0, 115.0, 118.0, 121.0],
+        "low": [95.0, 96.0, 97.0, 98.0, 99.0, 100.0, 101.0],
+        "close": [102.0, 104.0, 106.0, 110.0, 113.0, 116.0, 118.0],
+    })
+    weekly_payload = {
+        "created_ms": weekly_open, "origin": 100.0,
+        "exact_target_price": 120.0, "projected_close": {"price": 120.0},
+        "projected_high": {"price": 125.0}, "projected_low": {"price": 90.0},
+        "range_68": [90.0, 125.0], "directional_regime": "bullish",
+        "weekly_invalidation": {"below": 80.0}, "projected_candle_ms": DAY,
+        "expected_step_sigma": 0.01, "velocity_side": "UP",
+        "sigma1_up": 110.0, "sigma3_up": 125.0,
+    }
+    weekly_outcome = grade_horizon_forecast({
+        "horizon": "1w", "window_open_ms": weekly_open,
+        "window_close_ms": weekly_close, "created_ms": weekly_open,
+        "payload": weekly_payload,
+    }, {"1d": weekly_frame})
+    assert weekly_outcome["exact_level_error_pct"] == pytest.approx(-1.6667, abs=0.0001)
+    assert weekly_outcome["exact_target_touch_ms"] is not None
+    assert weekly_outcome["scenario_a_hit"]
+    audit = rectify(None, "1w", weekly_payload, weekly_outcome, "CLOSED", weekly_close)
+    assert audit["root_cause"] == "exact_destination_miss"
+    assert audit["tail_velocity_capture"]["exact_level_capture_ratio"] == pytest.approx(0.9)
+    assert audit["velocity_elasticity"] < 0.65
 
 
 def test_horizon_target_hit_status_is_permanent_after_pullback():

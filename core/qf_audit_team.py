@@ -18,6 +18,9 @@ def _bounded(value: float, lower: float, upper: float) -> float:
 def _root_cause(payload: dict, outcome: dict, status: str) -> str:
     if "DOUBLE INVALIDATION" in status.upper() or outcome.get("double_invalidated"):
         return "double_invalidation_regime_shock"
+    exact_error = outcome.get("exact_level_error_pct")
+    if exact_error is not None and abs(float(exact_error)) > 0.5:
+        return "exact_destination_miss"
     actual_high = float(outcome.get("actual_high") or outcome.get("high") or 0.0)
     actual_low = float(outcome.get("actual_low") or outcome.get("low") or 0.0)
     actual_close = float(outcome.get("close") or 0.0)
@@ -165,15 +168,28 @@ def rectify(store, horizon: str, payload: dict, outcome: dict,
         and outcome.get("actual_low", outcome.get("low")) is not None
         and origin > 0.0
     )
+    exact_target = payload.get("exact_target_price")
+    exact_displacement = (float(exact_target) - origin
+                          if exact_target is not None and origin > 0.0 else 0.0)
+    actual_displacement = actual_close - origin
+    has_exact_observation = (
+        str(horizon) in ("1d", "1w") and exact_target is not None
+        and outcome.get("close") is not None and abs(exact_displacement) > 1e-6
+    )
+    exact_capture_ratio = max(
+        actual_displacement / exact_displacement if exact_displacement else 0.0, 1e-6)
+    elasticity_capture_ratio = (exact_capture_ratio if has_exact_observation
+                                else tail_capture_ratio)
+    has_elasticity_observation = has_tail_observation or has_exact_observation
     elasticity_target = _bounded(
         old_elasticity * math.exp(
-            VELOCITY_ELASTICITY_ALPHA * math.log(max(tail_capture_ratio, 1e-6))),
+            VELOCITY_ELASTICITY_ALPHA * math.log(max(elasticity_capture_ratio, 1e-6))),
         VELOCITY_ELASTICITY_MIN, VELOCITY_ELASTICITY_MAX,
     )
     new_elasticity = _bounded(
         old_elasticity + VELOCITY_ELASTICITY_ALPHA
         * (elasticity_target - old_elasticity)
-        if has_tail_observation else old_elasticity,
+        if has_elasticity_observation else old_elasticity,
         VELOCITY_ELASTICITY_MIN, VELOCITY_ELASTICITY_MAX,
     )
 
@@ -219,6 +235,8 @@ def rectify(store, horizon: str, payload: dict, outcome: dict,
             "projected_tail_excursion": round(projected_tail_excursion, 6),
             "realized_tail_excursion": round(realized_tail_excursion, 6),
             "capture_ratio": round(tail_capture_ratio, 6),
-            "updated": bool(has_tail_observation),
+            "exact_level_capture_ratio": round(exact_capture_ratio, 6)
+            if has_exact_observation else None,
+            "updated": bool(has_elasticity_observation),
         },
     }

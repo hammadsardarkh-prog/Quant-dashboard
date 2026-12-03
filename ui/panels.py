@@ -2894,7 +2894,7 @@ def qf_horizon_audit_html(audit: dict) -> str:
                      "warn" if audit.get("mistake") else "neutral")
 
 
-def qf_horizon_overview_html(sim: dict) -> str:
+def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     """Master overview for a dedicated 4h/1d/1w/1M quantitative forecast page."""
     if not sim or not sim.get("available"):
         return card_html("Horizon master overview",
@@ -2973,7 +2973,8 @@ def qf_horizon_overview_html(sim: dict) -> str:
              + "</div>")
     sequence = sim.get("path_sequence") or {}
     first, second = sequence.get("first_target") or {}, sequence.get("second_target") or {}
-    if first and second:
+    single_destination = sim.get("horizon") in ("1d", "1w")
+    if first and second and not single_destination:
         first_time = first.get("time_pkt") or (
             at_label(int(first["t_ms"])) if first.get("t_ms") else "—")
         second_time = second.get("time_pkt") or (
@@ -2999,15 +3000,26 @@ def qf_horizon_overview_html(sim: dict) -> str:
             at_label(a_first.get("t_ms"), include_date) if a_first.get("t_ms") else "—")
         a_second_time = a_second.get("time_pkt") or (
             at_label(a_second.get("t_ms"), include_date) if a_second.get("t_ms") else "—")
-        body += (
-            "<div class='ti-wire-line'><strong>Scenario A · Locked at anchor</strong>"
-            f"<p>{html.escape(str(scenario_a.get('direction') or 'RANGE'))} "
-            f"{html.escape(str(scenario_a.get('sigma_band') or '1σ'))} · "
-            f"Target 1 {money(a_first.get('price'))} at {html.escape(str(a_first_time))} · "
-            f"Target 2 {money(a_second.get('price'))} at {html.escape(str(a_second_time))} · "
-            f"Expected close {money(scenario_a.get('expected_close'))}</p>"
-            f"<p>Invalidation A: {html.escape(levels_text(scenario_a.get('invalidation_a') or {}))}</p>"
-            "</div>")
+        if single_destination:
+            body += (
+                "<div class='ti-wire-line'><strong>Scenario A · Locked at anchor</strong>"
+                f"<p>{html.escape(str(scenario_a.get('direction') or 'RANGE'))} "
+                f"{html.escape(str(scenario_a.get('sigma_band') or '1σ'))} · "
+                f"Exact destination {money(scenario_a.get('exact_target_price', sim.get('exact_target_price')))} "
+                f"at {html.escape(str(scenario_a.get('exact_target_time_pkt') or sim.get('exact_target_time_pkt') or '—'))} · "
+                f"Expected close {money(scenario_a.get('expected_close'))}</p>"
+                f"<p>Invalidation: {html.escape(levels_text(scenario_a.get('invalidation') or scenario_a.get('invalidation_a') or {}))}</p>"
+                "</div>")
+        else:
+            body += (
+                "<div class='ti-wire-line'><strong>Scenario A · Locked at anchor</strong>"
+                f"<p>{html.escape(str(scenario_a.get('direction') or 'RANGE'))} "
+                f"{html.escape(str(scenario_a.get('sigma_band') or '1σ'))} · "
+                f"Target 1 {money(a_first.get('price'))} at {html.escape(str(a_first_time))} · "
+                f"Target 2 {money(a_second.get('price'))} at {html.escape(str(a_second_time))} · "
+                f"Expected close {money(scenario_a.get('expected_close'))}</p>"
+                f"<p>Invalidation A: {html.escape(levels_text(scenario_a.get('invalidation_a') or {}))}</p>"
+                "</div>")
     if scenario_b:
         trigger = (scenario_b.get("trigger") or {}).get("levels") or {}
         b_target = scenario_b.get("target") or {}
@@ -3039,6 +3051,9 @@ def qf_horizon_overview_html(sim: dict) -> str:
                  f"<tr><td>Long Zone</td><td>{money(long_zone.get('low'))}–{money(long_zone.get('high'))}</td>"
                  f"<td>{html.escape(long_zone.get('directive') or 'Support reversal')}</td></tr></tbody></table>")
         body += f"<p class='muted'>Whole-horizon invalidation: {html.escape(inv_text)}</p>"
+    if sim.get("horizon") == "1w" and sim.get("daily_velocity_blocks"):
+        body += _weekly_velocity_blocks_table(
+            sim.get("daily_velocity_blocks") or [], now_ms=now_ms)
     status = sim.get("plan_status")
     if status:
         body += f"<p class='muted'>Window status: <strong>{html.escape(str(status))}</strong></p>"
@@ -3167,7 +3182,35 @@ def qf_timeline_html(plan: dict, now_ms: int, h1=None, horizon_sim: dict | None 
     return card_html("Timeline", body)
 
 
-def qf_monday_html(week: dict | None) -> str:
+def _weekly_velocity_blocks_table(blocks: list[dict], now_ms: int | None = None) -> str:
+    money = lambda value: fmt_num(value, 0, "$") if value is not None else "—"  # noqa: E731
+    rows = []
+    for block in blocks:
+        bounds = block.get("block_range") or []
+        block_range = (f"{money(bounds[0])} – {money(bounds[1])}"
+                       if len(bounds) >= 2 else "—")
+        status = str(block.get("status") or "LOCKED")
+        if (now_ms is not None and block.get("window_open_ms") is not None
+                and block.get("window_close_ms") is not None):
+            block_open = int(block["window_open_ms"])
+            block_close = int(block["window_close_ms"])
+            status = ("COMPLETE" if now_ms >= block_close else
+                      "ACTIVE" if now_ms >= block_open else "UPCOMING")
+        rows.append(
+            "<tr>"
+            f"<td>{html.escape(str(block.get('day') or '—'))}</td>"
+            f"<td>{money(block.get('exact_level'))}</td>"
+            f"<td>{block_range}</td>"
+            f"<td>{html.escape(status)}</td>"
+            "</tr>")
+    return ("<div class='ti-wire-line'><strong>Weekly Velocity Blocks</strong>"
+            "<div style='overflow-x:auto'><table><thead><tr><th>Day</th>"
+            "<th>Pre-Allocated Velocity Level</th><th>Block Range</th><th>Status</th>"
+            f"</tr></thead><tbody>{''.join(rows)}</tbody></table></div></div>")
+
+
+def qf_monday_html(week: dict | None, horizon_plan: dict | None = None,
+                   now_ms: int | None = None) -> str:
     """The Sticky Monday Master Plan (Hammad, message 8, panel B): the week's bias, the dealers' walls and
     the baseline levels, anchored for the week."""
     from core.qf_alerts import at_label
@@ -3186,6 +3229,10 @@ def qf_monday_html(week: dict | None) -> str:
             + _kv("Dealer walls (put / call)", f"{money(put_wall)} / {money(call_wall)}")
             + _kv("Weekly view flips", money(week.get("invalidation")) if week.get("invalidation") else "—", "down")
             + "</div>")
+    blocks = ((horizon_plan or {}).get("daily_velocity_blocks")
+              or week.get("daily_velocity_blocks") or [])
+    if blocks:
+        body += _weekly_velocity_blocks_table(blocks, now_ms=now_ms)
     return card_html(f"Sticky Monday master plan · week of {at_label(week['week_ms']).split(' (')[0]}", body, tone)
 
 

@@ -242,7 +242,8 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     projected_close = (float(close_level.get("price")) if isinstance(close_level, dict)
                        and close_level.get("price") is not None
                        else float(close_level) if close_level is not None else None)
-    inv = payload.get("invalidation") or {}
+    inv = ((payload.get("weekly_invalidation") or payload.get("invalidation") or {})
+           if horizon == "1w" else payload.get("invalidation") or {})
     invalidation_held = True
     if inv.get("below") is not None:
         invalidation_held &= lo >= float(inv["below"])
@@ -274,6 +275,11 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     high_error_usd, high_error_pct = error(hi, projected_hi)
     low_error_usd, low_error_pct = error(lo, projected_lo)
     close_error_usd, close_error_pct = error(end, projected_close)
+    exact_level = ((audit_baseline.get("exact_target_price")
+                    or payload.get("exact_target_price"))
+                   if horizon in ("1d", "1w") else None)
+    exact_level = float(exact_level) if exact_level is not None else None
+    exact_level_error_usd, exact_level_error_pct = error(end, exact_level)
 
     def target_touch_ms(target: dict) -> int | None:
         if not isinstance(target, dict) or target.get("price") is None:
@@ -300,24 +306,38 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     sequence = payload.get("path_sequence") or {}
     first_target = sequence.get("first_target") or payload.get("first_target") or {}
     second_target = sequence.get("second_target") or payload.get("second_target") or {}
-    first_target_touch_ms = target_touch_ms(first_target)
-    second_target_touch_ms = target_touch_ms(second_target)
-    sequence_evaluated = (first_target_touch_ms is not None and second_target_touch_ms is not None
-                          and first_target_touch_ms != second_target_touch_ms)
-    sequence_hit = bool(sequence_evaluated and first_target_touch_ms < second_target_touch_ms)
+    exact_target = ({"price": exact_level,
+                     "name": "projected_high" if exact_level >= origin else "projected_low"}
+                    if exact_level is not None else {})
+    if horizon in ("1d", "1w") and exact_target:
+        exact_target_touch_ms = target_touch_ms(exact_target)
+        first_target_touch_ms = exact_target_touch_ms
+        second_target_touch_ms = None
+        sequence_evaluated = exact_target_touch_ms is not None
+        sequence_hit = bool(exact_target_touch_ms is not None)
+    else:
+        exact_target_touch_ms = None
+        first_target_touch_ms = target_touch_ms(first_target)
+        second_target_touch_ms = target_touch_ms(second_target)
+        sequence_evaluated = (first_target_touch_ms is not None and second_target_touch_ms is not None
+                              and first_target_touch_ms != second_target_touch_ms)
+        sequence_hit = bool(sequence_evaluated and first_target_touch_ms < second_target_touch_ms)
 
     target_hits = actual[
         (actual["high"].astype(float) >= projected_hi)
         | (actual["low"].astype(float) <= projected_lo)
     ]
-    target_hit_ms = (int(target_hits["timestamp"].astype("int64").iloc[0]) + bar_ms
+    target_hit_ms = (exact_target_touch_ms if horizon in ("1d", "1w") and exact_target
+                     else int(target_hits["timestamp"].astype("int64").iloc[0]) + bar_ms
                      if not target_hits.empty else None)
     scenario_a = payload.get("scenario_a") or {}
     a_targets = (
         scenario_a.get("first_target") or first_target,
         scenario_a.get("second_target") or second_target,
     )
-    scenario_a_hit = any(target_was_touched(target) for target in a_targets)
+    scenario_a_hit = (exact_target_touch_ms is not None
+                      if horizon in ("1d", "1w") and exact_target
+                      else any(target_was_touched(target) for target in a_targets))
     scenario_b_target = payload.get("scenario_b_target") or (
         payload.get("scenario_b_plan") or {}).get("target") or {}
     invalidation_a_breached = invalidation_hit(
@@ -371,6 +391,9 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         issues.append(f"low missed by {abs(low_error_pct):.2f}%")
     if close_error_pct is not None and abs(close_error_pct) > 0.5:
         issues.append(f"close error was {abs(close_error_pct):.2f}%")
+    if (horizon in ("1d", "1w") and exact_level_error_pct is not None
+            and abs(exact_level_error_pct) > 0.5):
+        issues.append(f"exact destination error was {abs(exact_level_error_pct):.2f}%")
     if not invalidation_held:
         issues.append("price breached invalidation")
     if sequence_evaluated and not sequence_hit:
@@ -400,11 +423,15 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         "low_error_pct": low_error_pct,
         "close_error_usd": close_error_usd,
         "close_error_pct": close_error_pct,
+        "exact_target_price": exact_level,
+        "exact_level_error_usd": exact_level_error_usd,
+        "exact_level_error_pct": exact_level_error_pct,
         "projected_close": projected_close,
         "sequence_hit": sequence_hit,
         "sequence_evaluated": bool(sequence_evaluated),
         "first_target_touch_ms": first_target_touch_ms,
         "second_target_touch_ms": second_target_touch_ms,
+        "exact_target_touch_ms": exact_target_touch_ms,
         "target_hit_ms": target_hit_ms,
         "scenario_a_hit": bool(scenario_a_hit),
         "scenario_b_recovery": bool(scenario_b_recovery),
@@ -755,7 +782,9 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
             return int(now_ms)
         return None
 
-    invalidation_a = payload.get("invalidation_a") or payload.get("invalidation") or {}
+    invalidation_a = (
+        payload.get("weekly_invalidation") if horizon == "1w" else None
+    ) or payload.get("invalidation_a") or payload.get("invalidation") or {}
     invalidation_b = payload.get("invalidation_b") or {}
     current_price = round(float(price), 2) if price is not None else None
     if status in ("ON-TRACK", "TARGET HIT", "INVALIDATED"):
@@ -808,7 +837,13 @@ def monitor_horizon_plan(store, m, horizon: str, now_ms: int,
 
     if status == "SCENARIO A ACTIVE":
         a = payload.get("scenario_a") or {}
-        targets = [a.get("first_target") or {}, a.get("second_target") or {}]
+        exact_target = payload.get("exact_target_price")
+        if horizon in ("1d", "1w") and exact_target is not None:
+            target_name = ("projected_high" if float(exact_target) >= float(
+                payload.get("origin") or price or exact_target) else "projected_low")
+            targets = [{"name": target_name, "price": exact_target}]
+        else:
+            targets = [a.get("first_target") or {}, a.get("second_target") or {}]
         if not any(targets):
             sequence = payload.get("path_sequence") or {}
             targets = [

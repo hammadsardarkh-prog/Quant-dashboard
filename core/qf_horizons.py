@@ -272,7 +272,7 @@ def _blended_annual_vol(sim: dict, horizon: str) -> float | None:
 
 def _velocity_metrics(df: pd.DataFrame, spec: HorizonSpec, rv_ann: float | None,
                       iv_ann: float | None) -> dict:
-    """Compare recent three-bar momentum with the IV/RV-blended expected step volatility."""
+    """Compare instantaneous and exponentially decayed impulse with expected step volatility."""
     closes = df["close"].astype(float).to_numpy()
     valid = closes[np.isfinite(closes) & (closes > 0)]
     returns = np.diff(np.log(valid))
@@ -291,9 +291,14 @@ def _velocity_metrics(df: pd.DataFrame, spec: HorizonSpec, rv_ann: float | None,
     expansion = 1.0
     if rv_ann is not None and iv_ann is not None and blended and blended > 0:
         expansion = math.sqrt(max(float(rv_ann), float(iv_ann)) / blended)
-    elapsed_bars = max(1, len(recent))
-    live_step_velocity = (abs(momentum) * math.sqrt(
-        spec.projected_candle_ms / (elapsed_bars * spec.bar_ms)) * expansion)
+    impulse_returns = returns[-12:]
+    decay = math.exp(-1.0 / 6.0)
+    impulse = sum(float(value) * decay ** (len(impulse_returns) - index - 1)
+                  for index, value in enumerate(impulse_returns))
+    instantaneous = abs(float(recent[-1])) if len(recent) else 0.0
+    impulse_velocity = max(instantaneous, abs(impulse))
+    live_step_velocity = (impulse_velocity * math.sqrt(
+        spec.projected_candle_ms / spec.bar_ms) * expansion)
     ratio = live_step_velocity / expected_step_sigma if expected_step_sigma > 0 else 0.0
     active_sigma_band = (
         f"{1.0 + 2.0 * max(0.0, math.tanh(math.log(max(ratio, 1e-6)))):.2f}σ")
@@ -844,11 +849,15 @@ def _precommit_scenarios(sim: dict) -> None:
     scenario_a = {
         "direction": direction,
         "sigma_band": str(sim.get("active_sigma_band") or "1σ"),
-        "first_target": dict(a_sequence.get("first_target") or {}),
-        "second_target": dict(a_sequence.get("second_target") or {}),
+        "exact_target_price": float(sim.get("exact_target_price") or close),
+        "exact_target_time_pkt": str(sim.get("exact_target_time_pkt") or "—"),
         "expected_close": round(float(close), 2),
+        "invalidation": invalidation_a,
         "invalidation_a": invalidation_a,
     }
+    if str(sim.get("horizon") or "") not in ("1d", "1w"):
+        scenario_a["first_target"] = dict(a_sequence.get("first_target") or {})
+        scenario_a["second_target"] = dict(a_sequence.get("second_target") or {})
     scenario_b = {
         "direction": b_direction,
         "trigger": {"condition": "invalidation_a breached",
@@ -885,6 +894,114 @@ def _trade_zones(projected_high: dict, projected_low: dict, invalidation: dict,
                          f"and holds above ${float(long_invalidation):,.0f}.",
         },
     }
+
+
+def _sync_reversal_zones(sim: dict) -> None:
+    high = sim.get("projected_high") or {}
+    low = sim.get("projected_low") or {}
+    if high.get("price") is None or low.get("price") is None:
+        return
+    close = float((sim.get("projected_close") or {}).get(
+        "price", (float(high["price"]) + float(low["price"])) / 2.0))
+    range_width = max(
+        0.0, float(high["price"]) - float(low["price"]),
+        abs(float(high["price"]) - close), abs(float(low["price"]) - close))
+    zones = _trade_zones(high, low, sim.get("invalidation") or {}, range_width)
+    sim["reversal_zones"] = json_safe_copy(zones)
+    sim["trade_zones"] = zones
+
+
+def _weekly_velocity_blocks(sim: dict, now_ms: int) -> list[dict]:
+    candles = sim.get("projected_candles") or []
+    if len(candles) != 7:
+        return []
+    variances = [max(float(candle.get("step_sigma") or 0.0) ** 2, 1e-12)
+                 for candle in candles]
+    total_variance = sum(variances)
+    weights = [variance / total_variance for variance in variances]
+    origin = float(sim.get("origin") or 0.0)
+    prior_close = origin
+    cumulative_weight = 0.0
+    weekly_close = float((sim.get("projected_close") or {}).get("price") or origin)
+    monthly_structure = float(sim.get("monthly_structure_drift") or 0.0)
+    structure_signal = math.tanh(2.0 * (
+        0.6 * float(sim.get("net_drift") or 0.0) + 0.4 * monthly_structure))
+    expansion = max(float(sim.get("velocity_expansion_factor") or 1.0), 0.0)
+    displacement = (weekly_close - origin) + (
+        origin * math.sqrt(total_variance) * (expansion - 1.0) * structure_signal)
+    half_width = max(origin * math.sqrt(total_variance), 0.01)
+    midpoint = (origin + weekly_close) / 2.0
+    exact_level = midpoint + half_width * math.tanh(
+        (origin + displacement - midpoint) / half_width)
+    blocks = []
+    week_open, _ = window_bounds("1w", now_ms)
+    day_open, _ = window_bounds("1d", now_ms)
+    active_index = max(0, min(6, (day_open - week_open) // DAY_MS))
+    day_names = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
+    for index, (day_name, weight, variance) in enumerate(zip(day_names, weights, variances)):
+        cumulative_weight += weight
+        target = origin + (exact_level - origin) * cumulative_weight
+        sigma = origin * math.sqrt(variance)
+        blocks.append({
+            "day": day_name,
+            "day_index": index,
+            "window_open_ms": week_open + index * DAY_MS,
+            "window_close_ms": week_open + (index + 1) * DAY_MS,
+            "variance_weight": weight,
+            "exact_level": round(exact_level if index == 6 else target, 2),
+            "block_range": [round(max(0.0, min(prior_close, target) - sigma), 2),
+                            round(max(prior_close, target) + sigma, 2)],
+            "status": ("COMPLETE" if index < active_index else
+                       "ACTIVE" if index == active_index else "UPCOMING"),
+        })
+        prior_close = target
+    sim["weekly_variance_budget"] = total_variance
+    sim["weekly_displacement_budget"] = exact_level - origin
+    sim["weekly_structure_signal"] = structure_signal
+    sim["exact_level"] = round(exact_level, 2)
+    sim["exact_target_price"] = round(exact_level, 2)
+    sim["exact_target_time_ms"] = week_open + WEEK_MS
+    pkt_close = datetime.fromtimestamp(
+        (week_open + WEEK_MS) / 1000 + 5 * 60 * 60, timezone.utc)
+    sim["exact_target_time_pkt"] = f"{pkt_close:%Y-%m-%d %H:%M} PKT"
+    sim["expected_close"] = round(exact_level, 2)
+    sim["weekly_invalidation"] = json_safe_copy(sim.get("invalidation") or {})
+    sim["daily_velocity_blocks"] = blocks
+    return blocks
+
+
+def _apply_exact_target(sim: dict, now_ms: int,
+                        higher_tf_context: dict[str, dict] | None = None) -> None:
+    horizon = str(sim.get("horizon") or "")
+    if horizon == "1w":
+        if not sim.get("daily_velocity_blocks"):
+            _weekly_velocity_blocks(sim, now_ms)
+        return
+    close = sim.get("projected_close") or {}
+    target_time = int(close.get("t_ms") or sim.get("window_close_ms") or now_ms)
+    exact_price = close.get("price")
+    if horizon == "1d":
+        week = (higher_tf_context or {}).get("1w") or {}
+        week_open, _ = window_bounds("1w", now_ms)
+        day_open, _ = window_bounds("1d", now_ms)
+        index = max(0, min(6, (day_open - week_open) // DAY_MS))
+        blocks = week.get("daily_velocity_blocks") or []
+        if index < len(blocks):
+            block = blocks[index]
+            sim["weekly_velocity_block"] = json_safe_copy(block)
+            sim["weekly_velocity_confluence"] = {
+                "allocated_level": block.get("exact_level"),
+                "daily_garch_sigma": float((sim.get("garch") or {}).get("rv_ann") or 0.0),
+                "daily_deribit_iv": sim.get("iv_ann"),
+                "daily_expected_step_sigma": sim.get("expected_step_sigma"),
+            }
+            exact_price = block.get("exact_level", exact_price)
+            target_time = int(block.get("window_close_ms") or target_time)
+    if exact_price is not None:
+        sim["exact_target_price"] = round(float(exact_price), 2)
+        sim["exact_target_time_ms"] = target_time
+        sim["exact_target_time_pkt"] = _pkt_time(target_time, horizon == "1w")
+        sim["expected_close"] = round(float(close.get("price") or exact_price), 2)
 
 
 def _structural_zones(m, horizon: str, spot: float, range_width: float) -> dict:
@@ -986,6 +1103,8 @@ def _three_line_directive(sim: dict) -> list[str]:
 
     first_time = directive_time(int(primary_time)) if primary_time else "—"
     second_time = directive_time(int(secondary_time)) if secondary_time else "—"
+    exact_price = sim.get("exact_target_price")
+    exact_time = str(sim.get("exact_target_time_pkt") or "—")
     elasticity = max(float(sim.get("velocity_elasticity") or 0.65), 1e-6)
     expansion_weight = max(0.0, min(
         1.0, (float(sim.get("velocity_expansion_factor") or 1.0) - 1.0) / elasticity))
@@ -1011,10 +1130,16 @@ def _three_line_directive(sim: dict) -> list[str]:
     refresh_ms = sim.get("window_close_ms")
     refresh = directive_time(int(refresh_ms)) if refresh_ms else "— PKT"
     invalidation_side = "below" if bullish else "above"
-    return [
+    primary_line = (
+        f"1. Primary Call: {direction} ±{band}; one locked exact destination "
+        f"{money(exact_price)} at {exact_time}; expected close {money(close)}. "
+        f"HTF bias: {higher_bias} ({alignment})."
+        if horizon in ("1d", "1w") and exact_price is not None else
         f"1. Primary Call: {direction} ±{band}; first touch {money(primary_price)} around "
         f"{first_time}; second rotation {money(secondary_price)} by {second_time}; "
-        f"expected close {money(close)}. HTF bias: {higher_bias} ({alignment}).",
+        f"expected close {money(close)}. HTF bias: {higher_bias} ({alignment}).")
+    return [
+        primary_line,
         f"2. Velocity & Sigma Escalation: {velocity:.2f}x normal — {velocity_label}; "
         f"{money(trigger_price)} triggers continuation into ±{trigger_band}.",
         f"3. Hard Invalidation & Refresh Anchor: thesis fails {invalidation_side} "
@@ -1185,6 +1310,9 @@ def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int,
         _sync_calendar_row(monthly, daily, int(monthly_index), velocity_shock)
     for child_name, parent_name in (("4h", "1d"), ("1d", "1w"), ("1w", "1M")):
         _expand_horizon_envelope(bundle.get(parent_name) or {}, bundle.get(child_name) or {})
+    if "1w" in (newly_built or set()) and weekly.get("available"):
+        weekly["weekly_invalidation"] = json_safe_copy(
+            weekly.get("invalidation") or {})
     for sim in bundle.values():
         if sim.get("available"):
             close = float((sim.get("projected_close") or {}).get(
@@ -1197,6 +1325,7 @@ def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int,
             sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
             if str(sim.get("horizon") or "") in (newly_built or set()):
                 _precommit_scenarios(sim)
+            _sync_reversal_zones(sim)
             sim["three_line_directive"] = _three_line_directive(sim)
 def _realistic_ohlc(open_price: float, close_price: float, high: float, low: float
                     ) -> tuple[float, float, float, float, str]:
@@ -1617,6 +1746,9 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                          or forward.get("origin") or 0.0)
             bundle[horizon] = _live_forward_overlay(
                 initial, forward, horizon, now_ms, spot)
+    for sim in bundle.values():
+        if sim.get("available"):
+            _sync_reversal_zones(sim)
     return bundle
 
 
@@ -1932,8 +2064,8 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
                 round(float(candle["high"]) + step_shift, 2), open_price, close_price)
             low_price = min(
                 round(float(candle["low"]) + step_shift, 2), open_price, close_price)
-            formation = _candle_formation(
-                open_price, high_price, low_price, close_price)
+            open_price, high_price, low_price, close_price, formation = _realistic_ohlc(
+                open_price, close_price, high_price, low_price)
             candle.update({
                 "open": open_price, "high": high_price, "low": low_price,
                 "close": close_price, "bullish": close_price >= open_price,
@@ -1973,6 +2105,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
             inherited_source = parent_name
             break
     inherited_levels = {}
+    monthly_context = (higher_tf_context or {}).get("1M") or {}
     if inherited_payload is not None:
         for key in ("projected_high", "projected_low", "projected_close"):
             level = inherited_payload.get(key) or {}
@@ -2040,6 +2173,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         "align_score": align_score,
         "drift_bias_adjustment": drift_bias_adjustment,
         "higher_timeframe_levels": inherited_levels,
+        "monthly_structure_drift": float(monthly_context.get("net_drift") or 0.0),
         "gamma": gamma,
         **velocity,
         "primary_target_side": primary_side,
@@ -2093,6 +2227,9 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     result["initial_audit_baseline"]["projected_close"] = json_safe_copy(
         result.get("projected_close") or {})
     _apply_htf_clamp_release(result, inherited_payload, spot)
+    _apply_exact_target(result, now_ms, higher_tf_context)
+    result["initial_audit_baseline"]["exact_target_price"] = result.get("exact_target_price")
+    result["initial_audit_baseline"]["exact_target_time_ms"] = result.get("exact_target_time_ms")
     final_close = float(result["projected_close"]["price"])
     result["path_sequence"] = _path_sequence(
         result["projected_high"], result["projected_low"], final_close, horizon,
@@ -2102,10 +2239,13 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     result["trade_zones"] = _trade_zones(
         result["projected_high"], result["projected_low"], invalidation,
         float(end_high68 - end_low68))
+    if horizon == "1w":
+        result["weekly_invalidation"] = json_safe_copy(invalidation)
     result["market_structure"] = _market_structure(
         spot, final_close, [end_low68, end_high68])
     result["structural_zones"] = _structural_zones(
         m, horizon, spot, float(end_high68 - end_low68))
+    _sync_reversal_zones(result)
     _precommit_scenarios(result)
     result["three_line_directive"] = _three_line_directive(result)
     return json_safe_copy(result)
