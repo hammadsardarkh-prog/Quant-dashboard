@@ -83,8 +83,8 @@ def test_papu_gemini_key_precedes_legacy_key(monkeypatch):
     assert gemini_api_key() == "papu-secret"
 
 
-def test_discord_brief_sends_intro_once_and_persists_the_flag():
-    from papu.discord_voice import INTRO_LINE, dispatch_papu_brief
+def test_discord_brief_sends_intro_once_and_persists_the_flag(monkeypatch):
+    from papu.discord_voice import INTRO_LINE, dispatch_papu_brief, resolve_discord_webhook
 
     memory = PapuMemory(path=":memory:", secrets={})
 
@@ -137,11 +137,18 @@ def test_discord_brief_sends_intro_once_and_persists_the_flag():
     assert len(client.messages) == 2
     assert client.messages[0].startswith(INTRO_LINE)
     assert INTRO_LINE not in client.messages[1]
-    assert "Bias: BULLISH" in client.messages[0]
-    assert "Weekly 1W" in client.messages[0]
-    assert "Swing 1–2D" in client.messages[0]
-    assert "Two-Message Conflict:" in client.messages[0]
+    assert "next 24 hours" in client.messages[0]
+    assert "Quant Forecast" in client.messages[0]
+    assert "Phase 1" not in client.messages[0]
+    assert "Structural read:" not in client.messages[0]
+    assert "Weekly_1W" not in client.messages[0]
+    assert "Two-Message Conflict:" not in client.messages[0]
     assert memory.get_state("intro_sent") == "1"
+    monkeypatch.setenv("PAPU_DISCORD_WEBHOOK_URL", "https://papu.test/webhook")
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://shared.test/webhook")
+    assert resolve_discord_webhook({"DISCORD_WEBHOOK_URL": "https://secret.test/webhook"}) == "https://papu.test/webhook"
+    monkeypatch.delenv("PAPU_DISCORD_WEBHOOK_URL")
+    assert resolve_discord_webhook({"DISCORD_WEBHOOK_URL": "https://secret.test/webhook"}) == "https://shared.test/webhook"
     memory.close()
 
 
@@ -265,10 +272,21 @@ def test_confluence_and_script_keep_quant_levels_exactly():
     assert scripts[1]["lower_bound"] == 90.0
     assert scripts[1]["invalidation_level"] == 88.0
     assert "12:00 PKT" in scripts[1]["phase_1_trap"]
-    assert "dealer call wall $110.00" in scripts[0]["structure_summary"]
-    assert "liquidation long pool $95.00" in scripts[0]["structure_summary"]
-    assert "taker flow buying" in scripts[0]["structure_summary"]
-    assert "funding +0.0100%" in scripts[0]["structure_summary"]
+    assert "dealer walls" in scripts[0]["structure_summary"]
+    assert "$110.00" in scripts[0]["structure_summary"]
+    assert len(puzzle["selected_confluences"]) <= 3
+    assert len(puzzle["selected_confluences"]) >= 2
+    combined_script = " ".join(
+        str(value) for script in scripts
+        for key, value in script.items()
+        if key in ("script_summary", "structure_summary", "phase_1_trap",
+                   "phase_2_trigger", "phase_3_landing")
+    )
+    for raw_token in (
+        "Weekly_1W", "Swing_1_2D", "Phase 1", "Structural read:",
+        "projected_high", "projected_low", "selling_fading",
+    ):
+        assert raw_token not in combined_script
 
 
 def test_active_market_narrative_keeps_short_horizon_opposition_countertrend():
@@ -288,9 +306,10 @@ def test_active_market_narrative_keeps_short_horizon_opposition_countertrend():
             "structure_summary": "",
         },
     ])
-    assert "Desk stance: bullish on the weekly path" in narrative
-    assert "Thesis invalidation: $88.00" in narrative
-    assert "countertrend sweep/pullback" in narrative
+    assert "market behaves bearish" in narrative
+    assert "next 24 hours" in narrative
+    assert "invalidation level" in narrative
+    assert "tactical" in narrative
     assert "Daily path is bearish" not in narrative
 
 

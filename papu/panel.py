@@ -90,7 +90,7 @@ def _submit_dropzone(memory, now_ms: int, youtube_url: str, audio_file) -> None:
 
 
 def render_papu_screen(m, now_ms: int) -> None:
-    st.subheader("Papu's Active Market Script — Weekly + 1–2 Day Swing + Intraday Path")
+    st.subheader("Papu's 24-Hour Market Behavior Outlook")
     try:
         memory = _papu_memory(os.environ.get("PAPU_MEMORY_PATH", ""))
     except Exception as exc:

@@ -12,6 +12,7 @@ INTRO_LINE = "Hello, this is Papu and your trading partner from now onward."
 MAX_DISCORD_CHARS = 1900
 ALLOWED_TRIGGERS = {
     "new weekly/1–2 day script opened",
+    "new 24-hour or intraday window opened",
     "active script invalidated",
     "closed window finished grading",
     "first introduction",
@@ -47,7 +48,18 @@ def resolve_discord_webhook(secrets: Mapping | None = None) -> str | None:
             import streamlit as st
             return resolve_discord_webhook(st.secrets)
         except Exception:
-            return None
+            pass
+        try:
+            from pathlib import Path
+            import tomllib
+            path = Path(".streamlit/secrets.toml")
+            if path.exists():
+                with path.open("rb") as handle:
+                    parsed = tomllib.load(handle)
+                return resolve_discord_webhook(parsed)
+        except Exception:
+            pass
+        return None
     return None
 
 
@@ -56,52 +68,20 @@ def _price(value) -> str:
 
 
 def format_papu_brief(scripts: list[dict], trigger: str) -> str:
-    lines = ["Papu market brief", f"Trigger: {trigger}"]
     by_mode = {script.get("horizon_mode"): script for script in scripts}
-    for mode, title in (("WEEKLY_1W", "Weekly 1W"),
-                        ("SWING_1_2D", "Swing 1–2D"),
-                        ("INTRADAY", "Intraday")):
-        script = by_mode.get(mode)
-        if script is None:
-            lines.extend((
-                "",
-                title,
-                "Bias: UNAVAILABLE",
-                "Phase 1 Trap: No directional script is available.",
-                "Phase 2 Trigger: Not applicable.",
-                "Phase 3 Landing: Not applicable.",
-                "Upper/Lower Bounds: unavailable / unavailable",
-                "Hard Invalidation: unavailable",
-            ))
-            continue
-        lines.extend((
-            "",
-            title,
-            f"Bias: {script.get('primary_bias', 'UNAVAILABLE')} · {script.get('archetype', 'N/A')}",
-            f"Path: {script.get('script_summary', 'N/A')}",
-            f"Phase 1 Trap: {script.get('phase_1_trap', 'N/A')}",
-            f"Phase 2 Trigger: {script.get('phase_2_trigger', 'N/A')}",
-            f"Phase 3 Landing: {script.get('phase_3_landing', 'N/A')}",
-            (f"Upper/Lower Bounds: {_price(script.get('upper_bound'))} / "
-             f"{_price(script.get('lower_bound'))}"),
-            f"Hard Invalidation: {_price(script.get('invalidation_level'))}",
-        ))
-        conflict = script.get("conflict_note")
-        if conflict:
-            lines.append(f"Two-Message Conflict: {conflict}")
-        structure = (script.get("confluence") or {}).get("structure_summary")
-        if structure:
-            lines.append(str(structure))
+    anchor = by_mode.get("SWING_1_2D") or by_mode.get("INTRADAY") or by_mode.get("WEEKLY_1W")
+    if anchor is None:
+        return "The next 24-hour Quant Forecast read is unavailable until a confirmed path is generated."
+    from papu.analyst_brain import active_market_narrative
+    self_correction = None
+    for script in scripts:
         outcome = script.get("outcome") or {}
-        if outcome:
-            verdict = str(outcome.get("verdict") or "GRADED")
-            lines.append(f"Closed-window grade: {verdict}")
-            if verdict == "MISSED":
-                lines.append(f"Went wrong: {outcome.get('mistake') or 'the prior path did not hold.'}")
-            lesson = outcome.get("lesson")
-            if lesson:
-                lines.append(f"Lesson: {lesson}")
-    return "\n".join(lines)
+        if not outcome.get("invalidation_held", True):
+            level = script.get("invalidation_level")
+            lesson = str(outcome.get("lesson") or "the prior read was invalidated.")
+            self_correction = f"The prior read failed at {_price(level)}. {lesson}"
+            break
+    return active_market_narrative(scripts, self_correction)
 
 
 def dispatch_papu_brief(memory, scripts: list[dict], trigger: str,
@@ -110,6 +90,8 @@ def dispatch_papu_brief(memory, scripts: list[dict], trigger: str,
                         client: httpx.Client | None = None) -> dict:
     """Send a brief, including Papu's intro exactly once after Discord accepts it."""
     webhook = webhook_url or resolve_discord_webhook(secrets)
+    print(f"Papu Discord webhook configured: {bool(webhook)}")
+    print(f"intro_sent state: {memory.get_state('intro_sent') or '0'}")
     if not webhook:
         return {"sent": False, "reason": "Discord webhook is not configured"}
     trigger_events = {part.strip() for part in str(trigger).split(";") if part.strip()}
@@ -132,6 +114,7 @@ def dispatch_papu_brief(memory, scripts: list[dict], trigger: str,
     http = client or httpx.Client(timeout=10.0)
     try:
         response = http.post(webhook, json={"content": content})
+        print(f"Discord HTTP status / dispatch result: {response.status_code}")
         if response.status_code >= 400:
             if intro_claimed:
                 memory.set_state("intro_sent", "0")
@@ -139,6 +122,7 @@ def dispatch_papu_brief(memory, scripts: list[dict], trigger: str,
             return {"sent": False, "reason": f"Discord returned HTTP {response.status_code}"}
         if intro_claimed:
             memory.set_state("intro_sent", "1")
+        print(f"intro_sent state: {memory.get_state('intro_sent') or '0'}")
         return {"sent": True, "intro_included": intro_claimed}
     except httpx.RequestError as exc:
         if intro_claimed:

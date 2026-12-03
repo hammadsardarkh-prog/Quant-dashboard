@@ -234,10 +234,18 @@ def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
     pieces = [options_piece, liquidation_piece, flow_piece, macro_piece]
     aligned = sum(piece["alignment"] == "aligned" for piece in pieces)
     conflicting = sum(piece["alignment"] == "conflicting" for piece in pieces)
+    priority = ("dealer_walls_gamma", "liquidation_magnets",
+                "order_flow_leverage", "macro_session")
+    piece_rank = {key: rank for rank, key in enumerate(priority)}
+    selected_confluences = sorted(
+        (piece for piece in pieces if piece["alignment"] == "aligned"),
+        key=lambda piece: piece_rank.get(piece["key"], 99),
+    )[:3]
     matched = _match_playbook(m, forecasts, mode, now_ms, walls, flow, bias)
     return {
         "mode": mode, "horizon": horizon, "bias": bias, "origin": origin,
         "projected_high": high, "projected_low": low, "pieces": pieces,
+        "selected_confluences": selected_confluences,
         "aligned_pieces": aligned, "conflicting_pieces": conflicting,
         "matched_playbook": matched,
     }
