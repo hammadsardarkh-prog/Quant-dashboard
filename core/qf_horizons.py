@@ -1237,6 +1237,59 @@ def _sync_targets_from_candles(sim: dict) -> None:
         horizon, candles, sim.get("volatility_schedule") or {})
 
 
+def _sync_session_windows(sim: dict) -> None:
+    if str(sim.get("horizon") or "") != "1d":
+        return
+    candles = sim.get("projected_candles") or []
+    day_open = int(sim.get("window_open_ms") or 0)
+    if not candles or not day_open:
+        sim["session_windows"] = []
+        return
+    now_ms = int(sim.get("live_projection_now_ms") or sim.get("created_ms") or day_open)
+    specs = (
+        ("05:00–09:00 PKT", 0, 4 * HOUR_MS),
+        ("09:00–18:00 PKT", 4 * HOUR_MS, 13 * HOUR_MS),
+        ("18:00–21:00 PKT", 13 * HOUR_MS, 16 * HOUR_MS),
+        ("21:00–01:00 PKT", 16 * HOUR_MS, 20 * HOUR_MS),
+    )
+    invalidation = json_safe_copy(sim.get("invalidation") or {})
+    windows = []
+    for label, start_offset, end_offset in specs:
+        start_ms = day_open + start_offset
+        end_ms = day_open + end_offset
+        overlapping = [
+            candle for candle in candles
+            if int(candle.get("timestamp_ms") or 0) < end_ms
+            and int(candle.get("end_ms") or 0) > start_ms
+        ]
+        if not overlapping:
+            continue
+        high_candle = max(overlapping, key=lambda candle: float(candle.get("high") or 0.0))
+        low_candle = min(overlapping, key=lambda candle: float(candle.get("low") or 0.0))
+        high_time = _clip(
+            float(high_candle.get("end_ms") or start_ms), start_ms, end_ms)
+        low_time = _clip(
+            float(low_candle.get("end_ms") or start_ms), start_ms, end_ms)
+        windows.append({
+            "label": label,
+            "start_ms": start_ms,
+            "end_ms": end_ms,
+            "status": ("ACTIVE" if start_ms <= now_ms < end_ms
+                       else "PENDING" if now_ms < start_ms else "COMPLETE"),
+            "projected_high": {
+                "price": round(float(high_candle["high"]), 2),
+                "t_ms": int(high_time),
+            },
+            "projected_low": {
+                "price": round(float(low_candle["low"]), 2),
+                "t_ms": int(low_time),
+            },
+            "invalidation": json_safe_copy(invalidation),
+            "target_timestamps": {"high": int(high_time), "low": int(low_time)},
+        })
+    sim["session_windows"] = windows
+
+
 def _enforce_4h_path(sim: dict, daily: dict | None = None) -> None:
     """Keep hourly steps monotone toward the locked destination and inside their envelope."""
     candles = sim.get("projected_candles") or []
@@ -1255,7 +1308,22 @@ def _enforce_4h_path(sim: dict, daily: dict | None = None) -> None:
                 or daily_invalidation.get("above") is not None
                 and target >= float(daily_invalidation["above"])):
             raise ValueError("4h destination breaches active 1d invalidation")
-    side = str(sim.get("primary_target_side") or sim.get("velocity_side") or "").upper()
+        if not daily.get("projected_candles"):
+            regime_side = {"bullish": "UP", "bearish": "DOWN"}.get(
+                str(daily.get("directional_regime") or "").lower())
+            if regime_side is not None:
+                side = regime_side
+                sim["primary_target_side"] = regime_side
+                target = (max(target, round(origin + 0.01, 2)) if side == "UP"
+                          else min(target, round(origin - 0.01, 2)))
+            else:
+                side = str(sim.get("primary_target_side")
+                           or sim.get("velocity_side") or "").upper()
+        else:
+            side = str(sim.get("primary_target_side")
+                       or sim.get("velocity_side") or "").upper()
+    else:
+        side = str(sim.get("primary_target_side") or sim.get("velocity_side") or "").upper()
     path_side = "DOWN" if target < origin else "UP" if target > origin else side
     sim["exact_target_price"] = round(target, 2)
     previous_close = origin
@@ -1321,13 +1389,15 @@ def _enforce_4h_path(sim: dict, daily: dict | None = None) -> None:
     sim["expected_close"] = round(target, 2)
     invalidation = dict(sim.get("invalidation") or {})
     if side == "DOWN":
-        invalidation["above"] = max(
+        invalidation.pop("below", None)
+        invalidation["above"] = round(max(
             float(invalidation.get("above") or -math.inf),
-            float(sim["projected_high"]["price"]))
+            origin, float(sim["projected_high"]["price"])) + 0.01, 2)
     elif side == "UP":
-        invalidation["below"] = min(
+        invalidation.pop("above", None)
+        invalidation["below"] = round(min(
             float(invalidation.get("below") or math.inf),
-            float(sim["projected_low"]["price"]))
+            origin, float(sim["projected_low"]["price"])) - 0.01, 2)
     sim["invalidation"] = invalidation
     _scale_directional_candles(sim)
     sim["projected_close"] = {
@@ -1777,6 +1847,17 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
             candle["timestamp_ms"] = end_ms
             candle["end_ms"] = end_ms
             candle["time_pkt"] = _pkt_time(end_ms)
+    elif horizon == "1d":
+        step_ms = 4 * HOUR_MS
+        elapsed_steps = int(max(
+            0, min(len(original_candles), (int(now_ms) - opening) // step_ms)))
+        completed = json_safe_copy(original_candles[:elapsed_steps])
+        for index, candle in enumerate(completed):
+            start_ms = opening + index * step_ms
+            end_ms = min(start_ms + step_ms, closing)
+            candle["timestamp_ms"] = start_ms
+            candle["end_ms"] = end_ms
+            candle["time_pkt"] = _pkt_time(start_ms)
     else:
         completed = [
             candle for candle in original_candles
@@ -1792,7 +1873,7 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
 
     tail = []
     for index in range(remaining_count):
-        source_index = completed_count + index if horizon == "4h" else index
+        source_index = completed_count + index if horizon in ("4h", "1d") else index
         source = (forward_candles[min(source_index, len(forward_candles) - 1)]
                   if forward_candles else {})
         if horizon == "4h":
@@ -1806,10 +1887,16 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
         else:
             start_ms = int(now_ms + (closing - now_ms) * index / remaining_count)
             end_ms = int(now_ms + (closing - now_ms) * (index + 1) / remaining_count)
-        open_price = (float(completed[-1].get("close") or spot) if horizon == "4h" and index == 0
-                      and completed else transform(source.get("open", forward_origin)))
-        if horizon == "4h" and index > 0:
+        if horizon == "4h" and index == 0 and completed:
+            open_price = float(completed[-1].get("close") or spot)
+        elif horizon == "1d" and index == 0:
+            open_price = float(
+                (original_candles[completed_count].get("open") if completed_count
+                 < len(original_candles) else source.get("open")) or spot)
+        elif horizon in ("4h", "1d") and index > 0:
             open_price = float(tail[-1]["close"])
+        else:
+            open_price = transform(source.get("open", forward_origin))
         close_price = transform(source.get("close", forward_origin))
         source_open = float(source.get("open") or forward_origin)
         high_price = max(
@@ -1818,6 +1905,9 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
         low_price = min(
             transform(source.get("low", forward_origin)) + open_price - transform(source_open),
             open_price, close_price)
+        if horizon == "1d" and index == 0:
+            high_price = max(high_price, spot)
+            low_price = min(low_price, spot)
         source_sigma = float(source.get("step_sigma") or 0.0)
         source_baseline_sigma = float(source.get("baseline_sigma") or source_sigma)
         tail.append({
@@ -1893,6 +1983,7 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
     original.update({
         "live_origin": round(spot, 2),
         "live_forward_projection": True,
+        "live_projection_now_ms": int(now_ms),
         "remaining_time_fraction": remaining_fraction,
         "projected_candles": candles,
         "projected_high": {
@@ -1923,9 +2014,21 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
                 "net_drift", "directional_regime", "higher_timeframe_bias",
                 "higher_tf_alignment", "momentum_persistence",
                 "follow_through_discount", "z_follow_through",
-                "drift_bias_adjustment", "sigma_calibration_multiplier"):
+                "drift_bias_adjustment", "sigma_calibration_multiplier",
+                "invalidation"):
         if key in forward:
             original[key] = json_safe_copy(forward[key])
+    if horizon in ("4h", "1d"):
+        fixed_times = [int(candle.get("end_ms") or closing) for candle in candles]
+        original["timestamps"] = fixed_times
+        original["step_timestamps"] = fixed_times
+    if horizon == "4h":
+        _enforce_4h_path(original)
+        _precommit_scenarios(original)
+        projected_close = float(
+            (original.get("projected_close") or {}).get("price") or spot)
+    elif horizon == "1d":
+        _sync_session_windows(original)
     original["range_68"] = list(original.get("range_68") or [projected_low, projected_high])
     original["range_95"] = list(original.get("range_95") or [projected_low, projected_high])
     original["range997"] = list(original.get("range997") or [projected_low, projected_high])
@@ -2069,6 +2172,8 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                 sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
                 _precommit_scenarios(sim)
                 sim["three_line_directive"] = _three_line_directive(sim)
+            elif sim.get("horizon") == "1d":
+                _sync_session_windows(sim)
             _sync_reversal_zones(sim)
     daily = bundle.get("1d") or {}
     daily_candles = daily.get("projected_candles") or []
@@ -2622,6 +2727,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     _enforce_4h_path(result, (higher_tf_context or {}).get("1d") if horizon == "4h" else None)
     if horizon == "1d":
         _scale_directional_candles(result)
+        _sync_session_windows(result)
     result["initial_audit_baseline"]["projected_high"] = json_safe_copy(
         result.get("projected_high") or {})
     result["initial_audit_baseline"]["projected_low"] = json_safe_copy(
