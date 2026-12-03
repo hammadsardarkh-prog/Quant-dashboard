@@ -23,7 +23,7 @@ from papu.audit_bridge import (
     qf_audit_advisory,
 )
 from papu.confluence_puzzle import synthesize
-from papu.discord_voice import dispatch_papu_brief
+from papu.discord_voice import dispatch_papu_brief, resolve_discord_webhook
 from papu.memory import PapuMemory, resolve_turso_settings
 from papu.quant_reader import read_quant_context
 from papu.self_trainer import run_if_due
@@ -154,7 +154,6 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
         opened_keys = {
             (script["horizon_mode"], int(script["window_open_ms"]))
             for script in created_scripts
-            if script["horizon_mode"] in ("WEEKLY_1W", "SWING_1_2D")
         }
         opened_ids = {
             row["id"] for row in memory.calls(limit=500)
@@ -167,7 +166,7 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
         if message_ids or intro_pending:
             trigger_parts = []
             if opened_ids:
-                trigger_parts.append("new weekly/1–2 day script opened")
+                trigger_parts.append("new 24-hour or intraday window opened")
             if invalidated_calls:
                 trigger_parts.append("active script invalidated")
             elif graded:
@@ -222,6 +221,7 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
             "papu_memory_backend": getattr(memory, "backend", "injected"),
             "qf_store_backend": getattr(qf_store, "backend", "injected"),
             "credential_source": credential_source,
+            "intro_sent_state": memory.get_state("intro_sent") or "0",
         }
         LOGGER.info("%s", json.dumps(result, sort_keys=True, default=str))
         return result
@@ -238,7 +238,13 @@ def main() -> int:
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
     try:
-        run_cycle()
+        webhook = resolve_discord_webhook()
+        print(f"Papu Discord webhook configured: {bool(webhook)}")
+        result = run_cycle()
+        dispatch = result.get("discord_dispatch") or {}
+        print(f"intro_sent state: {result.get('intro_sent_state') or '0'}")
+        print("Discord HTTP status / dispatch result: "
+              f"{dispatch.get('reason', 'completed')}")
     except Exception:
         LOGGER.exception("Papu cycle failed.")
         return 1

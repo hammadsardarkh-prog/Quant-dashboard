@@ -32,8 +32,9 @@ Offline UI check without network: `TI_OFFLINE_FIXTURES=1 .venv/Scripts/python -m
 
 ## Papu
 
-Papu is a standalone Chief Quantitative Analyst. The minimalist screen shows one weekly, 1–2 day, and
-intraday market path plus a single YouTube/audio drop-zone; its local memory database is
+Papu is a standalone Chief Quantitative Analyst. The minimalist screen shows one 24-hour market behavior
+outlook anchored by the Quant Forecast 1d path, framed by weekly structure and 4-hour intraday timing,
+plus a single YouTube/audio drop-zone; its local memory database is
 `papu_memory/papu.sqlite` (ignored by Git). Papu reads Quant Forecast through read-only interfaces and
 never shares the dashboard's storage adapter. Configure `PAPU_TURSO_DATABASE_URL` and
 `PAPU_TURSO_AUTH_TOKEN` for a dedicated Papu database; otherwise the regular `TURSO_*` credentials
