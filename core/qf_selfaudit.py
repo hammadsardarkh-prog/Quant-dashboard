@@ -7,6 +7,17 @@ from pathlib import Path
 from typing import Any
 
 import numpy as np
+from core.qf_audit_team import (
+    DRIFT_MAX,
+    DRIFT_MIN,
+    SIGMA_MAX,
+    SIGMA_MIN,
+    VELOCITY_ELASTICITY_DEFAULT,
+    VELOCITY_ELASTICITY_MAX,
+    VELOCITY_ELASTICITY_MIN,
+    clamp_calibration,
+)
+
 GRAVITY_LABELS = ("est. liquidation zone", "air pocket", "call wall", "put wall", "gamma flip")
 WIDE_X, NARROW_X = 1.25, 0.75
 LOOKBACK_DAYS = 3
@@ -447,8 +458,20 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
                   if not issues else issues[0])
     lesson = (f"{horizon} forecast matched direction, levels, close, sequence and volatility."
               if not issues else f"{horizon} forecast: " + "; ".join(issues) + ".")
+    verdict = ("INVALIDATED" if double_invalidated or not invalidation_held
+               else "MET" if not issues else "MISSED")
     outcome = {
-        "verdict": "MET" if not issues else "MISSED",
+        "horizon": horizon,
+        "window_open_ms": window_open,
+        "origin": origin,
+        "locked_exact_target": exact_level,
+        "projected_high": round(projected_hi, 2),
+        "projected_low": round(projected_lo, 2),
+        "projected_close": projected_close,
+        "realized_high": round(hi, 2),
+        "realized_low": round(lo, 2),
+        "realized_close": round(end, 2),
+        "verdict": verdict,
         "root_cause": root_cause,
         "direction_hit": bool(direction_hit),
         "predicted_direction": predicted_direction,
@@ -502,7 +525,8 @@ def get_calibrated_sigma_multiplier(store, horizon: str) -> dict[str, Any]:
     """Blend recent realized ranges with a neutral prior and estimate directional close drift."""
     if store is None:
         return {"sigma_multiplier": 1.0, "drift_bias_adjustment": 0.0, "samples": 0,
-                "factor_weight_multipliers": {}, "velocity_elasticity": 0.65}
+                "factor_weight_multipliers": {},
+                "velocity_elasticity": VELOCITY_ELASTICITY_DEFAULT}
     ratios = []
     drift_errors = []
     for row in store.qf_selfaudits(horizon=horizon, limit=1000):
@@ -537,7 +561,7 @@ def get_calibrated_sigma_multiplier(store, horizon: str) -> dict[str, Any]:
     sigma_multiplier = 1.0
     for ratio in reversed(ratios):
         sigma_multiplier = 0.75 * sigma_multiplier + 0.25 * ratio
-        sigma_multiplier = max(0.85, min(1.35, sigma_multiplier))
+        sigma_multiplier = clamp_calibration(sigma_multiplier, SIGMA_MIN, SIGMA_MAX)
     drift_bias_adjustment = 0.0
     if drift_errors:
         signs = [1 if error > 0 else -1 for error in drift_errors if error != 0]
@@ -546,18 +570,22 @@ def get_calibrated_sigma_multiplier(store, horizon: str) -> dict[str, Any]:
             consistency = sum(sign == dominant_sign for sign in signs) / len(signs)
             if consistency >= 0.60:
                 mean_error = sum(drift_errors) / len(drift_errors)
-                drift_bias_adjustment = max(-0.15, min(0.15, mean_error * 0.25))
+                drift_bias_adjustment = clamp_calibration(
+                    mean_error * 0.25, DRIFT_MIN, DRIFT_MAX)
     state = (store.qf_calibration_state(horizon)
              if hasattr(store, "qf_calibration_state") else None)
     if state:
-        sigma_multiplier = max(0.85, min(1.35, float(state["sigma_multiplier"])))
-        drift_bias_adjustment = max(
-            -0.25, min(0.25, float(state["drift_bias_adjustment"])))
+        sigma_multiplier = clamp_calibration(
+            state.get("sigma_multiplier", 1.0), SIGMA_MIN, SIGMA_MAX)
+        drift_bias_adjustment = clamp_calibration(
+            state.get("drift_bias_adjustment", 0.0), DRIFT_MIN, DRIFT_MAX)
     try:
-        velocity_elasticity = float((state or {}).get("velocity_elasticity", 0.65))
+        velocity_elasticity = float(
+            (state or {}).get("velocity_elasticity", VELOCITY_ELASTICITY_DEFAULT))
     except (TypeError, ValueError):
-        velocity_elasticity = 0.65
-    velocity_elasticity = max(0.25, min(1.25, velocity_elasticity))
+        velocity_elasticity = VELOCITY_ELASTICITY_DEFAULT
+    velocity_elasticity = clamp_calibration(
+        velocity_elasticity, VELOCITY_ELASTICITY_MIN, VELOCITY_ELASTICITY_MAX)
     return {
         "sigma_multiplier": round(sigma_multiplier, 4),
         "drift_bias_adjustment": round(drift_bias_adjustment, 4),
@@ -709,17 +737,18 @@ def previous_window_verdict(store, horizon: str, now_ms: int) -> dict | None:
     high = accuracy("high_error_pct", "projected_high", "actual_high")
     low = accuracy("low_error_pct", "projected_low", "actual_low")
     close = accuracy("close_error_pct", "projected_close", "close")
-    met = (str(outcome.get("verdict")).upper() == "MET"
-           if outcome.get("verdict") is not None else
-           bool(outcome.get("high_hit") and outcome.get("low_hit")
-                and close is not None and close >= 99.5))
+    verdict = str(outcome.get("verdict") or "").upper()
+    if verdict not in ("MET", "MISSED", "INVALIDATED"):
+        verdict = ("MET" if outcome.get("high_hit") and outcome.get("low_hit")
+                   and close is not None and close >= 99.5 else "MISSED")
+    met = verdict == "MET"
     payload = row.get("payload") or {}
     return {
         "horizon": horizon,
         "window_open_ms": int(row.get("window_open_ms") or 0),
         "window_close_ms": int(row.get("window_close_ms") or 0),
         "met": met,
-        "verdict": "MET" if met else "MISSED",
+        "verdict": verdict,
         "high_accuracy_pct": high,
         "low_accuracy_pct": low,
         "close_accuracy_pct": close,
