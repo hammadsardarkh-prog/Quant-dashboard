@@ -112,6 +112,13 @@ def test_discord_brief_sends_intro_once_and_persists_the_flag(monkeypatch):
         "lower_bound": 90,
         "invalidation_level": 85,
         "conflict_note": "Flip only below $85.",
+        "confluence": {
+            "origin": 100,
+            "projected_close": {"price": 105},
+            "momentum_12h_pct": 0.5,
+            "realized_range_24h_pct": 20,
+            "puzzle": {"bias": "BULLISH", "pieces": [], "selected_confluences": []},
+        },
     }
     weekly_script = {
         **script,
@@ -121,10 +128,10 @@ def test_discord_brief_sends_intro_once_and_persists_the_flag(monkeypatch):
 
     first = dispatch_papu_brief(
         memory, [weekly_script, script], "new weekly/1–2 day script opened",
-        webhook_url="https://discord.test/webhook", client=client)
+        webhook_url="https://discord.test/webhook", client=client, spot_price=100)
     second = dispatch_papu_brief(
         memory, [weekly_script, script], "new weekly/1–2 day script opened",
-        webhook_url="https://discord.test/webhook", client=client)
+        webhook_url="https://discord.test/webhook", client=client, spot_price=100)
     rejected = dispatch_papu_brief(
         memory, [script], "new playbook trigger",
         webhook_url="https://discord.test/webhook", client=client)
@@ -137,8 +144,13 @@ def test_discord_brief_sends_intro_once_and_persists_the_flag(monkeypatch):
     assert len(client.messages) == 2
     assert client.messages[0].startswith(INTRO_LINE)
     assert INTRO_LINE not in client.messages[1]
-    assert "next 24 hours" in client.messages[0]
-    assert "Quant Forecast" in client.messages[0]
+    brief = client.messages[0].removeprefix(INTRO_LINE + "\n\n")
+    assert brief.startswith("Market Update:\n")
+    assert "\n\nUpside: " in brief
+    assert "\nDownside: " in brief
+    assert "$100.00" in brief
+    assert len(brief.split("\n\nUpside:")[0].splitlines()[1:]) == 4
+    assert 55 <= len(" ".join(brief.split("\n\nUpside:")[0].splitlines()[1:]).split()) <= 85
     assert "Phase 1" not in client.messages[0]
     assert "Structural read:" not in client.messages[0]
     assert "Weekly_1W" not in client.messages[0]
@@ -272,7 +284,7 @@ def test_confluence_and_script_keep_quant_levels_exactly():
     assert scripts[1]["lower_bound"] == 90.0
     assert scripts[1]["invalidation_level"] == 88.0
     assert "12:00 PKT" in scripts[1]["phase_1_trap"]
-    assert "dealer walls" in scripts[0]["structure_summary"]
+    assert "dealer levels" in scripts[0]["structure_summary"]
     assert "$110.00" in scripts[0]["structure_summary"]
     assert len(puzzle["selected_confluences"]) <= 3
     assert len(puzzle["selected_confluences"]) >= 2
@@ -289,28 +301,66 @@ def test_confluence_and_script_keep_quant_levels_exactly():
         assert raw_token not in combined_script
 
 
-def test_active_market_narrative_keeps_short_horizon_opposition_countertrend():
+def test_active_market_narrative_is_strict_live_spot_partner_format():
     from papu.analyst_brain import active_market_narrative
 
     narrative = active_market_narrative([
         {
-            "horizon_mode": "WEEKLY_1W", "primary_bias": "BULLISH",
-            "invalidation_level": 88.0, "script_summary": "Weekly path is bullish.",
-            "phase_1_trap": "Weekly sweep.", "phase_2_trigger": "Weekly reclaim.",
-            "phase_3_landing": "Weekly high.", "structure_summary": "Dealer call wall at $110.",
-        },
-        {
             "horizon_mode": "SWING_1_2D", "primary_bias": "BEARISH",
-            "script_summary": "Daily path is bearish.", "phase_1_trap": "Daily flush.",
-            "phase_2_trigger": "Daily break.", "phase_3_landing": "Daily low.",
-            "structure_summary": "",
+            "upper_bound": 110.0, "lower_bound": 90.0, "invalidation_level": 112.0,
+            "phase_1_trap": "Phase 1 projected_high selling_fading",
+            "phase_2_trigger": "Phase 2 raw_metric=12.4",
+            "phase_3_landing": "Phase 3 old saved text",
+            "confluence": {
+                "origin": 100.0,
+                "projected_close": {"price": 94.0},
+                "momentum_12h_pct": -0.5,
+                "realized_range_24h_pct": 18.0,
+                "puzzle": {
+                    "bias": "BEARISH",
+                    "pieces": [
+                        {"key": "dealer_walls_gamma", "alignment": "aligned",
+                         "evidence": {"call_wall": 110.0, "put_wall": 90.0}},
+                        {"key": "liquidation_magnets", "alignment": "aligned",
+                         "evidence": {
+                             "long_clusters": [{"price": 88.0}],
+                             "short_clusters": [{"price": 108.0}],
+                         }},
+                        {"key": "order_flow_leverage", "alignment": "aligned",
+                         "evidence": {"delta_trend": "selling_fading"}},
+                    ],
+                    "selected_confluences": [
+                        {"key": "dealer_walls_gamma", "alignment": "aligned",
+                         "evidence": {"call_wall": 110.0, "put_wall": 90.0}},
+                        {"key": "liquidation_magnets", "alignment": "aligned",
+                         "evidence": {
+                             "long_clusters": [{"price": 88.0}],
+                             "short_clusters": [{"price": 108.0}],
+                         }},
+                        {"key": "order_flow_leverage", "alignment": "aligned",
+                         "evidence": {"delta_trend": "selling_fading"}},
+                    ],
+                },
+            },
         },
-    ])
-    assert "market behaves bearish" in narrative
-    assert "next 24 hours" in narrative
-    assert "invalidation level" in narrative
-    assert "tactical" in narrative
-    assert "Daily path is bearish" not in narrative
+    ], spot_price=98.0)
+    lines = narrative.splitlines()
+    body = lines[1:5]
+    assert lines[0] == "Market Update:"
+    assert len(body) == 4
+    assert lines[5] == ""
+    assert lines[6].startswith("Upside: ")
+    assert lines[7].startswith("Downside: ")
+    assert 55 <= len(" ".join(body).split()) <= 85
+    assert "trading at $98.00" in body[0]
+    assert "tracking within" in body[1]
+    assert "next 12–24 hours" in body[2]
+    assert "tomorrow's recovery window" in body[2]
+    assert "110.00" in lines[6] and "112.00" in lines[6]
+    assert "90.00" in lines[7] and "88.00" in lines[7]
+    for raw_token in ("Phase", "projected_high", "selling_fading", "raw_metric", "self-correction"):
+        assert raw_token.lower() not in narrative.lower()
+    assert lines[6].count("$110.00") == 1
 
 
 def test_quant_reader_uses_only_readonly_plan_and_audit_interfaces(monkeypatch):
@@ -326,7 +376,7 @@ def test_quant_reader_uses_only_readonly_plan_and_audit_interfaces(monkeypatch):
 
         def qf_horizon_plan(self, horizon, window_open_ms):
             self.reads.append((horizon, window_open_ms))
-            return None
+            raise AssertionError("Papu must not replay a stored horizon plan")
 
     t_ms = 1_700_000_000_000
     sim = {
@@ -343,7 +393,7 @@ def test_quant_reader_uses_only_readonly_plan_and_audit_interfaces(monkeypatch):
 
     def build_bundle(market, now, existing_horizons=None, store=None):
         assert market is not None and now == t_ms
-        assert existing_horizons == {} and store is not None
+        assert existing_horizons is None and store is not None
         return {horizon: {**sim, "horizon": horizon} for horizon in HORIZONS}
 
     def fake_audit(store, horizon, frames):
@@ -358,10 +408,30 @@ def test_quant_reader_uses_only_readonly_plan_and_audit_interfaces(monkeypatch):
     monkeypatch.setattr(qf_selfaudit, "horizon_audit", fake_audit)
     monkeypatch.setattr(qf_selfaudit, "previous_window_verdict", fake_previous)
     store = ReadOnlyStore()
-    result = read_quant_context(NS(spot=NS(frames={})), t_ms, qf_store=store)
-    assert [row[0] for row in store.reads] == list(HORIZONS)
+    result = read_quant_context(NS(spot=NS(last=100.0, frames={})), t_ms, qf_store=store)
+    assert store.reads == []
     assert result["forecasts"]["4h"]["targets"]["pkt"]["scenario_a_first"] == "2023-11-15 03:13 PKT"
     assert result["forecasts"]["1M"]["factor_attribution"] == {"net_score": 0.2}
+    assert result["forecasts"]["4h"]["live_spot"] == 100.0
+
+
+def test_live_market_context_anchors_spot_momentum_and_recent_volatility():
+    from papu.quant_reader import _live_market_context
+
+    now_ms = 1_700_000_000_000
+    frames = pd.DataFrame({
+        "timestamp": [now_ms - 24 * 3_600_000,
+                      now_ms - 12 * 3_600_000,
+                      now_ms - 3_600_000],
+        "high": [100.0, 102.0, 105.0],
+        "low": [98.0, 97.0, 95.0],
+        "close": [99.0, 95.0, 99.0],
+    })
+    context = _live_market_context(
+        NS(spot=NS(last=100.0, frames={"1h": frames})), now_ms)
+    assert context["spot_price"] == 100.0
+    assert context["momentum_12h_pct"] == pytest.approx((100 / 95 - 1) * 100)
+    assert context["realized_range_24h_pct"] == pytest.approx(10.0)
 
 
 def test_headless_runner_completes_cycle_without_streamlit_or_gemini(
@@ -445,6 +515,34 @@ def test_headless_runner_completes_cycle_without_streamlit_or_gemini(
             return None
 
     memory = PapuMemory(path=tmp_path / "runner.sqlite", secrets={})
+    memory.add_call({
+        "horizon_mode": "SWING_1_2D",
+        "window_open_ms": now_ms,
+        "window_close_ms": now_ms + 2 * 24 * 3_600_000,
+        "regime": "OLD",
+        "archetype": "LEGACY",
+        "primary_bias": "BEARISH",
+        "script_summary": "Legacy saved narrative.",
+        "phase_1_trap": "Phase 1 projected_high selling_fading",
+        "phase_2_trigger": "Old trigger.",
+        "phase_3_landing": "Old landing.",
+        "upper_bound": 200.0,
+        "lower_bound": 50.0,
+        "invalidation_level": 250.0,
+        "confluence": {"origin": 100.0},
+        "created_ms": now_ms,
+    })
+    from papu.discord_voice import format_papu_brief
+    dispatched = {}
+
+    def capture_brief(_memory, brief_scripts, trigger, spot_price=None):
+        dispatched["text"] = format_papu_brief(
+            brief_scripts, trigger, spot_price=spot_price)
+        dispatched["spot_price"] = spot_price
+        dispatched["scripts"] = brief_scripts
+        return {"sent": False, "reason": "captured by test"}
+
+    monkeypatch.setattr(papu_runner, "dispatch_papu_brief", capture_brief)
     monkeypatch.setattr(papu_runner, "run_if_due", lambda *args, **kwargs: {"due": False})
     original_import = builtins.__import__
 
@@ -458,8 +556,14 @@ def test_headless_runner_completes_cycle_without_streamlit_or_gemini(
         now_ms=now_ms, market=snapshot, memory=memory, qf_store=ReadOnlyStore())
 
     assert result["status"] == "ACTIVE_CALL"
-    assert len(result["created_call_ids"]) == 3
+    assert len(result["created_call_ids"]) == 2
     assert len(memory.calls(limit=10)) == 3
+    assert dispatched["spot_price"] == 100.0
+    assert "Legacy saved narrative" not in dispatched["text"]
+    assert "projected_high" not in dispatched["text"]
+    assert dispatched["text"].startswith("Market Update:\n")
+    assert any(script["horizon_mode"] == "SWING_1_2D"
+               for script in dispatched["scripts"])
     observations = memory.observations(limit=1)
     assert observations[0]["observation_type"] == "ACTIVE_CALL"
     assert result["qf_audit_advisory"]["status"] == "CLEAR"

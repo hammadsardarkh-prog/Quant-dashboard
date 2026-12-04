@@ -1,10 +1,12 @@
 """Read-only consumer of Quant Forecast horizon plans and audits."""
 from __future__ import annotations
 
+import math
 from datetime import datetime, timezone
 
 HORIZONS = ("1M", "1w", "1d", "4h")
 PKT_OFFSET_MS = 5 * 60 * 60 * 1000
+HOUR_MS = 3_600_000
 
 
 def _pkt(t_ms) -> str | None:
@@ -65,8 +67,44 @@ def _drift_summary(audits: dict) -> dict:
     return {**totals, "flags": flags}
 
 
+def _live_market_context(m, now_ms: int) -> dict:
+    spot = getattr(getattr(m, "spot", None), "last", None)
+    try:
+        spot = float(spot) if spot is not None and math.isfinite(float(spot)) else None
+    except (TypeError, ValueError):
+        spot = None
+
+    momentum_12h_pct = None
+    realized_range_24h_pct = None
+    frames = getattr(getattr(m, "spot", None), "frames", {}) or {}
+    hourly = frames.get("1h") if hasattr(frames, "get") else None
+    if hourly is not None and not hourly.empty:
+        timestamps = hourly["timestamp"].astype("int64")
+        observed = hourly.loc[timestamps <= int(now_ms)]
+        if not observed.empty:
+            recent = observed.loc[
+                observed["timestamp"].astype("int64") >= int(now_ms) - 24 * HOUR_MS]
+            prior = observed.loc[
+                observed["timestamp"].astype("int64") <= int(now_ms) - 12 * HOUR_MS]
+            if spot is not None and not prior.empty:
+                prior_close = float(prior["close"].astype(float).iloc[-1])
+                if prior_close > 0 and math.isfinite(prior_close):
+                    momentum_12h_pct = (spot / prior_close - 1.0) * 100.0
+            if spot is not None and spot > 0 and not recent.empty:
+                observed_high = float(recent["high"].astype(float).max())
+                observed_low = float(recent["low"].astype(float).min())
+                if math.isfinite(observed_high) and math.isfinite(observed_low):
+                    realized_range_24h_pct = (
+                        (observed_high - observed_low) / spot * 100.0)
+    return {
+        "spot_price": spot,
+        "momentum_12h_pct": momentum_12h_pct,
+        "realized_range_24h_pct": realized_range_24h_pct,
+    }
+
+
 def read_quant_context(m, now_ms: int, qf_store=None) -> dict:
-    """Build all four horizons and read stored plans/audits without calling a QF write lifecycle.
+    """Build fresh horizons and read audits without replaying stored forecast plans or writing QF state.
 
     If no Store is supplied, a temporary ``Store(readonly=True)`` is opened and closed. A supplied
     store must advertise read-only mode to prevent accidental access through the app's writable store.
@@ -80,19 +118,12 @@ def read_quant_context(m, now_ms: int, qf_store=None) -> dict:
     try:
         from core import qf_horizons, qf_selfaudit
 
-        existing, rows = {}, {}
-        for horizon in HORIZONS:
-            opened = qf_horizons.candle_open_ms(horizon, now_ms)
-            row = qf_store.qf_horizon_plan(horizon, opened)
-            if row:
-                rows[horizon] = row
-                existing[horizon] = row.get("payload") or {}
-        bundle = qf_horizons.build_horizon_bundle(
-            m, now_ms, existing_horizons=existing, store=qf_store)
+        bundle = qf_horizons.build_horizon_bundle(m, now_ms, store=qf_store)
         audits, previous = {}, {}
         for horizon in HORIZONS:
             audits[horizon] = qf_selfaudit.horizon_audit(qf_store, horizon, m.spot.frames)
             previous[horizon] = qf_selfaudit.previous_window_verdict(qf_store, horizon, now_ms)
+        live_context = _live_market_context(m, now_ms)
         forecasts = {}
         for horizon, sim in bundle.items():
             forecasts[horizon] = {
@@ -113,16 +144,19 @@ def read_quant_context(m, now_ms: int, qf_store=None) -> dict:
                 "projected_low": sim.get("projected_low"),
                 "projected_close": sim.get("projected_close"),
                 "origin": sim.get("origin"),
+                "live_spot": live_context["spot_price"],
+                "momentum_12h_pct": live_context["momentum_12h_pct"],
+                "realized_range_24h_pct": live_context["realized_range_24h_pct"],
                 "directional_regime": sim.get("directional_regime"),
                 "primary_target_side": sim.get("primary_target_side"),
                 "invalidation": sim.get("invalidation_a") or sim.get("invalidation") or {},
                 "volatility_tier": sim.get("volatility_tier"),
                 "path_sequence": sim.get("path_sequence") or {},
                 "raw": sim,
-                "stored_plan": rows.get(horizon),
             }
         return {"forecasts": forecasts, "bundle": bundle, "audits": audits,
                 "previous": previous, "drift": _drift_summary(audits),
+                "live_market": live_context,
                 "store_backend": getattr(qf_store, "backend", "unknown"),
                 "warnings": []}
     finally:
