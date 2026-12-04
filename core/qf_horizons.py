@@ -1,4 +1,10 @@
-"""Unified multi-horizon Monte Carlo forecasts for the Quant Forecast sub-pages."""
+"""Unified multi-horizon Monte Carlo forecasts for the Quant Forecast sub-pages.
+
+MATHEMATICALLY LOCKED: the core GARCH + Options + Velocity path engine is the
+single source of forecast candle math. Future feature work (including Papu, UI
+styling, and Discord alerts) must consume ``build_horizon_bundle`` read-only
+and must not mutate or replace its candle math.
+"""
 from __future__ import annotations
 
 import math
