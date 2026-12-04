@@ -63,31 +63,18 @@ def resolve_discord_webhook(secrets: Mapping | None = None) -> str | None:
     return None
 
 
-def _price(value) -> str:
-    return "unavailable" if value is None else f"${float(value):,.2f}"
-
-
-def format_papu_brief(scripts: list[dict], trigger: str) -> str:
-    by_mode = {script.get("horizon_mode"): script for script in scripts}
-    anchor = by_mode.get("SWING_1_2D") or by_mode.get("INTRADAY") or by_mode.get("WEEKLY_1W")
-    if anchor is None:
-        return "The next 24-hour Quant Forecast read is unavailable until a confirmed path is generated."
+def format_papu_brief(
+        scripts: list[dict], trigger: str, spot_price: float | None = None) -> str:
+    """Render the same concise current-market brief used by the Papu panel."""
     from papu.analyst_brain import active_market_narrative
-    self_correction = None
-    for script in scripts:
-        outcome = script.get("outcome") or {}
-        if not outcome.get("invalidation_held", True):
-            level = script.get("invalidation_level")
-            lesson = str(outcome.get("lesson") or "the prior read was invalidated.")
-            self_correction = f"The prior read failed at {_price(level)}. {lesson}"
-            break
-    return active_market_narrative(scripts, self_correction)
+    return active_market_narrative(scripts, spot_price=spot_price)
 
 
 def dispatch_papu_brief(memory, scripts: list[dict], trigger: str,
                         webhook_url: str | None = None,
                         secrets: Mapping | None = None,
-                        client: httpx.Client | None = None) -> dict:
+                        client: httpx.Client | None = None,
+                        spot_price: float | None = None) -> dict:
     """Send a brief, including Papu's intro exactly once after Discord accepts it."""
     webhook = webhook_url or resolve_discord_webhook(secrets)
     print(f"Papu Discord webhook configured: {bool(webhook)}")
@@ -104,7 +91,7 @@ def dispatch_papu_brief(memory, scripts: list[dict], trigger: str,
     if not intro_claimed and memory.get_state("intro_sent") != "1":
         return {"sent": False, "reason": "Papu's first Discord message is already in progress"}
 
-    content = format_papu_brief(scripts, trigger)
+    content = format_papu_brief(scripts, trigger, spot_price=spot_price)
     if intro_claimed:
         content = INTRO_LINE + "\n\n" + content
     if len(content) > MAX_DISCORD_CHARS:
