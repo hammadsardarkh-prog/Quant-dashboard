@@ -1036,16 +1036,18 @@ def _sync_horizon_outputs(sim: dict) -> None:
     origin = float(sim.get("origin") or close)
     sigmas = [float(value) for value in (sim.get("sigma_per_bar") or [])]
     horizon_sigma_dollars = abs(origin) * math.sqrt(sum(value * value for value in sigmas))
-    regime = str(sim.get("directional_regime") or "neutral").lower()
-    side = {"bullish": "UP", "bearish": "DOWN"}.get(
-        regime, str(sim.get("primary_target_side") or sim.get("velocity_side") or "").upper())
-    if side in ("UP", "DOWN"):
-        sim["primary_target_side"] = side
-        sim["invalidation"] = (
-            {"below": round(origin - 1.5 * horizon_sigma_dollars, 2)}
-            if side == "UP"
-            else {"above": round(origin + 1.5 * horizon_sigma_dollars, 2)}
-        )
+    if close < origin:
+        sim["directional_regime"] = "bearish"
+        sim["primary_target_side"] = "DOWN"
+        sim["invalidation"] = {"above": round(origin + 1.5 * horizon_sigma_dollars, 2)}
+    elif close > origin:
+        sim["directional_regime"] = "bullish"
+        sim["primary_target_side"] = "UP"
+        sim["invalidation"] = {"below": round(origin - 1.5 * horizon_sigma_dollars, 2)}
+    else:
+        sim["directional_regime"] = "neutral"
+        sim["primary_target_side"] = "NEUTRAL"
+        sim["invalidation"] = {}
     sim["step_breakdown"] = _step_breakdown(
         str(sim.get("horizon") or "4h"), candles, sim.get("volatility_schedule") or {})
 

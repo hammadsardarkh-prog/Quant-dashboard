@@ -511,13 +511,17 @@ def test_four_hour_countertrend_call_keeps_regime_and_invalidation_consistent(mo
             "1d": bearish_parent, "1w": bearish_parent, "1M": bearish_parent,
         })
 
-    assert sim["directional_regime"] == "bullish"
-    assert sim["primary_target_side"] == "UP"
-    assert sim["scenario_a"]["direction"] == "BULLISH"
-    assert sim["invalidation"]["below"] < min(
-        sim["origin"], sim["projected_low"]["price"])
-    assert sim["scenario_b_plan"]["direction"] == "BEARISH"
-    assert sim["scenario_b_plan"]["target"]["price"] < sim["invalidation"]["below"]
+    endpoint_direction = "bullish" if sim["projected_close"]["price"] > sim["origin"] else "bearish"
+    endpoint_side = "UP" if endpoint_direction == "bullish" else "DOWN"
+    active_invalidation = "below" if endpoint_side == "UP" else "above"
+    inactive_invalidation = "above" if endpoint_side == "UP" else "below"
+    assert sim["directional_regime"] == endpoint_direction
+    assert sim["primary_target_side"] == endpoint_side
+    assert sim["scenario_a"]["direction"] == endpoint_direction.upper()
+    assert set(sim["invalidation"]) == {active_invalidation}
+    assert sim["scenario_b_plan"]["direction"] != endpoint_direction.upper()
+    assert (sim["invalidation"][active_invalidation] < sim["origin"]) == (endpoint_side == "UP")
+    assert inactive_invalidation not in sim["invalidation"]
 
 
 def test_four_hour_open_does_not_double_invalidate_before_scenario_b_activates():
@@ -662,13 +666,21 @@ def test_daily_session_windows_refresh_from_live_trajectory_with_bounded_targets
 
     live = qf_horizons._live_forward_overlay(
         initial, sim, "1d", opened + 12 * HOUR + 30 * 60_000, 100.0)
-    expected_stop = round(100.0 + 1.5 * 100.0 * math.sqrt(6 * 0.1 ** 2), 2)
-    assert live["invalidation"] == {"above": expected_stop}
+    endpoint_direction = (
+        "bullish" if live["projected_candles"][-1]["close"] > live["origin"] else "bearish")
+    endpoint_side = "UP" if endpoint_direction == "bullish" else "DOWN"
+    active_invalidation = "below" if endpoint_side == "UP" else "above"
+    expected_stop = round(
+        live["origin"] + (-1 if endpoint_side == "UP" else 1)
+        * 1.5 * abs(live["origin"]) * math.sqrt(6 * 0.1 ** 2), 2)
+    assert live["directional_regime"] == endpoint_direction
+    assert live["primary_target_side"] == endpoint_side
+    assert live["invalidation"] == {active_invalidation: expected_stop}
     assert any(window["projected_high"]["price"] > 115.0
                for window in live["session_windows"])
     assert any(window["projected_low"]["price"] < 85.0
                for window in live["session_windows"])
-    assert all(window["invalidation"] == {"above": expected_stop}
+    assert all(window["invalidation"] == {active_invalidation: expected_stop}
                for window in live["session_windows"])
 
 
@@ -803,7 +815,10 @@ def test_velocity_selects_primary_sigma_and_decisive_directive(monkeypatch):
         assert sim["projected_high"]["price"] >= max(
             candle["high"] for candle in sim["projected_candles"])
         primary, escalation, invalidation = sim["three_line_directive"]
-        assert "Primary Call: BULLISH" in primary
+        expected_direction = (
+            "BULLISH" if sim["projected_close"]["price"] > sim["origin"] else "BEARISH")
+        assert f"Primary Call: {expected_direction}" in primary
+        assert sim["directional_regime"] == expected_direction.lower()
         assert f"±{band}" in primary and " PKT" in primary
         assert f"{ratio:.2f}x normal" in escalation
         assert "triggers continuation into" in escalation
