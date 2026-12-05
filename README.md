@@ -175,6 +175,19 @@ bars rather than truncated, so the far edge still shows the full horizon sigma.
 Drawn with the existing TradingView lightweight-charts engine. His sketch is Plotly; adding it back would
 have put two charting stacks and two visual languages on one page, and this engine draws the series fine.
 
+## Closed-horizon logbook
+
+The `4h`, `1d`, `1w` and `1M` forecasts are graded once their window closes, using 1h, 4h and daily
+candles respectively. The audit checks direction, the projected high and low (0.5% tolerance), close
+and exact-target error (0.5%), target sequence, invalidation and realized volatility tier. Each stored
+result keeps the window identity, original exact target and projections, realized high/low/close, verdict
+(`MET`, `MISSED` or `INVALIDATED`) and root cause alongside the detailed scorecard.
+
+Closed-window learning is per horizon and only affects later projections: sigma is bounded to 0.85–1.15,
+drift bias to −0.15–+0.15 and velocity elasticity to 0.85–1.15 (neutral default 1.0). Legacy stored
+values are clamped when read or updated. Grading updates status and outcome separately; it does not
+rewrite the locked forecast payload. Any replacement anchor is recorded as a separate version.
+
 ## SMC and liquidity protocols
 
 The rubric asks about structure and order flow, so both are computed from candles rather than left to a

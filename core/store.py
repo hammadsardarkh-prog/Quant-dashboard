@@ -144,7 +144,7 @@ CREATE TABLE IF NOT EXISTS qf_calibration_state (
     factor_multipliers TEXT NOT NULL,
     sigma_multiplier REAL NOT NULL,
     drift_bias_adjustment REAL NOT NULL,
-    velocity_elasticity REAL NOT NULL DEFAULT 0.65,
+    velocity_elasticity REAL NOT NULL DEFAULT 1.0,
     updated_ms INTEGER NOT NULL,
     rectification_summary TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS book_reports (
@@ -390,7 +390,7 @@ class Store:
         "reports": {"mode": "TEXT NOT NULL DEFAULT '15-agent'", "snapshot_id": "TEXT", "plan": "TEXT",
                     "plan_outcome": "TEXT", "plan_scored_ms": "INTEGER", "payload": "TEXT"},
         "qf_horizon_plans": {"target_hit_ms": "INTEGER"},
-        "qf_calibration_state": {"velocity_elasticity": "REAL NOT NULL DEFAULT 0.65"},
+        "qf_calibration_state": {"velocity_elasticity": "REAL NOT NULL DEFAULT 1.0"},
     }
 
     def _add_missing_columns(self) -> None:
@@ -1294,7 +1294,7 @@ class Store:
     def put_qf_calibration_state(self, horizon: str, factor_multipliers: dict,
                                  sigma_multiplier: float, drift_bias_adjustment: float,
                                  updated_ms: int, rectification_summary: str,
-                                 velocity_elasticity: float = 0.65) -> None:
+                                 velocity_elasticity: float = 1.0) -> None:
         with self._lock:
             self._conn.execute(
                 "INSERT INTO qf_calibration_state "

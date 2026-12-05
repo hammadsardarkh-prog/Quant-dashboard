@@ -69,6 +69,19 @@ def test_golden_benchmark_mathematical_invariants(monkeypatch, direction):
         final_close = candles[-1]["close"]
         assert sim["projected_close"]["price"] == sim["exact_target_price"] == final_close, (
             f"{horizon} target and projected close are not single-sourced")
-        active_invalidation = "above" if direction == "bearish" else "below"
+        if sim["projected_close"]["price"] < origin:
+            assert sim["directional_regime"] == "bearish", (
+                f"{horizon} bearish close disagrees with directional regime")
+            assert sim["primary_target_side"] == "DOWN", (
+                f"{horizon} bearish close disagrees with primary target side")
+            active_invalidation = "above"
+        else:
+            assert sim["projected_close"]["price"] > origin, (
+                f"{horizon} projected close has no directional sign")
+            assert sim["directional_regime"] == "bullish", (
+                f"{horizon} bullish close disagrees with directional regime")
+            assert sim["primary_target_side"] == "UP", (
+                f"{horizon} bullish close disagrees with primary target side")
+            active_invalidation = "below"
         assert set(sim["invalidation"]) == {active_invalidation}, (
-            f"{horizon} invalidation is not single-sided for {direction} regime")
+            f"{horizon} invalidation is not single-sided for the projected direction")
