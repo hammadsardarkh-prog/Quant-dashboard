@@ -103,6 +103,131 @@ def _live_market_context(m, now_ms: int) -> dict:
     }
 
 
+def _finite(value):
+    try:
+        number = float(value)
+        return number if math.isfinite(number) else None
+    except (TypeError, ValueError):
+        return None
+
+
+def _quantitative_shape(sim: dict, live_spot: float | None) -> dict:
+    """Derive live sigma tests and the first projected band touch from a fresh QF path."""
+    origin = _finite(sim.get("origin"))
+    band_1 = (sim.get("range_68") or [])
+    band_2 = (sim.get("range_95") or [])
+    if len(band_1) < 2:
+        band_1 = [sim.get("sigma1_dn"), sim.get("sigma1_up")]
+    if len(band_2) < 2:
+        band_2 = [sim.get("sigma2_dn"), sim.get("sigma2_up")]
+    lower_1, upper_1 = (_finite(value) for value in band_1[:2])
+    lower_2, upper_2 = (_finite(value) for value in band_2[:2])
+
+    def interpolate(one, two):
+        if origin is None or one is None or two is None:
+            return None
+        return origin + 1.5 * (two - origin) / 2.0
+
+    levels = {
+        "-2σ": lower_2,
+        "-1.5σ": interpolate(lower_1, lower_2),
+        "-1σ": lower_1,
+        "+1σ": upper_1,
+        "+1.5σ": interpolate(upper_1, upper_2),
+        "+2σ": upper_2,
+    }
+    current_test = {"side": None, "level": "unavailable", "price": live_spot}
+    if live_spot is not None and origin is not None:
+        side = "+" if live_spot >= origin else "-"
+        one = levels[f"{side}1σ"]
+        two = levels[f"{side}2σ"]
+        one_half = levels[f"{side}1.5σ"]
+        distance = abs(live_spot - origin)
+        one_distance = abs(one - origin) if one is not None else 0.0
+        two_distance = abs(two - origin) if two is not None else float("inf")
+        half_distance = abs(one_half - origin) if one_half is not None else float("inf")
+        level = "inside ±1σ"
+        if one_distance and distance >= one_distance * 0.75:
+            level = f"{side}1σ"
+        if half_distance < float("inf") and distance >= half_distance * 0.85:
+            level = f"{side}1.5σ"
+        if two_distance < float("inf") and distance >= two_distance * 0.9:
+            level = f"{side}2σ"
+        current_test = {"side": "UP" if side == "+" else "DOWN", "level": level,
+                        "price": round(float(live_spot), 2)}
+
+    trajectory = sim.get("trajectory") or []
+    timestamps = sim.get("timestamps") or sim.get("step_timestamps") or []
+    previous_price = origin
+    first_hit = None
+    for index, value in enumerate(trajectory):
+        price = _finite(value)
+        if price is None:
+            continue
+        if previous_price is not None and price >= previous_price:
+            crossed = [(label, level) for label, level in levels.items()
+                       if label.startswith("+") and level is not None
+                       and previous_price < level <= price]
+        elif previous_price is not None:
+            crossed = [(label, level) for label, level in levels.items()
+                       if label.startswith("-") and level is not None
+                       and price <= level < previous_price]
+        else:
+            crossed = []
+        if crossed:
+            label, level = min(crossed, key=lambda row: abs(row[1] - previous_price))
+            stamp = int(timestamps[index]) if index < len(timestamps) else index
+            first_hit = {"level": label, "price": round(float(level), 2), "t_ms": stamp}
+            break
+        previous_price = price
+
+    velocity = _finite(sim.get("velocity_ratio"))
+    volatility_driver = (
+        "expansion" if velocity is not None and velocity >= 1.15 else
+        "compression" if velocity is not None and velocity <= 0.85 else "balanced"
+    )
+    candles = sim.get("projected_candles") or []
+    direction = str(sim.get("directional_regime") or "neutral").lower()
+    expected_bullish = direction == "bullish"
+    matching = 0
+    reversal_ms = None
+    for candle in candles:
+        candle_direction = _finite(candle.get("close"))
+        candle_open = _finite(candle.get("open"))
+        if candle_direction is None or candle_open is None:
+            continue
+        same_direction = (candle_direction >= candle_open) == expected_bullish
+        if same_direction:
+            matching += 1
+        elif matching:
+            reversal_ms = candle.get("timestamp_ms") or candle.get("end_ms")
+            break
+    candle_ms = _finite(sim.get("projected_candle_ms"))
+    leg_days = None
+    if matching and candle_ms:
+        leg_days = round(matching * candle_ms / (24 * HOUR_MS), 1)
+    duration_bucket = None
+    if leg_days is not None:
+        duration_bucket = "1–2D" if leg_days <= 2 else "3–5D weekly arc" if leg_days <= 5 else "5–7D weekly arc"
+
+    garch = sim.get("garch") or {}
+    return {
+        "sigma_levels": {key: round(value, 2) if value is not None else None
+                         for key, value in levels.items()},
+        "current_sigma_test": current_test,
+        "projected_first_sigma_hit": first_hit,
+        "volatility_driver": volatility_driver,
+        "dominant_leg_days": leg_days,
+        "duration_bucket": duration_bucket,
+        "reversal_window_ms": reversal_ms,
+        "velocity_ratio": velocity,
+        "garch": garch,
+        "rv_ann": _finite(sim.get("rv_ann")),
+        "iv_ann": _finite(sim.get("iv_ann")),
+        "velocity_expansion_factor": _finite(sim.get("velocity_expansion_factor")),
+    }
+
+
 def read_quant_context(m, now_ms: int, qf_store=None) -> dict:
     """Build fresh horizons and read audits without replaying stored forecast plans or writing QF state.
 
@@ -126,6 +251,7 @@ def read_quant_context(m, now_ms: int, qf_store=None) -> dict:
         live_context = _live_market_context(m, now_ms)
         forecasts = {}
         for horizon, sim in bundle.items():
+            live_spot = live_context["spot_price"]
             forecasts[horizon] = {
                 "horizon": horizon,
                 "available": bool(sim.get("available")),
@@ -145,6 +271,7 @@ def read_quant_context(m, now_ms: int, qf_store=None) -> dict:
                 "projected_close": sim.get("projected_close"),
                 "origin": sim.get("origin"),
                 "live_spot": live_context["spot_price"],
+                "quantitative_shape": _quantitative_shape(sim, live_spot),
                 "momentum_12h_pct": live_context["momentum_12h_pct"],
                 "realized_range_24h_pct": live_context["realized_range_24h_pct"],
                 "directional_regime": sim.get("directional_regime"),

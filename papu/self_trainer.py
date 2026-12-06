@@ -21,9 +21,9 @@ MAX_RSS_BYTES = 1_000_000
 MAX_SEARCH_PAGE_BYTES = 8_000_000
 CURRICULUM = (
     {
-        "topic": "GARCH volatility regimes",
-        "query": "GARCH volatility regime quantitative trading realized volatility",
-        "regime": "GARCH_VOLATILITY_REGIME",
+        "topic": "Options put walls",
+        "query": "Bitcoin options put wall dealer positioning quantitative analysis",
+        "regime": "OPTIONS_PUT_WALL",
     },
     {
         "topic": "BTC liquidation cascades",
@@ -36,14 +36,14 @@ CURRICULUM = (
         "regime": "DEALER_GAMMA_WALL",
     },
     {
-        "topic": "Liquidity sweeps and V-recoveries",
-        "query": "liquidity sweep V recovery quantitative trading",
-        "regime": "LIQUIDITY_SWEEP_V_RECOVERY",
+        "topic": "Sigma volatility cones",
+        "query": "Bitcoin sigma volatility cone quantitative forecasting",
+        "regime": "SIGMA_VOLATILITY_CONE",
     },
     {
-        "topic": "Macro event compression",
-        "query": "macro event volatility compression quantitative trading",
-        "regime": "MACRO_EVENT_COMPRESSION",
+        "topic": "Long/Short crowding",
+        "query": "Bitcoin long short ratio open interest funding crowding quantitative study",
+        "regime": "LONG_SHORT_CROWDING",
     },
 )
 _VIDEO_RENDERER = re.compile(
@@ -161,6 +161,83 @@ def fetch_youtube_transcript(video_id: str) -> str:
         str(segment.get("text") or "")
         for segment in YouTubeTranscriptApi.get_transcript(video_id)
     ).strip()
+
+
+def fetch_youtube_transcript_http(video_id: str, client: httpx.Client | None = None) -> str:
+    """Use YouTube's public watch-page caption track when the transcript package cannot."""
+    owned_client = client is None
+    http = client or _client()
+    try:
+        response = http.get(f"https://www.youtube.com/watch?v={video_id}")
+        response.raise_for_status()
+        if len(response.content) > MAX_SEARCH_PAGE_BYTES:
+            raise RuntimeError("YouTube watch page exceeded the size limit.")
+        match = re.search(r'"baseUrl":"((?:\\.|[^"\\])+)"', response.text)
+        if not match:
+            raise RuntimeError("YouTube did not expose a caption track.")
+        caption_url = json.loads(f'"{match.group(1)}"')
+        captions = http.get(caption_url)
+        captions.raise_for_status()
+        if len(captions.content) > MAX_RSS_BYTES:
+            raise RuntimeError("YouTube captions exceeded the size limit.")
+        root = ET.fromstring(captions.text)
+        transcript = " ".join(html.unescape(node.text or "") for node in root.iter("text"))
+        if not transcript.strip():
+            raise RuntimeError("YouTube returned an empty caption track.")
+        return transcript.strip()
+    finally:
+        if owned_client:
+            http.close()
+
+
+def transcribe_youtube_video(url: str, api_key: str | None = None) -> str:
+    """Ask Gemini to study a YouTube video directly when public captions are unavailable."""
+    key = api_key or gemini_api_key()
+    if not key:
+        raise RuntimeError("YouTube video fallback needs PAPU_GEMINI_API_KEY or GEMINI_API_KEY.")
+    try:
+        from google import genai
+        from google.genai import types
+    except ImportError as exc:
+        raise RuntimeError("YouTube video fallback requires the optional google-genai package.") from exc
+    client = genai.Client(api_key=key)
+    prompt = (
+        "Study this quantitative trading video and return a faithful transcript of its spoken analysis. "
+        "Do not add a summary, infer missing words, or invent a trading rule."
+    )
+    try:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash",
+            contents=[prompt, types.Part.from_uri(file_uri=url, mime_type="video/mp4")],
+        )
+    except Exception:
+        response = client.models.generate_content(
+            model="gemini-2.5-flash", contents=f"{prompt}\nYouTube video: {url}"
+        )
+    transcript = str(getattr(response, "text", "") or "").strip()
+    if not transcript:
+        raise RuntimeError("Gemini returned an empty YouTube video transcript.")
+    return transcript
+
+
+def fetch_youtube_study_transcript(video_id: str, url: str | None = None,
+                                   api_key: str | None = None) -> str:
+    """Try captions first, then HTTP caption metadata, then Gemini's direct video input."""
+    video_url = url or f"https://www.youtube.com/watch?v={video_id}"
+    failures = []
+    for fetch in (lambda: fetch_youtube_transcript(video_id),
+                  lambda: fetch_youtube_transcript_http(video_id)):
+        try:
+            transcript = fetch()
+            if transcript:
+                return transcript
+        except Exception as exc:
+            failures.append(type(exc).__name__)
+    try:
+        return transcribe_youtube_video(video_url, api_key=api_key)
+    except Exception as exc:
+        details = ", ".join(failures) or "no captions"
+        raise RuntimeError(f"YouTube captions failed ({details}) and Gemini fallback failed: {exc}") from exc
 
 
 def _sentences(transcript: str) -> list[str]:
@@ -299,7 +376,7 @@ def run_self_study(memory, now_ms: int | None = None, topic: dict | None = None,
     current_ms = int(now_ms if now_ms is not None else time.time() * 1000)
     selected = _curriculum_topic(memory, topic)
     search = search or search_youtube_videos
-    transcript_fetcher = transcript_fetcher or fetch_youtube_transcript
+    transcript_fetcher = transcript_fetcher or fetch_youtube_study_transcript
     distiller = distiller or distill_transcript
     result = {"topic": selected["topic"], "studied": 0, "kept": [], "discarded": [],
               "errors": []}

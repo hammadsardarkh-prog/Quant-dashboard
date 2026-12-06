@@ -33,6 +33,26 @@ def _flow(m) -> dict:
             "delta_btc_recent": delta, "delta_trend": delta_trend}
 
 
+def _stoch_rsi(m) -> dict:
+    frames = _value(getattr(m, "spot", None), "frames", {}) or {}
+    reads = {}
+    from core.indicators.rsi import rsi
+    for timeframe in ("1h", "4h"):
+        frame = frames.get(timeframe) if hasattr(frames, "get") else None
+        if frame is None or len(frame) < 30:
+            continue
+        values = rsi(frame["close"].astype(float), 14)
+        low = values.rolling(14, min_periods=14).min()
+        high = values.rolling(14, min_periods=14).max()
+        spread = (high - low).replace(0, float("nan"))
+        stoch = ((values - low) / spread * 100).dropna()
+        if len(stoch) >= 2:
+            reads[timeframe] = {"value": round(float(stoch.iloc[-1]), 1),
+                                "previous": round(float(stoch.iloc[-2]), 1),
+                                "rising": bool(stoch.iloc[-1] > stoch.iloc[-2])}
+    return reads
+
+
 def _nearest_clusters(snapshot, key: str, limit: int = 3) -> list[dict]:
     clusters = _value(snapshot, key, []) or []
     out = []
@@ -151,9 +171,13 @@ def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
     gamma = (gamma_map.get(gamma_desk) or _value(options, "gamma") or {})
     call_wall, put_wall = _num(_value(gamma, "call_wall")), _num(_value(gamma, "put_wall"))
     max_pain = _num(_value(options, "max_pain"))
+    net_gamma = _num(_value(gamma, "net_gex_usd"))
     gamma_available = bool(_value(options, "available", False) and
                            (call_wall is not None or put_wall is not None or max_pain is not None))
     walls = {"call_wall": call_wall, "put_wall": put_wall, "max_pain": max_pain,
+             "net_gamma_usd": net_gamma,
+             "put_call_oi_ratio": _num(_value(options, "put_call_oi_ratio")),
+             "put_call_volume_ratio": _num(_value(options, "put_call_volume_ratio")),
              "regime": _value(gamma, "regime"), "gamma_desk": gamma_desk}
     tolerance = max(0.0, (high - low) * 0.05) if high is not None and low is not None else 0.0
     wall_in_path = (_within(call_wall, low, high, tolerance) or
@@ -162,6 +186,7 @@ def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
     options_piece = {
         "key": "dealer_walls_gamma", "label": "Options dealer walls & gamma",
         "available": gamma_available, "alignment": "aligned" if wall_in_path else "conflicting" if gamma_available else "neutral",
+        "score": 0.9 if wall_in_path else 0.0 if gamma_available else 0.45,
         "evidence": walls,
     }
 
@@ -184,6 +209,7 @@ def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
         "key": "liquidation_magnets", "label": "Liquidation magnets & forced liquidations",
         "available": liq_available,
         "alignment": "aligned" if liq_match else "conflicting" if imbalance_conflict else "neutral",
+        "score": 0.85 if liq_match else 0.0 if imbalance_conflict else 0.45,
         "evidence": {"long_clusters": long_clusters, "short_clusters": short_clusters,
                      "forced_liquidations": forced},
     }
@@ -201,10 +227,50 @@ def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
     flow_conflict = ((bias == "BULLISH" and delta is not None and delta < 0) or
                      (bias == "BEARISH" and delta is not None and delta > 0))
     flow_piece = {
-        "key": "order_flow_leverage", "label": "Taker order flow & leverage crowding",
+        "key": "order_flow_leverage", "label": "Taker order flow",
         "available": bool(flow["available"] or _value(futures, "available", False)),
         "alignment": "aligned" if flow_aligned else "conflicting" if flow_conflict else "neutral",
+        "score": 0.72 if flow_aligned else 0.0 if flow_conflict else 0.4,
         "evidence": flow,
+    }
+
+    short_crowded = ((flow["long_short_ratio"] is not None and flow["long_short_ratio"] < 0.85)
+                     or (flow["funding_rate"] is not None and flow["funding_rate"] <= -0.0003))
+    long_crowded = ((flow["long_short_ratio"] is not None and flow["long_short_ratio"] > 1.2)
+                    or (flow["funding_rate"] is not None and flow["funding_rate"] >= 0.0003))
+    oi_building = flow["oi_change_24h_pct"] is not None and flow["oi_change_24h_pct"] > 0
+    leverage_aligned = (bias == "BULLISH" and short_crowded and oi_building) or (
+        bias == "BEARISH" and long_crowded and oi_building)
+    leverage_conflict = (bias == "BULLISH" and long_crowded and oi_building) or (
+        bias == "BEARISH" and short_crowded and oi_building)
+    leverage_piece = {
+        "key": "long_short_oi_funding", "label": "Long/Short ratio, OI & funding",
+        "available": bool(_value(futures, "available", False)),
+        "alignment": "aligned" if leverage_aligned else "conflicting" if leverage_conflict else "neutral",
+        "score": (0.88 if leverage_aligned else 0.0 if leverage_conflict else 0.35),
+        "evidence": {key: flow.get(key) for key in (
+            "long_short_ratio", "oi_change_24h_pct", "funding_rate")},
+    }
+
+    stoch_reads = _stoch_rsi(m)
+    higher_directions = [str((forecasts.get(horizon) or {}).get("directional_regime") or "").lower()
+                         for horizon in ("1w", "1M")]
+    aligned_higher = "bullish" if bias == "BULLISH" else "bearish" if bias == "BEARISH" else ""
+    htf_matches = sum(direction == aligned_higher for direction in higher_directions)
+    stoch_matches = sum(
+        (read["value"] >= 50 and read["rising"] if bias == "BULLISH" else
+         read["value"] <= 50 and not read["rising"])
+        for read in stoch_reads.values())
+    stoch_aligned = bool(stoch_reads and htf_matches and stoch_matches)
+    stoch_conflict = bool(stoch_reads and htf_matches == 0 and stoch_matches)
+    stoch_piece = {
+        "key": "stoch_rsi_htf", "label": "Stoch RSI & higher-timeframe trend",
+        "available": bool(stoch_reads),
+        "alignment": "aligned" if stoch_aligned else "conflicting" if stoch_conflict else "neutral",
+        "score": (0.78 + 0.04 * min(htf_matches, 2) if stoch_aligned else
+                  0.0 if stoch_conflict else 0.35),
+        "evidence": {"stoch_rsi": stoch_reads,
+                     "higher_timeframe_directions": higher_directions},
     }
 
     macro = _event_info(m, now_ms)
@@ -229,18 +295,22 @@ def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
         "key": "macro_session", "label": "Macro event & session regime",
         "available": bool(_value(getattr(m, "calendar", None), "available", False)),
         "alignment": macro_alignment,
+        "score": 0.68 if macro_alignment == "aligned" else
+                 0.0 if macro_alignment == "conflicting" else 0.3,
         "evidence": macro,
     }
-    pieces = [options_piece, liquidation_piece, flow_piece, macro_piece]
+    pieces = [options_piece, liquidation_piece, flow_piece, leverage_piece, stoch_piece, macro_piece]
     aligned = sum(piece["alignment"] == "aligned" for piece in pieces)
     conflicting = sum(piece["alignment"] == "conflicting" for piece in pieces)
-    priority = ("dealer_walls_gamma", "liquidation_magnets",
-                "order_flow_leverage", "macro_session")
+    priority = ("dealer_walls_gamma", "liquidation_magnets", "long_short_oi_funding",
+                "stoch_rsi_htf", "order_flow_leverage", "macro_session")
     piece_rank = {key: rank for rank, key in enumerate(priority)}
     selected_confluences = sorted(
-        (piece for piece in pieces if piece["alignment"] == "aligned"),
-        key=lambda piece: piece_rank.get(piece["key"], 99),
+        (piece for piece in pieces if piece["alignment"] == "aligned" and piece["score"] >= 0.55),
+        key=lambda piece: (-piece["score"], piece_rank.get(piece["key"], 99)),
     )[:3]
+    if len(selected_confluences) < 2:
+        selected_confluences = []
     matched = _match_playbook(m, forecasts, mode, now_ms, walls, flow, bias)
     return {
         "mode": mode, "horizon": horizon, "bias": bias, "origin": origin,

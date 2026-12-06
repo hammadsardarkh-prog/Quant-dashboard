@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import logging
 import os
+import hashlib
 from collections.abc import Mapping
 
 import httpx
@@ -16,6 +17,10 @@ ALLOWED_TRIGGERS = {
     "active script invalidated",
     "closed window finished grading",
     "first introduction",
+    "sigma band hit",
+    "trap sweep",
+    "momentum shift",
+    "invalidation breach",
 }
 
 
@@ -82,20 +87,21 @@ def dispatch_papu_brief(memory, scripts: list[dict], trigger: str,
     if not webhook:
         return {"sent": False, "reason": "Discord webhook is not configured"}
     trigger_events = {part.strip() for part in str(trigger).split(";") if part.strip()}
-    if not trigger_events or not trigger_events.issubset(ALLOWED_TRIGGERS):
+    valid_events = all(
+        event in ALLOWED_TRIGGERS or event.startswith("mark timing checkpoint:")
+        for event in trigger_events
+    )
+    if not trigger_events or not valid_events:
         return {"sent": False, "reason": "Discord trigger is not an allowed Papu event"}
     if memory.get_state("intro_sent") == "1" and "first introduction" in trigger_events:
         return {"sent": False, "reason": "Papu's introduction has already been sent"}
 
-    intro_claimed = memory.claim_intro()
-    if not intro_claimed and memory.get_state("intro_sent") != "1":
-        return {"sent": False, "reason": "Papu's first Discord message is already in progress"}
-
     content = format_papu_brief(scripts, trigger, spot_price=spot_price)
-    if intro_claimed:
-        content = INTRO_LINE + "\n\n" + content
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
+    if memory.get_state("last_brief_hash") == digest:
+        return {"sent": False, "reason": "Identical Papu brief was already delivered"}
     if len(content) > MAX_DISCORD_CHARS:
-        content = content[:MAX_DISCORD_CHARS - 1].rstrip() + "…"
+        return {"sent": False, "reason": "Papu brief exceeds Discord's message limit"}
 
     owned_client = client is None
     http = client or httpx.Client(timeout=10.0)
@@ -103,17 +109,12 @@ def dispatch_papu_brief(memory, scripts: list[dict], trigger: str,
         response = http.post(webhook, json={"content": content})
         print(f"Discord HTTP status / dispatch result: {response.status_code}")
         if response.status_code >= 400:
-            if intro_claimed:
-                memory.set_state("intro_sent", "0")
             LOGGER.warning("Papu Discord webhook returned HTTP %s", response.status_code)
             return {"sent": False, "reason": f"Discord returned HTTP {response.status_code}"}
-        if intro_claimed:
-            memory.set_state("intro_sent", "1")
-        print(f"intro_sent state: {memory.get_state('intro_sent') or '0'}")
-        return {"sent": True, "intro_included": intro_claimed}
+        memory.set_state("last_brief_hash", digest)
+        memory.set_state("intro_sent", "1")
+        return {"sent": True, "intro_included": False}
     except httpx.RequestError as exc:
-        if intro_claimed:
-            memory.set_state("intro_sent", "0")
         LOGGER.warning("Papu Discord webhook request failed: %s", type(exc).__name__)
         return {"sent": False, "reason": f"Discord request failed: {type(exc).__name__}"}
     finally:

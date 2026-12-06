@@ -7,6 +7,7 @@ import os
 import sqlite3
 import sys
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -29,6 +30,92 @@ from papu.quant_reader import read_quant_context
 from papu.self_trainer import run_if_due
 
 LOGGER = logging.getLogger("papu.runner")
+MARK_TIMES_UTC = ((0, 0), (2, 0), (4, 0), (6, 0), (8, 0), (10, 0),
+                  (12, 0), (13, 30), (14, 0), (16, 0), (18, 0), (20, 0), (22, 0))
+MARK_LABELS_UTC = {
+    (0, 0): "05:00 PKT daily and 4H close",
+    (4, 0): "09:00 PKT Asia/Europe handoff",
+    (8, 0): "13:00 PKT London session",
+    (13, 30): "18:30 PKT New York open",
+    (16, 0): "21:00 PKT US momentum",
+    (20, 0): "01:00 PKT late US close",
+}
+
+
+def mark_timing_checkpoint(now_ms: int, tolerance_minutes: int = 30) -> tuple[str, str] | None:
+    """Return the expected UTC checkpoint key and its human label, allowing scheduler delay."""
+    now = datetime.fromtimestamp(int(now_ms) / 1000, timezone.utc)
+    candidates = []
+    for day_offset in (0, -1):
+        day = (now + timedelta(days=day_offset)).date()
+        for hour, minute in MARK_TIMES_UTC:
+            target = datetime(day.year, day.month, day.day, hour, minute, tzinfo=timezone.utc)
+            delay = (now - target).total_seconds()
+            if 0 <= delay <= tolerance_minutes * 60:
+                candidates.append(target)
+    if not candidates:
+        return None
+    target = max(candidates)
+    stamp = target.strftime("%Y-%m-%dT%H:%MZ")
+    label = MARK_LABELS_UTC.get((target.hour, target.minute), "two-hour market checkpoint")
+    pkt = target + timedelta(hours=5)
+    return stamp, f"mark timing checkpoint: {label} ({target:%H:%M} UTC / {pkt:%H:%M} PKT)"
+
+
+def watchdog_snapshot(quant: dict, puzzles: dict) -> dict:
+    forecasts = quant.get("forecasts") or {}
+    daily = forecasts.get("1d") or forecasts.get("4h") or {}
+    puzzle = puzzles.get("SWING_1_2D") or puzzles.get("INTRADAY") or {}
+    return {
+        "spot": (quant.get("live_market") or {}).get("spot_price"),
+        "bias": puzzle.get("bias"),
+        "velocity_side": (daily.get("raw") or {}).get("velocity_side"),
+        "matched_playbook": puzzle.get("matched_playbook"),
+        "sigma_tests": {
+            horizon: (forecast.get("quantitative_shape") or {}).get("current_sigma_test")
+            for horizon, forecast in forecasts.items()
+        },
+    }
+
+
+def watchdog_triggers(previous: dict | None, current: dict,
+                      active_calls: list[dict] | None = None) -> list[str]:
+    """Detect only newly crossed sigma, trap, momentum, and active-call invalidation states."""
+    if not previous:
+        return []
+    triggers = []
+    old_sigma = previous.get("sigma_tests") or {}
+    for horizon, test in (current.get("sigma_tests") or {}).items():
+        old = old_sigma.get(horizon) or {}
+        level = str((test or {}).get("level") or "")
+        old_level = str(old.get("level") or "")
+        if level != old_level and level not in ("", "unavailable", "inside ±1σ"):
+            triggers.append("sigma band hit")
+            break
+
+    playbook = str(current.get("matched_playbook") or "")
+    if (playbook and playbook != str(previous.get("matched_playbook") or "")
+            and any(token in playbook.upper() for token in ("TRAP", "SWEEP", "FLUSH"))):
+        triggers.append("trap sweep")
+
+    if ((current.get("bias") and current.get("bias") != previous.get("bias"))
+            or (current.get("velocity_side")
+                and current.get("velocity_side") != previous.get("velocity_side"))):
+        triggers.append("momentum shift")
+
+    old_spot, spot = previous.get("spot"), current.get("spot")
+    if old_spot is not None and spot is not None:
+        for call in active_calls or []:
+            level = call.get("invalidation_level")
+            if level is None:
+                continue
+            bias = str(call.get("primary_bias") or "").upper()
+            crossed_before = float(old_spot) <= float(level) if bias == "BULLISH" else float(old_spot) >= float(level)
+            crossed_now = float(spot) <= float(level) if bias == "BULLISH" else float(spot) >= float(level)
+            if crossed_now and not crossed_before:
+                triggers.append("invalidation breach")
+                break
+    return list(dict.fromkeys(triggers))
 
 
 class _UnavailableReadOnlyQFStore:
@@ -112,8 +199,27 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
             "INTRADAY": synthesize(snapshot, forecasts, "INTRADAY", current_ms),
         }
 
+        fingerprint = {
+            mode: compact_market_fingerprint(snapshot, forecasts, puzzle)
+            for mode, puzzle in puzzles.items()
+        }
+        fingerprint["qf_audit_advisory"] = qf_audit_advisory(quant)
+        fingerprint["graded_call_ids"] = []
+        fingerprint["watchdog"] = watchdog_snapshot(quant, puzzles)
+        previous = memory.observations(limit=1)
+        current_watchdog = fingerprint["watchdog"]
+        try:
+            previous_watchdog = json.loads(memory.get_state("watchdog_snapshot", "{}") or "{}")
+        except (TypeError, json.JSONDecodeError):
+            previous_watchdog = {}
+        watchdog_events = watchdog_triggers(
+            previous_watchdog, current_watchdog,
+            memory.calls(limit=500, status="ACTIVE"),
+        )
+
         frames = getattr(getattr(snapshot, "spot", None), "frames", {}) or {}
         graded = grade_due_calls(memory, frames, current_ms)
+        fingerprint["graded_call_ids"] = [row["id"] for row in graded]
         scripts = build_scripts(current_ms, forecasts, puzzles)
         study_card_ids = [
             str(card["id"]) for card in memory.study_cards(limit=500)
@@ -148,8 +254,10 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
             row for row in graded if not row["outcome"].get("invalidation_held", True)
         ]
         dispatch_result = {"sent": False, "reason": "No Discord dispatch trigger"}
-        intro_pending = memory.get_state("intro_sent") != "1"
-        if created_ids or graded or intro_pending:
+        checkpoint = mark_timing_checkpoint(current_ms)
+        if checkpoint and memory.get_state("last_mark_checkpoint") == checkpoint[0]:
+            checkpoint = None
+        if created_ids or graded or checkpoint or watchdog_events:
             trigger_parts = []
             if created_ids:
                 trigger_parts.append("new 24-hour or intraday window opened")
@@ -157,25 +265,20 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
                 trigger_parts.append("active script invalidated")
             elif graded:
                 trigger_parts.append("closed window finished grading")
-            if not trigger_parts:
-                trigger_parts.append("first introduction")
+            if checkpoint:
+                trigger_parts.append(checkpoint[1])
+            trigger_parts.extend(watchdog_events)
             dispatch_result = dispatch_papu_brief(
                 memory, scripts, trigger="; ".join(trigger_parts),
                 spot_price=getattr(getattr(snapshot, "spot", None), "last", None))
             if dispatch_result.get("sent"):
+                if checkpoint:
+                    memory.set_state("last_mark_checkpoint", checkpoint[0])
                 LOGGER.info("Papu Discord brief delivered (intro=%s)",
                             dispatch_result.get("intro_included", False))
             else:
                 LOGGER.info("Papu Discord brief not delivered: %s",
                             dispatch_result.get("reason"))
-        fingerprint = {
-            mode: compact_market_fingerprint(
-                snapshot, forecasts, puzzle)
-            for mode, puzzle in puzzles.items()
-        }
-        fingerprint["qf_audit_advisory"] = advisory
-        fingerprint["graded_call_ids"] = [row["id"] for row in graded]
-        previous = memory.observations(limit=1)
         changes = compare_observations(previous[0] if previous else None, fingerprint)
         observation_type = "ACTIVE_CALL" if created_ids else "SILENT_HOLD"
         summary = (
@@ -184,6 +287,7 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
         )
         observation_id = memory.add_observation(
             current_ms, observation_type, summary, changes)
+        memory.set_state("watchdog_snapshot", json.dumps(current_watchdog, sort_keys=True))
         result = {
             "status": observation_type,
             "created_call_ids": created_ids,
@@ -196,6 +300,8 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
             "qf_store_backend": getattr(qf_store, "backend", "injected"),
             "credential_source": credential_source,
             "intro_sent_state": memory.get_state("intro_sent") or "0",
+            "watchdog_triggers": watchdog_events,
+            "mark_timing_checkpoint": checkpoint[0] if checkpoint else None,
         }
         LOGGER.info("%s", json.dumps(result, sort_keys=True, default=str))
         return result

@@ -13,6 +13,14 @@ def _money(value) -> str:
     return f"${float(value):,.2f}"
 
 
+def _finite(value) -> float | None:
+    try:
+        number = float(value)
+        return number if number == number and abs(number) != float("inf") else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _time(target: dict) -> str:
     return str(target.get("time_pkt") or target.get("t_pkt") or
                (f"{int(target['t_ms'])} ms" if target.get("t_ms") is not None else "time not supplied"))
@@ -76,6 +84,25 @@ def _structure_summary(puzzle: dict) -> str:
             }.get(trend)
             if trend_text:
                 details.append(trend_text)
+        elif piece.get("key") == "long_short_oi_funding":
+            ratio = evidence.get("long_short_ratio")
+            oi_change = evidence.get("oi_change_24h_pct")
+            funding = evidence.get("funding_rate")
+            values = []
+            if ratio is not None:
+                values.append(f"Long/Short ratio {float(ratio):.2f}")
+            if oi_change is not None:
+                values.append(f"open interest {float(oi_change):+.1f}%")
+            if funding is not None:
+                values.append(f"funding {float(funding) * 100:.3f}%")
+            if values:
+                details.append("positioning confirms with " + ", ".join(values))
+        elif piece.get("key") == "stoch_rsi_htf":
+            reads = evidence.get("stoch_rsi") or {}
+            latest = next(iter(reads.values()), {})
+            if latest:
+                details.append(
+                    f"Stoch RSI at {float(latest['value']):.0f} confirms the higher-timeframe trend")
         elif piece.get("key") == "macro_session":
             details.append("the macro and session regime is confirming")
     return "; ".join(details) + "." if details else ""
@@ -198,6 +225,7 @@ def _make_script(mode: str, now_ms: int, forecast: dict, puzzle: dict) -> dict |
             "iv_ann": forecast.get("iv_ann"),
             "iv_skew": forecast.get("iv_skew"),
             "factor_attribution": forecast.get("factor_attribution"),
+                "quantitative_shape": forecast.get("quantitative_shape") or {},
         },
         "created_ms": int(now_ms),
     }
@@ -233,7 +261,7 @@ def _level_line(label: str, levels: list[tuple[str, float | None]]) -> str:
 
 
 def _selected_clusters(puzzle: dict, key: str) -> list[dict]:
-    for piece in puzzle.get("pieces") or []:
+    for piece in puzzle.get("selected_confluences") or []:
         if piece.get("key") == "liquidation_magnets":
             return (piece.get("evidence") or {}).get(key) or []
     return []
@@ -247,10 +275,10 @@ def active_market_narrative(
     if anchor is None:
         return (
             "Market Update:\n"
-            "BTC live pricing and a confirmed directional Quant Forecast path are unavailable.\n"
-            "Today's volatility cannot be compared with a forecast range until that path is available.\n"
-            "The next 12–24 hours and tomorrow's recovery or continuation window remain unconfirmed.\n"
-            "No aligned secondary confluence is available to add to the live read.\n\n"
+            "BTC live pricing and a confirmed directional Quant Forecast path are unavailable on this refresh.\n"
+            "Volatility speed and the current sigma test cannot be measured until live price and projected bands load.\n"
+            "The next 12–24 hours remain unclassified, and the projected recovery or continuation window is not set.\n"
+            "Dashboard confluences cannot confirm exact resistance, support, or liquidation levels without the forecast path.\n\n"
             "Upside: unavailable\n"
             "Downside: unavailable"
         )
@@ -292,15 +320,13 @@ def active_market_narrative(
             price_behavior = "price has held steady"
         if reference is None:
             first_sentence = (
-                f"BTC is trading at {_money(live_spot)}, and {price_behavior} over the "
-                f"past 12 hours."
+                f"BTC is trading at {_money(live_spot)}; {price_behavior} over 12 hours."
             )
         else:
             location = "above" if live_spot >= reference else "below"
             first_sentence = (
-                f"BTC is trading at {_money(live_spot)}; {price_behavior} over the past "
-                f"12 hours, with price {location} Quant Forecast's {_money(reference)} "
-                f"reference."
+                f"BTC is trading at {_money(live_spot)}; {price_behavior} over 12 hours, "
+                f"{location} Quant Forecast's {_money(reference)} reference."
             )
 
     upper = anchor.get("upper_bound")
@@ -325,6 +351,19 @@ def active_market_narrative(
         if upper is not None and lower is not None and reference not in (None, 0)
         else None
     )
+    shape = confluence.get("quantitative_shape") or {}
+    weekly_script = next((script for script in scripts
+                          if script.get("horizon_mode") == "WEEKLY_1W"), None)
+    weekly_shape = ((weekly_script or {}).get("confluence") or {}).get("quantitative_shape") or {}
+    if weekly_shape.get("dominant_leg_days") is not None and weekly_shape["dominant_leg_days"] >= 3:
+        shape = weekly_shape
+    driver = str(shape.get("volatility_driver") or "balanced")
+    speed = _finite(shape.get("velocity_ratio"))
+    speed_text = f"{speed:.2f}x" if speed is not None else "steady"
+    rv = _finite(shape.get("rv_ann"))
+    iv = _finite(shape.get("iv_ann"))
+    vol_inputs = (f" (GARCH {rv:.0%}, options IV {iv:.0%})"
+                  if rv is not None and iv is not None else "")
     if realized_range is not None and forecast_range is not None and forecast_range > 0:
         ratio = realized_range / forecast_range
         volatility_alignment = (
@@ -333,14 +372,13 @@ def active_market_narrative(
             "tracking within"
         )
         volatility_sentence = (
-            f"Today's realized volatility is {volatility_alignment} the Quant Forecast "
-            f"range, keeping the {direction} path in focus."
+            f"Realized volatility is {volatility_alignment} the forecast range; {driver} "
+            f"velocity at {speed_text}{vol_inputs} drives the {direction} path."
         )
     else:
-        tier = str(anchor.get("regime") or "moderate").replace("_", " ").lower()
         volatility_sentence = (
-            f"Today's volatility read is unavailable for direct comparison; Quant Forecast "
-            f"sets a {tier} range for the {direction} path."
+            f"Volatility comparison is unavailable; {driver} velocity at {speed_text}"
+            f"{vol_inputs} drives the {direction} path."
         )
 
     target = upper if bullish else lower
@@ -348,14 +386,20 @@ def active_market_narrative(
     close_text = _money(projected_close) if projected_close is not None else target_text
     path_text = "recovery" if bullish else "downside continuation"
     tomorrow_text = "continuation" if bullish else "recovery"
+    sigma_hit = shape.get("projected_first_sigma_hit") or {}
+    sigma_text = str(sigma_hit.get("level") or "the ±1σ band")
+    if sigma_hit.get("price") is not None:
+        sigma_text += f" at {_money(sigma_hit['price'])}"
+    duration = shape.get("duration_bucket") or "1–2D"
     path_sentence = (
-        f"Over the next 12–24 hours, Quant Forecast favors {path_text} toward {target_text}, "
-        f"with tomorrow's {tomorrow_text} window centered near {close_text}."
+        f"Over the next 12–24 hours, Quant Forecast favors {path_text} toward {target_text}; "
+        f"{sigma_text} is first, with a {duration} leg before tomorrow's {tomorrow_text} "
+        f"window near {close_text}."
     )
 
     structure = _structure_summary(puzzle).rstrip(".")
     confluence_sentence = (
-        f"The strongest aligned signals are {structure}."
+        f"Confluences confirm: {structure}."
         if structure else
         "Quant Forecast is the primary guide, with no secondary confluence confirmed yet."
     )
@@ -367,7 +411,8 @@ def active_market_narrative(
         confluence_sentence,
     ))
 
-    pieces = {piece.get("key"): piece for piece in puzzle.get("pieces") or []}
+    selected = puzzle.get("selected_confluences") or []
+    pieces = {piece.get("key"): piece for piece in selected}
     walls = (pieces.get("dealer_walls_gamma") or {}).get("evidence") or {}
     call_wall, put_wall = walls.get("call_wall"), walls.get("put_wall")
     invalidation = anchor.get("invalidation_level")

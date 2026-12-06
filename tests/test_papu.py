@@ -136,15 +136,14 @@ def test_discord_brief_sends_intro_once_and_persists_the_flag(monkeypatch):
         memory, [script], "new playbook trigger",
         webhook_url="https://discord.test/webhook", client=client)
 
-    assert first == {"sent": True, "intro_included": True}
-    assert second == {"sent": True, "intro_included": False}
+    assert first == {"sent": True, "intro_included": False}
+    assert second == {"sent": False, "reason": "Identical Papu brief was already delivered"}
     assert rejected == {
         "sent": False, "reason": "Discord trigger is not an allowed Papu event",
     }
-    assert len(client.messages) == 2
-    assert client.messages[0].startswith(INTRO_LINE)
-    assert INTRO_LINE not in client.messages[1]
-    brief = client.messages[0].removeprefix(INTRO_LINE + "\n\n")
+    assert len(client.messages) == 1
+    assert not client.messages[0].startswith(INTRO_LINE)
+    brief = client.messages[0]
     assert brief.startswith("Market Update:\n")
     assert "\n\nUpside: " in brief
     assert "\nDownside: " in brief
@@ -233,7 +232,12 @@ def test_due_call_grading_uses_realized_candles_and_remains_papu_owned(tmp_path)
     memory.close()
 
 
-def test_confluence_and_script_keep_quant_levels_exactly():
+def test_confluence_and_script_keep_quant_levels_exactly(monkeypatch):
+    import papu.confluence_puzzle as puzzle_module
+
+    monkeypatch.setattr(puzzle_module, "_stoch_rsi", lambda market: {
+        "1h": {"value": 70.0, "previous": 60.0, "rising": True},
+    })
     now_ms = 1_700_000_000_000
     m = NS(
         spot=NS(last=100.0),
@@ -246,8 +250,8 @@ def test_confluence_and_script_keep_quant_levels_exactly():
         liquidations=NS(available=True, total_usd=1000, long_usd=600, short_usd=400,
                         last_hour_usd=20),
         taker_flow=NS(available=True, frames={"1h": pd.DataFrame({"delta": [1.0] * 8})}),
-        futures=NS(available=True, funding_rate=0.0001, oi_change_24h_pct=2.0,
-                   long_short_ratio=1.1),
+        futures=NS(available=True, funding_rate=-0.0004, oi_change_24h_pct=2.0,
+               long_short_ratio=0.7),
         calendar=NS(available=True, events=[]),
     )
     forecast = {
@@ -274,7 +278,7 @@ def test_confluence_and_script_keep_quant_levels_exactly():
     puzzle = synthesize(m, {"1d": forecast, "1w": forecast,
                             "1M": {"directional_regime": "bullish"}}, "SWING", now_ms)
     weekly_puzzle = synthesize(m, {"1d": forecast, "1w": forecast}, "WEEKLY", now_ms)
-    assert len(puzzle["pieces"]) == 4
+    assert len(puzzle["pieces"]) == 6
     scripts = build_scripts(
         now_ms, {"1w": forecast, "1d": forecast, "4h": forecast},
         {"WEEKLY_1W": weekly_puzzle, "SWING_1_2D": puzzle, "INTRADAY": puzzle})
@@ -288,6 +292,9 @@ def test_confluence_and_script_keep_quant_levels_exactly():
     assert "$110.00" in scripts[0]["structure_summary"]
     assert len(puzzle["selected_confluences"]) <= 3
     assert len(puzzle["selected_confluences"]) >= 2
+    selected_keys = {piece["key"] for piece in puzzle["selected_confluences"]}
+    assert "long_short_oi_funding" in selected_keys
+    assert "stoch_rsi_htf" in selected_keys
     combined_script = " ".join(
         str(value) for script in scripts
         for key, value in script.items()
@@ -363,6 +370,44 @@ def test_active_market_narrative_is_strict_live_spot_partner_format():
     assert lines[6].count("$110.00") == 1
 
 
+def test_fallback_brief_and_mark_watchdog_dispatch_keep_contract():
+    from papu.analyst_brain import active_market_narrative
+    from papu.discord_voice import dispatch_papu_brief
+
+    fallback = active_market_narrative([])
+    lines = fallback.splitlines()
+    assert lines[0] == "Market Update:"
+    assert lines[5] == ""
+    assert lines[6].startswith("Upside: ")
+    assert lines[7].startswith("Downside: ")
+    assert 55 <= len(" ".join(lines[1:5]).split()) <= 85
+
+    class Response:
+        status_code = 204
+
+    class Client:
+        def __init__(self):
+            self.messages = []
+
+        def post(self, url, json):
+            self.messages.append(json["content"])
+            return Response()
+
+    memory = PapuMemory(path=":memory:", secrets={})
+    client = Client()
+    for trigger in (
+        "mark timing checkpoint: 18:30 PKT New York open (13:30 UTC / 18:30 PKT)",
+        "sigma band hit",
+    ):
+        memory.set_state("last_brief_hash", "")
+        result = dispatch_papu_brief(
+            memory, [], trigger, webhook_url="https://discord.test/webhook", client=client)
+        assert result["sent"] is True
+    assert len(client.messages) == 2
+    assert all(message.startswith("Market Update:\n") for message in client.messages)
+    memory.close()
+
+
 def test_quant_reader_uses_only_readonly_plan_and_audit_interfaces(monkeypatch):
     from core import qf_horizons, qf_selfaudit
     from papu.quant_reader import HORIZONS, read_quant_context
@@ -432,6 +477,40 @@ def test_live_market_context_anchors_spot_momentum_and_recent_volatility():
     assert context["spot_price"] == 100.0
     assert context["momentum_12h_pct"] == pytest.approx((100 / 95 - 1) * 100)
     assert context["realized_range_24h_pct"] == pytest.approx(10.0)
+
+
+def test_qf_reader_extracts_sigma_touch_and_projected_leg_duration():
+    from papu.quant_reader import _quantitative_shape
+
+    sim = {
+        "origin": 100.0,
+        "range_68": [90.0, 110.0],
+        "range_95": [80.0, 120.0],
+        "trajectory": [105.0, 116.0, 112.0],
+        "timestamps": [1000, 2000, 3000],
+        "velocity_ratio": 1.3,
+        "velocity_expansion_factor": 1.2,
+        "rv_ann": 0.4,
+        "iv_ann": 0.5,
+        "garch": {"method": "GARCH(1,1)"},
+        "directional_regime": "bullish",
+        "projected_candle_ms": 86_400_000,
+        "projected_candles": [
+            {"open": 100.0, "close": 102.0, "timestamp_ms": 1000},
+            {"open": 102.0, "close": 104.0, "timestamp_ms": 2000},
+            {"open": 104.0, "close": 103.0, "timestamp_ms": 3000},
+        ],
+    }
+    result = _quantitative_shape(sim, 116.0)
+    assert result["sigma_levels"]["+1.5σ"] == 115.0
+    assert result["current_sigma_test"]["level"] == "+1.5σ"
+    assert result["projected_first_sigma_hit"] == {
+        "level": "+1σ", "price": 110.0, "t_ms": 2000,
+    }
+    assert result["volatility_driver"] == "expansion"
+    assert result["dominant_leg_days"] == 2.0
+    assert result["duration_bucket"] == "1–2D"
+    assert result["garch"]["method"] == "GARCH(1,1)"
 
 
 def test_headless_runner_completes_cycle_without_streamlit_or_gemini(
@@ -574,6 +653,11 @@ def test_headless_runner_completes_cycle_without_streamlit_or_gemini(
 def test_autonomous_self_trainer_keeps_falsifiable_rules_and_prunes_bad_scores():
     from papu.self_trainer import CURRICULUM, run_self_study
 
+    assert {topic["regime"] for topic in CURRICULUM} == {
+        "OPTIONS_PUT_WALL", "BTC_LIQUIDATION_CASCADE", "DEALER_GAMMA_WALL",
+        "SIGMA_VOLATILITY_CONE", "LONG_SHORT_CROWDING",
+    }
+
     memory = PapuMemory(path=":memory:", secrets={})
     transcript = (
         "If BTC funding exceeds 0.05% after 1h liquidation value exceeds 2x its "
@@ -623,7 +707,18 @@ def test_dropzone_youtube_fallback_and_audio_missing_key_are_graceful(monkeypatc
         "Then BTC price should reclaim the cascade origin within the next 4h. "
         "The setup is invalidated if a 1h close falls below the cascade low."
     )
-    monkeypatch.setattr(panel, "fetch_youtube_transcript", lambda video_id: transcript)
+    monkeypatch.setattr(self_trainer, "fetch_youtube_transcript",
+                        lambda video_id: (_ for _ in ()).throw(RuntimeError("transcript unavailable")))
+    monkeypatch.setattr(self_trainer, "fetch_youtube_transcript_http",
+                        lambda video_id: (_ for _ in ()).throw(RuntimeError("captions unavailable")))
+    fallback = {}
+
+    def gemini_video(url, api_key=None):
+        fallback.update(url=url, api_key=api_key)
+        return transcript
+
+    monkeypatch.setattr(self_trainer, "transcribe_youtube_video", gemini_video)
+    monkeypatch.setattr(analyst_brain, "gemini_api_key", lambda: "test-gemini-key")
     messages = {"success": [], "info": [], "error": []}
     for name in messages:
         monkeypatch.setattr(panel.st, name, messages[name].append)
@@ -632,12 +727,49 @@ def test_dropzone_youtube_fallback_and_audio_missing_key_are_graceful(monkeypatc
         memory, 1234, "https://youtu.be/abcdefghijk", None)
     assert len(memory.study_cards()) == 1
     assert messages["success"]
+    assert fallback == {
+        "url": "https://youtu.be/abcdefghijk", "api_key": "test-gemini-key",
+    }
 
+    monkeypatch.setattr(analyst_brain, "gemini_api_key", lambda: None)
     audio = NS(name="lesson.wav", type="audio/wav", getvalue=lambda: b"audio")
     panel._submit_dropzone(memory, 1235, "", audio)
     assert len(memory.study_cards()) == 1
     assert any("PAPU_GEMINI_API_KEY" in message for message in messages["error"])
     memory.close()
+
+
+def test_mark_timing_and_watchdog_dispatch_rules():
+    from datetime import datetime, timezone
+
+    from scripts.papu_runner import mark_timing_checkpoint, watchdog_triggers
+
+    def epoch(hour, minute):
+        return int(datetime(2026, 12, 6, hour, minute, tzinfo=timezone.utc).timestamp() * 1000)
+
+    checkpoint = mark_timing_checkpoint(epoch(13, 35))
+    assert checkpoint == (
+        "2026-12-06T13:30Z",
+        "mark timing checkpoint: 18:30 PKT New York open (13:30 UTC / 18:30 PKT)",
+    )
+    assert mark_timing_checkpoint(epoch(13, 55)) == checkpoint
+    assert mark_timing_checkpoint(epoch(14, 31)) is None
+    previous = {
+        "spot": 100.0, "bias": "BULLISH", "velocity_side": "UP",
+        "matched_playbook": None,
+        "sigma_tests": {"1d": {"level": "inside ±1σ"}},
+    }
+    current = {
+        "spot": 84.0, "bias": "BEARISH", "velocity_side": "DOWN",
+        "matched_playbook": "BULL_TRAP_LIQUIDATION_FLUSH_V_RECOVERY",
+        "sigma_tests": {"1d": {"level": "-2σ"}},
+    }
+    events = watchdog_triggers(previous, current, [{
+        "primary_bias": "BULLISH", "invalidation_level": 90.0,
+    }])
+    assert set(events) == {
+        "sigma band hit", "trap sweep", "momentum shift", "invalidation breach",
+    }
 
 
 def test_self_study_runner_observes_eighteen_hour_cadence():
