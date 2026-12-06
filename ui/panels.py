@@ -4,6 +4,7 @@ from __future__ import annotations
 import html
 import json
 import math
+from datetime import datetime, timedelta, timezone
 
 import streamlit as st
 
@@ -3119,11 +3120,54 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     status = sim.get("plan_status")
     if status:
         body += f"<p class='muted'>Window status: <strong>{html.escape(str(status))}</strong></p>"
+    step_breakdown = sim.get("step_breakdown") or []
+    monthly_labels = []
+    if sim.get("horizon") == "1M" and sim.get("window_open_ms") and sim.get("window_close_ms"):
+        month_open = datetime.fromtimestamp(
+            int(sim["window_open_ms"]) / 1000, timezone.utc)
+        month_close = datetime.fromtimestamp(
+            int(sim["window_close_ms"]) / 1000, timezone.utc)
+        days_to_monday = (-month_open.weekday()) % 7 or 7
+        weekly_closes = []
+        close = (month_open + timedelta(days=days_to_monday)).replace(
+            hour=0, minute=0, second=0, microsecond=0)
+        while close < month_close:
+            weekly_closes.append(close)
+            close += timedelta(days=7)
+        displayed_closes = weekly_closes[:max(0, len(step_breakdown) - 1)]
+
+        def date_range(start: datetime, end: datetime) -> str:
+            start_label = f"{start:%b} {start.day}"
+            end_label = f"{end:%b} {end.day}" if start.month != end.month else str(end.day)
+            return f"{start_label}–{end_label}"
+
+        for index, weekly_close in enumerate(displayed_closes):
+            start = (month_open if index == 0 else
+                     displayed_closes[index - 1] - timedelta(days=1))
+            end = weekly_close - timedelta(days=1)
+            date_label = date_range(start, end)
+            monthly_labels.append((
+                f"Week {index + 1} ({date_label} · Mon 05:00 PKT)",
+                f"{date_label} · Mon 05:00 PKT"))
+        month_end_start = (weekly_closes[-1] - timedelta(days=1)
+                           if weekly_closes else month_open)
+        month_end_label = date_range(month_end_start, month_close)
+        monthly_labels.append((
+            f"Month-End ({month_end_label} · 05:00 PKT)",
+            f"{month_end_label} · 05:00 PKT"))
+
     rows = []
-    for step in sim.get("step_breakdown") or []:
-        high_label = f"{money(step.get('high'))} · {step.get('high_time_pkt') or '—'}"
-        low_label = f"{money(step.get('low'))} · {step.get('low_time_pkt') or '—'}"
-        values = [step.get("step"), high_label, low_label,
+    for index, step in enumerate(step_breakdown):
+        if index < len(monthly_labels):
+            step_label, time_label = monthly_labels[index]
+            high_time = low_time = time_label
+        else:
+            step_label = step.get("step")
+            high_time = step.get("high_time_pkt") or "—"
+            low_time = step.get("low_time_pkt") or "—"
+        high_label = f"{money(step.get('high'))} · {high_time}"
+        low_label = f"{money(step.get('low'))} · {low_time}"
+        values = [step_label, high_label, low_label,
                   money(step.get("close")), step.get("candle_type") or step.get("direction"),
                   step.get("volatility") or "Moderate"]
         rows.append("<tr>" + "".join(f"<td>{html.escape(str(value))}</td>" for value in values) + "</tr>")
