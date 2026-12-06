@@ -323,6 +323,32 @@ def test_qf_horizon_panels_and_chart_render():
     assert "__PAYLOAD__" not in html
 
 
+def test_monthly_step_table_uses_tradingview_calendar_boundaries():
+    now_ms = int(pd.Timestamp("2025-12-15", tz="UTC").timestamp() * 1000)
+    month_open, month_close = qf_horizons.window_bounds("1M", now_ms)
+    steps = [
+        {"step": f"Week {index + 1} · Fri 11 · 23:57 PKT",
+         "high": 100_000 + index, "low": 99_000 - index,
+         "close": 99_500, "high_time_pkt": "Mon 08 · 23:57 PKT",
+         "low_time_pkt": "Tue 09 · 01:12 PKT", "candle_type": "Bullish"}
+        for index in range(5)
+    ]
+    rendered = panels.qf_horizon_overview_html({
+        "available": True, "horizon": "1M", "horizon_label": "1-Month",
+        "window_open_ms": month_open, "window_close_ms": month_close,
+        "step_breakdown": steps,
+    })
+
+    assert "Week 1 (Dec 1–7 · Mon 05:00 PKT)" in rendered
+    assert "Week 2 (Dec 7–14 · Mon 05:00 PKT)" in rendered
+    assert "Week 4 (Dec 21–28 · Mon 05:00 PKT)" in rendered
+    assert "Month-End (Dec 28–Jan 1 · 05:00 PKT)" in rendered
+    assert "$100,000 · Dec 1–7 · Mon 05:00 PKT" in rendered
+    assert "$99,000 · Dec 1–7 · Mon 05:00 PKT" in rendered
+    assert "23:57" not in rendered
+    assert "01:12" not in rendered
+
+
 def test_drift_panel_renders_every_factor_with_plan_weights():
     names = (
         "Momentum", "Value Area", "Taker Delta", "Open Interest", "Funding",
