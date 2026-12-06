@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import math
 from pathlib import Path
+import time
 from typing import Any
 
 import numpy as np
@@ -152,6 +153,110 @@ def _persist_qf_grade(store, *, source: str, horizon: str, window_open_ms: int,
         record_audit_lesson(summary=lesson, root_cause=lesson, hit=hit, path=memory_path)
 
 
+def _level_price(payload: dict, key: str) -> float | None:
+    baseline = payload.get("initial_audit_baseline") or {}
+    value = baseline.get(key) or payload.get(key)
+    if isinstance(value, dict):
+        value = value.get("price")
+    try:
+        price = float(value)
+    except (TypeError, ValueError):
+        return None
+    return price if math.isfinite(price) else None
+
+
+def _audit_origin(payload: dict) -> float | None:
+    baseline = payload.get("initial_audit_baseline") or {}
+    try:
+        origin = float(baseline.get("origin") or payload.get("origin") or 0.0)
+    except (TypeError, ValueError):
+        return None
+    return origin if math.isfinite(origin) and origin > 0 else None
+
+
+def _window_open_candle_price(frame, window_open_ms: int) -> float | None:
+    if frame is None or frame.empty or "timestamp" not in frame:
+        return None
+    timestamps = frame["timestamp"].astype("int64")
+    opening = frame.loc[timestamps == int(window_open_ms)]
+    if opening.empty:
+        return None
+    column = "open" if "open" in opening else "close" if "close" in opening else None
+    if column is None:
+        return None
+    try:
+        price = float(opening.iloc[0][column])
+    except (TypeError, ValueError):
+        return None
+    return price if math.isfinite(price) and price > 0 else None
+
+
+def _horizon_plan_issue(payload: dict, window_open_ms: int,
+                        frames: dict | None = None,
+                        candle_tf: str | None = None) -> str | None:
+    origin = _audit_origin(payload)
+    projected_high = _level_price(payload, "projected_high")
+    projected_low = _level_price(payload, "projected_low")
+    if origin is None or projected_high is None or projected_low is None:
+        return None
+    if projected_high - projected_low < origin * 0.001:
+        return "projected range below 0.1% of origin"
+    frame = (frames or {}).get(candle_tf) if candle_tf else None
+    candle_origin = _window_open_candle_price(frame, window_open_ms)
+    if candle_origin is not None and abs(origin - candle_origin) / candle_origin > 0.02:
+        return "origin differs from window-open candle by more than 2%"
+    return None
+
+
+def cleanup_broken_audit_rows(store) -> int:
+    """Supersede broken legacy plans and neutralize calibration learned from them."""
+    if store is None:
+        return 0
+    now_ms = time.time_ns() // 1_000_000
+    superseded = 0
+    reset_horizons = set()
+    for row in store.qf_horizon_plans(limit=10000):
+        if str(row.get("status") or "").upper() == "SUPERSEDED":
+            continue
+        payload = row.get("payload") or {}
+        window_open_ms = int(row.get("window_open_ms") or 0)
+        origin = _audit_origin(payload)
+        projected_high = _level_price(payload, "projected_high")
+        projected_low = _level_price(payload, "projected_low")
+        reason = None
+        if (origin is not None and projected_high is not None
+                and projected_low is not None
+                and projected_high - projected_low < origin * 0.001):
+            reason = "projected range below 0.1% of origin"
+        baseline = payload.get("initial_audit_baseline") or {}
+        baseline_origin = baseline.get("origin")
+        try:
+            baseline_origin = float(baseline_origin) if baseline_origin is not None else None
+        except (TypeError, ValueError):
+            baseline_origin = None
+        if (reason is None and origin is not None and baseline_origin is not None
+                and baseline_origin > 0
+                and abs(origin - baseline_origin) / baseline_origin > 0.02):
+            reason = "origin differs from window-open baseline by more than 2%"
+        if (reason is None and int(row.get("created_ms") or 0) > window_open_ms
+                and not baseline):
+            reason = "legacy mid-window v1 origin"
+        if reason is None:
+            continue
+        if store.update_qf_horizon_plan(
+                row["id"], "SUPERSEDED", now_ms, score=True):
+            superseded += 1
+            if row.get("horizon") in ("4h", "1d"):
+                reset_horizons.add(str(row["horizon"]))
+
+    for horizon in reset_horizons:
+        store.put_qf_calibration_state(
+            horizon, {}, 1.0, 0.0, now_ms,
+            "Reset to neutral after superseding broken audit rows",
+            velocity_elasticity=1.0)
+    return superseded
+
+
 def calibration_text(plan: dict) -> str:
     """What the plan did to its multipliers, for the card: the sigma scale it was built with."""
     c = plan.get("calibration") or {}
@@ -245,11 +350,10 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         return None
     window_open = int(row.get("window_open_ms") or audit_baseline.get(
         "window_open_ms") or payload.get("window_open_ms") or 0)
-    created = int(row.get("created_ms") or payload.get("created_ms") or window_open)
-    start = max(window_open, created)
+    start = window_open
     close = int(row.get("window_close_ms") or audit_baseline.get(
         "window_close_ms") or payload.get("window_close_ms") or 0)
-    if not start or not close:
+    if close <= 0:
         return None
     bar_ms = {"1h": 3_600_000, "4h": 14_400_000,
               "1d": 86_400_000}[tf]
@@ -260,12 +364,16 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
     hi = float(actual["high"].astype(float).max())
     lo = float(actual["low"].astype(float).min())
     end = float(actual["close"].astype(float).iloc[-1])
-    origin = float(audit_baseline.get("origin") or payload.get("origin")
-                   or actual["close"].astype(float).iloc[0])
-    high_level = audit_baseline.get("projected_high") or payload.get("projected_high") or {}
-    low_level = audit_baseline.get("projected_low") or payload.get("projected_low") or {}
-    projected_hi = float(high_level.get("price", origin) if isinstance(high_level, dict) else high_level)
-    projected_lo = float(low_level.get("price", origin) if isinstance(low_level, dict) else low_level)
+    issue = _horizon_plan_issue(payload, window_open, {tf: df}, tf)
+    if issue is not None:
+        return None
+    origin = _audit_origin(payload)
+    if origin is None:
+        return None
+    projected_hi = _level_price(payload, "projected_high")
+    projected_lo = _level_price(payload, "projected_low")
+    if projected_hi is None or projected_lo is None:
+        return None
     close_level = audit_baseline.get("projected_close") or payload.get("projected_close")
     projected_close = (float(close_level.get("price")) if isinstance(close_level, dict)
                        and close_level.get("price") is not None
@@ -283,16 +391,18 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
                    if isinstance(range68, (list, tuple)) and len(range68) >= 2 else 0.0)
     actual_in_range = (projected_lo <= end <= projected_hi
                        or (range_width > 0 and abs(end - origin) <= 0.5 * range_width))
-    actual_direction = ("RANGE" if actual_in_range else
-                        "BULLISH" if end > origin else "BEARISH")
+    actual_direction = ("BULLISH" if end > origin else
+                        "BEARISH" if end < origin else "RANGE")
     if predicted in ("neutral", "range", "range-bound", "sideways"):
         direction_hit = actual_in_range
         predicted_direction = "RANGE"
     else:
         predicted_direction = predicted.upper()
         direction_hit = actual_direction == predicted_direction
-    high_hit_0_5pct = hi >= projected_hi * 0.995
-    low_hit_0_5pct = lo <= projected_lo * 1.005
+    high_hit_0_5pct = (
+        projected_hi > 0 and abs(hi - projected_hi) / projected_hi <= 0.005)
+    low_hit_0_5pct = (
+        projected_lo > 0 and abs(lo - projected_lo) / projected_lo <= 0.005)
 
     def error(actual_value: float, projected_value: float | None) -> tuple[float | None, float | None]:
         if projected_value is None or projected_value == 0:
@@ -648,7 +758,8 @@ def effective_sigma_calibration(store, horizon: str, market, now_ms: int,
     effective = max(
         0.65,
         min(2.25, effective_history
-            * math.exp(0.35 * math.log(max(1.0, rho_live)))),
+            * math.exp(0.35 * math.log(
+                max(1.0, rho_live) if fraction_elapsed >= 0.05 else 1.0))),
     )
     return {
         "sigma_multiplier": history["sigma_multiplier"],
@@ -780,6 +891,10 @@ def ensure_horizon_plan(store, m, horizon: str, now_ms: int,
         return None
     payload = qf_horizons.json_safe_copy(payload)
     payload["window_open_ms"], payload["window_close_ms"] = open_ms, close_ms
+    frames = getattr(getattr(m, "spot", None), "frames", {}) or {}
+    base_candle = qf_horizons.HORIZONS[horizon].base_candle
+    if _horizon_plan_issue(payload, open_ms, frames, base_candle) is not None:
+        return None
     if store is None:
         return {"horizon": horizon, "window_open_ms": open_ms, "window_close_ms": close_ms,
                 "version": 0, "status": "SCENARIO A ACTIVE", "payload": payload}
@@ -844,6 +959,10 @@ def _recover_double_invalidated_plan(store, m, row: dict, postmortem: dict,
 
     replacement = qf_horizons.json_safe_copy(replacement)
     replacement["window_open_ms"], replacement["window_close_ms"] = open_ms, close_ms
+    frames = getattr(getattr(m, "spot", None), "frames", {}) or {}
+    if _horizon_plan_issue(
+            replacement, open_ms, frames, qf_horizons.HORIZONS[horizon].base_candle):
+        raise RuntimeError(f"Refusing to persist an invalid replacement {horizon} plan.")
     replacement["auto_recovery"] = {
         "source": "horizon_double",
         "failed_version": version,
@@ -910,6 +1029,10 @@ def recalibrate_horizon_anchors_once(store, m, now_ms: int,
         payload = qf_horizons.json_safe_copy(payload)
         payload["window_open_ms"] = open_ms
         payload["window_close_ms"] = close_ms
+        frames = getattr(getattr(m, "spot", None), "frames", {}) or {}
+        if _horizon_plan_issue(
+                payload, open_ms, frames, qf_horizons.HORIZONS[name].base_candle):
+            raise RuntimeError(f"Refusing to persist an invalid recalibrated {name} plan.")
         payload["recalibration"] = {
             "anchor_open_ms": open_ms,
             "recalibrated_at_ms": int(now_ms),
@@ -1140,6 +1263,7 @@ def persist_and_grade(store, m, now_ms: int, daily_plan: dict | None = None) -> 
     """Grade expired windows before creating or monitoring current-window anchors."""
     persisted = []
     from core import qf_horizons
+    cleanup_broken_audit_rows(store)
     from core import quant_forecast as qf
     frames = getattr(getattr(m, "spot", None), "frames", {}) or {}
     daily_graded = []

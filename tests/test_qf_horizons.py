@@ -323,6 +323,28 @@ def test_qf_horizon_panels_and_chart_render():
     assert "__PAYLOAD__" not in html
 
 
+def test_drift_panel_renders_every_factor_with_plan_weights():
+    names = (
+        "Momentum", "Value Area", "Taker Delta", "Open Interest", "Funding",
+        "IV Skew", "Factor 7", "Factor 8", "Factor 9",
+    )
+    weights = (0.19, 0.19, 0.19, 0.14, 0.14, 0.09, 0.02, 0.02, 0.02)
+    factors = {
+        name: {"score": 0.5, "weight": weight, "contribution": 0.5 * weight}
+        for name, weight in zip(names, weights)
+    }
+
+    rendered = panels.qf_drift_attribution_html({
+        "available": True, "factor_attribution": {
+            "net_score": 0.5, "factors": factors,
+        },
+    })
+
+    assert all(f"<td>{name}</td>" in rendered for name in names)
+    assert rendered.count("<tr>") == 10
+    assert rendered.count("<td>19%</td>") == 3
+
+
 def test_daily_timeline_uses_pkt_only():
     plan = _daily_plan()
     plan["hours"] = [
@@ -895,7 +917,7 @@ def test_velocity_tail_scaling_and_directional_targets_are_smooth(monkeypatch):
         results["DOWN"][0]["projected_low"]["price"]
 
 
-def test_live_range_innovation_raises_effective_sigma_immediately():
+def test_live_range_innovation_waits_for_five_percent_of_window():
     from core.qf_selfaudit import effective_sigma_calibration
     from core.store import Store
 
@@ -904,10 +926,18 @@ def test_live_range_innovation_raises_effective_sigma_immediately():
     now = 1_700_100_000_000
     opened, _ = qf_horizons.window_bounds("4h", now)
     market.spot.frames["15m"] = pd.DataFrame({
-        "timestamp": [opened - 900_000, opened + 900_000],
+        "timestamp": [opened, opened + 900_000],
         "high": [110.0, 105.0], "low": [90.0, 95.0],
         "close": [100.0, 100.0],
     })
+    market.spot.last = 100.0
+    market.spot.frames["15m"].loc[0, ["high", "low"]] = [150.0, 50.0]
+    market.spot.last = 150.0
+    first_minute = effective_sigma_calibration(
+        store, "4h", market, opened + 6_000, 100.0)
+    assert first_minute["rho_live"] > 1.0
+    assert first_minute["effective_sigma_mult"] == 1.0
+    market.spot.frames["15m"].loc[0, ["high", "low"]] = [110.0, 90.0]
     market.spot.last = 100.0
     calm = effective_sigma_calibration(store, "4h", market, opened + HOUR, 100.0)
     market.spot.frames["15m"].loc[1, ["high", "low"]] = [150.0, 50.0]
@@ -1685,10 +1715,13 @@ def test_horizon_self_audit_grades_closed_window():
     sim = qf_horizons.build_horizon("4h", m, now)
     opened, closed = qf_horizons.window_bounds("4h", now)
     sim["created_ms"] = opened
+    origin = sim["origin"]
     m.spot.frames["1h"] = pd.DataFrame({
         "timestamp": [opened + index * HOUR for index in range(4)],
-        "open": [100.0] * 4, "high": [102.0, 103.0, 104.0, 105.0],
-        "low": [98.0, 97.0, 96.0, 95.0], "close": [100.0, 101.0, 99.0, 100.0],
+        "open": [origin] * 4,
+        "high": [origin * 1.02, origin * 1.03, origin * 1.04, origin * 1.05],
+        "low": [origin * 0.98, origin * 0.97, origin * 0.96, origin * 0.95],
+        "close": [origin, origin * 1.01, origin * 0.99, origin],
     })
     row = {
         "horizon": "4h",
@@ -1703,7 +1736,7 @@ def test_horizon_self_audit_grades_closed_window():
         assert isinstance(outcome[key], bool)
 
 
-def test_horizon_grade_excludes_precreation_bars_and_uses_daily_monthly_candles():
+def test_horizon_grade_starts_at_window_open_and_uses_daily_monthly_candles():
     from core.qf_selfaudit import grade_horizon_forecast
 
     def frame(times, highs):
@@ -1719,8 +1752,8 @@ def test_horizon_grade_excludes_precreation_bars_and_uses_daily_monthly_candles(
     outcome = grade_horizon_forecast({"horizon": "4h", "window_open_ms": 0,
                                       "window_close_ms": 5 * HOUR, "created_ms": 2 * HOUR,
                                       "payload": payload}, {"1h": hourly})
-    assert outcome["high"] == 130.0
-    assert outcome["actual_start_ms"] == 2 * HOUR
+    assert outcome["high"] == 900.0
+    assert outcome["actual_start_ms"] == 0
     assert outcome["actual_end_ms"] == 5 * HOUR
 
     daily_times = [i * DAY for i in range(7)]
@@ -1730,12 +1763,129 @@ def test_horizon_grade_excludes_precreation_bars_and_uses_daily_monthly_candles(
     month = grade_horizon_forecast({"horizon": "1M", "window_open_ms": 0,
                                     "window_close_ms": 5 * DAY, "created_ms": 2 * DAY,
                                     "payload": month_payload}, {"1d": daily, "1w": weekly})
-    assert month["high"] == 130.0
-    assert month["actual_start_ms"] == 2 * DAY
+    assert month["high"] == 900.0
+    assert month["actual_start_ms"] == 0
     assert month["actual_end_ms"] == 5 * DAY
     assert month["exact_target_price"] == 115.0
     assert month["exact_target_touch_ms"] is not None
     assert month["scenario_a_hit"]
+
+
+def test_direction_is_graded_against_origin_inside_the_68_percent_band():
+    from core.qf_selfaudit import grade_horizon_forecast
+
+    opened, closed = 10 * HOUR, 14 * HOUR
+    frame = pd.DataFrame({
+        "timestamp": [opened + index * HOUR for index in range(4)],
+        "open": [100.0] * 4,
+        "high": [102.0, 102.0, 102.0, 102.0],
+        "low": [99.0, 99.0, 99.0, 99.0],
+        "close": [100.5, 101.0, 100.8, 101.0],
+    })
+    payload = {
+        "origin": 100.0, "directional_regime": "bullish",
+        "projected_high": {"price": 110.0}, "projected_low": {"price": 90.0},
+        "range_68": [90.0, 110.0], "invalidation": {},
+    }
+
+    outcome = grade_horizon_forecast({
+        "horizon": "4h", "window_open_ms": opened,
+        "window_close_ms": closed, "created_ms": opened + HOUR,
+        "payload": payload,
+    }, {"1h": frame})
+
+    assert outcome["actual_direction"] == "BULLISH"
+    assert outcome["direction_hit"] is True
+
+
+def test_high_and_low_tolerance_rejects_overshoots_on_both_sides():
+    from core.qf_selfaudit import grade_horizon_forecast
+
+    opened, closed = 10 * HOUR, 14 * HOUR
+    frame = pd.DataFrame({
+        "timestamp": [opened + index * HOUR for index in range(4)],
+        "open": [100.0] * 4, "high": [112.0] * 4, "low": [88.0] * 4,
+        "close": [100.0] * 4,
+    })
+    payload = {
+        "origin": 100.0, "directional_regime": "neutral",
+        "projected_high": {"price": 110.0}, "projected_low": {"price": 90.0},
+        "invalidation": {},
+    }
+
+    outcome = grade_horizon_forecast({
+        "horizon": "4h", "window_open_ms": opened,
+        "window_close_ms": closed, "payload": payload,
+    }, {"1h": frame})
+
+    assert outcome["high_hit"] is False
+    assert outcome["low_hit"] is False
+
+
+def test_horizon_plan_with_degenerate_range_is_not_stored():
+    from core import qf_selfaudit
+    from core.store import Store
+
+    market = _market()
+    now = 1_700_100_000_000
+    opened, closed = qf_horizons.window_bounds("4h", now)
+    market.spot.frames["15m"] = pd.DataFrame({
+        "timestamp": [opened], "open": [100.0], "high": [100.0],
+        "low": [100.0], "close": [100.0],
+    })
+    payload = {
+        "available": True, "origin": 100.0,
+        "projected_high": {"price": 100.04}, "projected_low": {"price": 100.0},
+    }
+    store = Store(":memory:")
+
+    row = qf_selfaudit.ensure_horizon_plan(
+        store, market, "4h", now, prebuilt_payload=payload)
+
+    assert row is None
+    assert store.qf_horizon_plan("4h", opened) is None
+    shifted_origin = {
+        **payload, "origin": 103.0,
+        "projected_high": {"price": 110.0}, "projected_low": {"price": 90.0},
+    }
+    assert qf_selfaudit.ensure_horizon_plan(
+        store, market, "4h", now, prebuilt_payload=shifted_origin) is None
+    assert store.qf_horizon_plan("4h", opened) is None
+    store.close()
+
+
+def test_cleanup_supersedes_broken_rows_and_resets_calibration_idempotently():
+    from core import qf_selfaudit
+    from core.store import Store
+
+    store = Store(":memory:")
+    opened, closed = 1_700_000_000_000, 1_700_014_400_000
+    payload = {
+        "origin": 100.0, "projected_high": {"price": 100.04},
+        "projected_low": {"price": 100.0},
+    }
+    plan_id = store.put_qf_horizon_plan(
+        "4h", opened, closed, opened, 0, payload)
+    legacy_id = store.put_qf_horizon_plan(
+        "4h", opened + 2 * HOUR, closed + 2 * HOUR, opened + 3 * HOUR, 0,
+        {"origin": 100.0, "projected_high": {"price": 110.0},
+         "projected_low": {"price": 90.0}})
+    store.put_qf_calibration_state("4h", {"Momentum": 1.4}, 1.1, 0.1, 1,
+                                   "corrupted", velocity_elasticity=1.1)
+
+    assert qf_selfaudit.cleanup_broken_audit_rows(store) == 2
+    row = next(item for item in store.qf_horizon_plans("4h", 10)
+               if item["id"] == plan_id)
+    legacy = next(item for item in store.qf_horizon_plans("4h", 10)
+                  if item["id"] == legacy_id)
+    state = store.qf_calibration_state("4h")
+    assert row["status"] == "SUPERSEDED"
+    assert legacy["status"] == "SUPERSEDED"
+    assert state["sigma_multiplier"] == 1.0
+    assert state["drift_bias_adjustment"] == 0.0
+    assert state["velocity_elasticity"] == 1.0
+    assert qf_selfaudit.cleanup_broken_audit_rows(store) == 0
+    store.close()
 
 
 def test_daily_weekly_closed_forecasts_grade_exact_destination_and_update_kappa():
@@ -2042,6 +2192,32 @@ def test_calibrated_sigma_multiplier_adapts_and_stays_bounded():
     store.close()
 
 
+def test_sigma_calibration_converges_to_neutral_for_matched_simulated_paths():
+    from core.qf_audit_team import rectify
+    from core.store import Store
+
+    store = Store(":memory:")
+    store.put_qf_calibration_state("4h", {}, 1.15, 0.0, 1, "seed")
+    for now_ms in range(2, 32):
+        prior_sigma = store.qf_calibration_state("4h")["sigma_multiplier"]
+        width = 100.0 * prior_sigma
+        payload = {
+            "origin": 100.0, "projected_high": {"price": 100.0 + width / 2},
+            "projected_low": {"price": 100.0 - width / 2},
+            "range_68": [100.0 - width / 2, 100.0 + width / 2],
+        }
+        rectify(
+            store, "4h", payload,
+            {"actual_high": 150.0, "actual_low": 50.0, "close": 100.0,
+             "actual_direction": "RANGE", "invalidation_held": True},
+            "CLOSED", now_ms,
+        )
+
+    assert store.qf_calibration_state("4h")["sigma_multiplier"] == pytest.approx(
+        1.0, abs=0.002)
+    store.close()
+
+
 def test_repeated_closed_window_misses_keep_rails_and_locked_plans(monkeypatch):
     from core import qf_selfaudit
     from core.qf_audit_team import (
@@ -2250,7 +2426,7 @@ def test_horizon_grade_persists_scorecard_metrics_and_sequence(monkeypatch):
     }
     assert expected.issubset(outcome)
     assert outcome["direction_hit"] is True
-    assert outcome["high_hit_0_5pct"] is True and outcome["low_hit_0_5pct"] is True
+    assert outcome["high_hit_0_5pct"] is False and outcome["low_hit_0_5pct"] is False
     assert outcome["high_error_usd"] == 1.0 and outcome["low_error_usd"] == -1.0
     assert outcome["close_error_usd"] == -1.0 and outcome["close_error_pct"] < 0
     assert outcome["sequence_hit"] is True
