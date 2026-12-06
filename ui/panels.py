@@ -2731,10 +2731,7 @@ def qf_drift_attribution_html(sim: dict) -> str:
     tone = "up" if regime == "BULLISH" else "down" if regime == "BEARISH" else "neutral"
     factors = attribution.get("factors") or {}
     rows = ""
-    for name in ("Momentum", "Value Area", "Taker Delta", "Open Interest", "Funding", "IV Skew"):
-        item = factors.get(name)
-        if not item:
-            continue
+    for name, item in factors.items():
         score = float(item.get("score", 0.0))
         weight = float(item.get("weight", 0.0))
         contribution = float(item.get("contribution", score * weight))

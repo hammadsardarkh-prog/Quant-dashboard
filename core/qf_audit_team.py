@@ -23,12 +23,26 @@ def clamp_calibration(value: float, lower: float, upper: float) -> float:
     return max(lower, min(upper, numeric))
 
 
+def _projected_band_width(payload: dict) -> float:
+    range_68 = payload.get("range_68")
+    if isinstance(range_68, (list, tuple)) and len(range_68) >= 2:
+        try:
+            width = float(range_68[1]) - float(range_68[0])
+        except (TypeError, ValueError):
+            width = 0.0
+        if math.isfinite(width) and width > 0.0:
+            return width
+    try:
+        return float((payload.get("projected_high") or {}).get("price") or 0.0) - float(
+            (payload.get("projected_low") or {}).get("price") or 0.0)
+    except (AttributeError, TypeError, ValueError):
+        return 0.0
+
+
 def _volatility_range_log_ratio(payload: dict, outcome: dict) -> float | None:
     actual_range = float(outcome.get("actual_high") or outcome.get("high") or 0.0) - float(
         outcome.get("actual_low") or outcome.get("low") or 0.0)
-    projected_range = float(
-        (payload.get("projected_high") or {}).get("price") or 0.0) - float(
-        (payload.get("projected_low") or {}).get("price") or 0.0)
+    projected_range = _projected_band_width(payload)
     if (not math.isfinite(actual_range) or not math.isfinite(projected_range)
             or actual_range <= 0.0 or projected_range <= 0.0):
         return None
@@ -119,7 +133,10 @@ def rectify(store, horizon: str, payload: dict, outcome: dict,
         (payload.get("projected_low") or {}).get("price") or 0.0)
     actual_range = float(outcome.get("actual_high") or outcome.get("high") or 0.0) - float(
         outcome.get("actual_low") or outcome.get("low") or 0.0)
-    sigma_target = actual_range / projected_range if projected_range > 0 and actual_range > 0 else old_sigma
+    sigma_band_width = _projected_band_width(payload)
+    sigma_target = (
+        actual_range * old_sigma / sigma_band_width
+        if sigma_band_width > 0 and actual_range > 0 else old_sigma)
     new_sigma = clamp_calibration(
         old_sigma + FACTOR_ALPHA * (sigma_target - old_sigma), SIGMA_MIN, SIGMA_MAX)
 
