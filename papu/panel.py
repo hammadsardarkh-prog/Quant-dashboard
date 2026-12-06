@@ -11,7 +11,7 @@ from papu.memory import PapuMemory
 from papu.quant_reader import read_quant_context
 from papu.self_trainer import (
     extract_video_id,
-    fetch_youtube_transcript,
+    fetch_youtube_study_transcript,
     study_user_material,
     transcribe_audio,
 )
@@ -47,7 +47,8 @@ def _submit_dropzone(memory, now_ms: int, youtube_url: str, audio_file) -> None:
     try:
         if youtube_url.strip():
             video_id = extract_video_id(youtube_url)
-            transcript = fetch_youtube_transcript(video_id)
+            transcript = fetch_youtube_study_transcript(
+                video_id, youtube_url.strip(), api_key=gemini_api_key())
             result = study_user_material(
                 memory, transcript, f"YouTube study {video_id}", youtube_url.strip(),
                 "youtube_url", now_ms,
