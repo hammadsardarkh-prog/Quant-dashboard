@@ -1095,6 +1095,82 @@ def test_closed_window_grading_uses_immutable_initial_projection_baseline():
     assert outcome["projected_low"] == 90.0
 
 
+def test_scenario_b_target_uses_dealer_call_wall_and_overview_fallback():
+    sim = {
+        "available": True,
+        "horizon": "4h",
+        "origin": 43060.0,
+        "directional_regime": "bearish",
+        "invalidation": {"above": 46232.0},
+        "dealer_call_wall": 47000.0,
+        "dealer_put_wall": 45000.0,
+        "primary_liq_magnet": None,
+        "sigma_per_bar": [0.01],
+        "scenario_b_plan": {
+            "direction": "BULLISH",
+            "trigger": {"levels": {"above": 46232.0}},
+            "expected_close": 46500.0,
+            "invalidation_b": {"below": 43060.0},
+        },
+        "plan_status": "SCENARIO B ACTIVE",
+    }
+
+    assert panels._scenario_b_target(sim) == 47000.0
+    overview = panels.qf_horizon_overview_html(sim)
+    assert "Scenario B Target: $47,000" in overview
+    assert "Primary liquidity magnet (dealer wall fallback): $45,000" in overview
+
+
+def test_closed_window_grading_records_quantified_scenario_b_hit():
+    from core.qf_selfaudit import grade_horizon_forecast
+
+    opened, closed = qf_horizons.window_bounds("4h", 1_700_100_000_000)
+    payload = {
+        "horizon": "4h",
+        "origin": 43060.0,
+        "window_open_ms": opened,
+        "window_close_ms": closed,
+        "initial_audit_baseline": {
+            "origin": 43060.0,
+            "window_open_ms": opened,
+            "window_close_ms": closed,
+            "projected_high": {"price": 48000.0},
+            "projected_low": {"price": 40000.0},
+            "projected_close": {"price": 43060.0},
+        },
+        "projected_high": {"price": 48000.0},
+        "projected_low": {"price": 40000.0},
+        "projected_close": {"price": 43060.0},
+        "exact_target_price": 43060.0,
+        "directional_regime": "bearish",
+        "invalidation": {"above": 46232.0},
+        "invalidation_a": {"above": 46232.0},
+        "invalidation_b": {"below": 40000.0},
+        "dealer_call_wall": 47000.0,
+        "dealer_put_wall": 41000.0,
+        "sigma_per_bar": [0.01],
+        "scenario_b_plan": {"direction": "BULLISH", "target": {"price": 48000.0}},
+        "range_68": [42000.0, 47000.0],
+        "volatility_tier": "Moderate",
+    }
+    frame = pd.DataFrame({
+        "timestamp": [opened + index * HOUR for index in range(4)],
+        "open": [43060.0, 46000.0, 46500.0, 46400.0],
+        "high": [46233.0, 46703.51, 46500.0, 46450.0],
+        "low": [42900.0, 45000.0, 45500.0, 45200.0],
+        "close": [46000.0, 46500.0, 46400.0, 46300.0],
+    })
+
+    outcome = grade_horizon_forecast(
+        {"horizon": "4h", "window_open_ms": opened,
+         "window_close_ms": closed, "created_ms": opened, "payload": payload},
+        {"1h": frame})
+
+    assert outcome["invalidation_a_breached"] is True
+    assert outcome["scenario_b_target"] == 47000.0
+    assert outcome["scenario_b_hit"] is True
+
+
 def test_step_volatility_tier_score_tracks_step_to_baseline_sigma_ratio():
     candles = [
         {"open": 100.0, "high": 101.0, "low": 99.0, "close": 100.5,

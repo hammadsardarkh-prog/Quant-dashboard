@@ -174,6 +174,48 @@ def _audit_origin(payload: dict) -> float | None:
     return origin if math.isfinite(origin) and origin > 0 else None
 
 
+def _scenario_b_reversal_target(payload: dict) -> float | None:
+    origin = _audit_origin(payload)
+    if origin is None:
+        return None
+    try:
+        sigma_dollars = abs(origin) * math.sqrt(sum(
+            float(value) ** 2 for value in (payload.get("sigma_per_bar") or [])))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(sigma_dollars):
+        return None
+    invalidation = payload.get("invalidation_a") or payload.get("invalidation") or {}
+    regime = str(payload.get("directional_regime") or payload.get("regime") or "").lower()
+    if regime == "bearish" and invalidation.get("above") is not None:
+        try:
+            level = float(invalidation["above"])
+        except (TypeError, ValueError, OverflowError):
+            return None
+        wall = payload.get("dealer_call_wall")
+        try:
+            wall = float(wall)
+        except (TypeError, ValueError, OverflowError):
+            wall = None
+        if wall is not None and math.isfinite(wall) and wall > level:
+            return wall
+        return round(origin + 2.0 * sigma_dollars, 2)
+    if regime == "bullish" and invalidation.get("below") is not None:
+        try:
+            level = float(invalidation["below"])
+        except (TypeError, ValueError, OverflowError):
+            return None
+        wall = payload.get("dealer_put_wall")
+        try:
+            wall = float(wall)
+        except (TypeError, ValueError, OverflowError):
+            wall = None
+        if wall is not None and math.isfinite(wall) and wall < level:
+            return wall
+        return round(origin - 2.0 * sigma_dollars, 2)
+    return None
+
+
 def _window_open_candle_price(frame, window_open_ms: int) -> float | None:
     if frame is None or frame.empty or "timestamp" not in frame:
         return None
@@ -504,6 +546,22 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         actual["timestamp"].astype("int64") >= activation_after_ms]
     invalidation_b_breached = invalidation_hit(invalidation_b, after_activation)
     double_invalidated = invalidation_a_breached and invalidation_b_breached
+    quantified_scenario_b_target = (
+        _scenario_b_reversal_target(payload) if invalidation_a_breached else None)
+    scenario_b_hit = False
+    if quantified_scenario_b_target is not None and quantified_scenario_b_target > 0 \
+            and not after_activation.empty:
+        regime = str(payload.get("directional_regime") or payload.get("regime") or "").lower()
+        if regime == "bearish":
+            realized_reversal = float(after_activation["high"].astype(float).max())
+        elif regime == "bullish":
+            realized_reversal = float(after_activation["low"].astype(float).min())
+        else:
+            realized_reversal = None
+        if realized_reversal is not None:
+            scenario_b_hit = (
+                abs(realized_reversal - quantified_scenario_b_target)
+                / quantified_scenario_b_target <= 0.0075)
     scenario_b_recovery = (
         invalidation_a_breached
         and target_touch_ms(scenario_b_target, activation_after_ms) is not None)
@@ -609,6 +667,8 @@ def grade_horizon_forecast(row: dict, frames: dict) -> dict | None:
         "target_hit_ms": target_hit_ms,
         "scenario_a_hit": bool(scenario_a_hit),
         "scenario_b_recovery": bool(scenario_b_recovery),
+        "scenario_b_target": quantified_scenario_b_target,
+        "scenario_b_hit": bool(scenario_b_hit),
         "invalidation_a_breached": bool(invalidation_a_breached),
         "invalidation_b_breached": bool(invalidation_b_breached),
         "double_invalidated": bool(double_invalidated),
