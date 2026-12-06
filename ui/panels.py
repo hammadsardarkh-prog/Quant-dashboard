@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import html
 import json
+import math
 
 import streamlit as st
 
@@ -2905,6 +2906,47 @@ def qf_auto_recovery_notice_html() -> str:
     )
 
 
+def _scenario_b_target(sim: dict) -> float | None:
+    """Return a deterministic reversal target from the stored horizon outputs."""
+    try:
+        origin = float(sim.get("origin") or 0.0)
+        sigma_dollars = abs(origin) * math.sqrt(sum(
+            float(value) ** 2 for value in (sim.get("sigma_per_bar") or [])))
+    except (TypeError, ValueError, OverflowError):
+        return None
+    if not math.isfinite(origin) or not math.isfinite(sigma_dollars):
+        return None
+    invalidation = sim.get("invalidation") or {}
+    regime = str(sim.get("directional_regime") or "").lower()
+    if regime == "bearish" and invalidation.get("above") is not None:
+        try:
+            level = float(invalidation["above"])
+        except (TypeError, ValueError, OverflowError):
+            return None
+        wall = sim.get("dealer_call_wall")
+        try:
+            wall = float(wall)
+        except (TypeError, ValueError, OverflowError):
+            wall = None
+        if wall is not None and math.isfinite(wall) and wall > level:
+            return wall
+        return round(origin + 2.0 * sigma_dollars, 2)
+    if regime == "bullish" and invalidation.get("below") is not None:
+        try:
+            level = float(invalidation["below"])
+        except (TypeError, ValueError, OverflowError):
+            return None
+        wall = sim.get("dealer_put_wall")
+        try:
+            wall = float(wall)
+        except (TypeError, ValueError, OverflowError):
+            wall = None
+        if wall is not None and math.isfinite(wall) and wall < level:
+            return wall
+        return round(origin - 2.0 * sigma_dollars, 2)
+    return None
+
+
 def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     """Master overview for a dedicated 4h/1d/1w/1M quantitative forecast page."""
     if not sim or not sim.get("available"):
@@ -2923,6 +2965,12 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
                        f"TRENDING {regime}" if regime in ("BULLISH", "BEARISH") else "CHOPPY RANGE")
     tone = "up" if "BULLISH" in structure_label else "down" if "BEARISH" in structure_label else "neutral"
     inv_text = " / ".join(f"{side} {money(value)}" for side, value in inv.items()) or "—"
+    liquidity_magnet = sim.get("primary_liq_magnet")
+    magnet_fallback = liquidity_magnet is None
+    if magnet_fallback:
+        wall_key = "dealer_put_wall" if regime == "BEARISH" else (
+            "dealer_call_wall" if regime == "BULLISH" else None)
+        liquidity_magnet = sim.get(wall_key) if wall_key else None
     correlation = str(sim.get("cross_horizon_correlation") or sim.get("higher_tf_alignment")
                       or "Higher-horizon context unavailable")
     directive = sim.get("three_line_directive") or []
@@ -2974,7 +3022,9 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
             + _kv("Projected low", f"{money(lo.get('price'))} "
                   f"<span class='muted'>{html.escape(at_label(lo.get('t_ms'), include_date) if lo.get('t_ms') else '—')}</span>")
             + _kv("Whole-horizon invalidation", inv_text, "down")
-            + "</div>")
+            + "</div>"
+            + f"<p class='muted'>Primary liquidity magnet{(' (dealer wall fallback)' if magnet_fallback and liquidity_magnet is not None else '')}: "
+            f"{money(liquidity_magnet)}</p>")
     body += ("<div class='ti-grid3'>"
              + _kv("Velocity tail Eᵥ", math_value("velocity_expansion_factor"))
              + _kv("HTF clamp w", math_value("htf_clamp_weight"))
@@ -2999,6 +3049,8 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     scenario_a = sim.get("scenario_a") or {}
     scenario_b = sim.get("scenario_b_plan") or {}
     scenario_state = str(sim.get("plan_status") or "SCENARIO A ACTIVE")
+    scenario_b_active = "SCENARIO B ACTIVE" in scenario_state.upper()
+    scenario_b_target = _scenario_b_target(sim)
 
     def levels_text(levels: dict) -> str:
         return " / ".join(
@@ -3031,15 +3083,14 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
                 f"Expected close {money(scenario_a.get('expected_close'))}</p>"
                 f"<p>Invalidation A: {html.escape(levels_text(scenario_a.get('invalidation_a') or {}))}</p>"
                 "</div>")
-    if scenario_b:
+    if scenario_b or scenario_b_active:
         trigger = (scenario_b.get("trigger") or {}).get("levels") or {}
-        b_target = scenario_b.get("target") or {}
         body += (
             "<div class='ti-wire-line'><strong>Scenario B · Locked contingency</strong>"
             f"<p>Trigger only if Invalidation A breaks "
             f"({html.escape(levels_text(trigger))}) · "
-            f"{html.escape(str(scenario_b.get('direction') or '—'))} target "
-            f"{money(b_target.get('price'))} · Expected close "
+            f"{html.escape(str(scenario_b.get('direction') or '—'))} reversal · "
+            f"<strong>Scenario B Target: {money(scenario_b_target)}</strong> · Expected close "
             f"{money(scenario_b.get('expected_close'))}</p>"
             f"<p>Invalidation B: "
             f"{html.escape(levels_text(scenario_b.get('invalidation_b') or {}))}</p>"
