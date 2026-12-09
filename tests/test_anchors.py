@@ -77,6 +77,42 @@ def test_anchor_step_initial_then_hold_then_reanchor():
     assert len(s.calls()) == (1 if same_dir else 2), "a re-anchor that keeps the direction is not a new call"
 
 
+def test_ledger_instantiates_context_from_legacy_anchor_payload(monkeypatch):
+    from core import pipeline
+
+    market = fixture_market()
+    analysis = analyze_category(CATEGORIES["live"], market.spot.frames, market.futures)
+    store = Store(":memory:")
+    store.set_anchor("live", {
+        "direction": analysis.direction.direction,
+        "confidence": float(analysis.direction.confidence),
+        "anchor": analysis.direction.anchor,
+    }, 1_000)
+    from core import accuracy, live_accuracy
+    from core.agents import trap_desk
+    from core.agents.recon_profiles import PROFILES
+
+    monkeypatch.setattr(accuracy, "score_due_calls", lambda *args, **kwargs: None)
+    monkeypatch.setattr(accuracy, "score_reports", lambda *args, **kwargs: None)
+    monkeypatch.setattr(accuracy, "score_plans", lambda *args, **kwargs: None)
+    monkeypatch.setattr(trap_desk, "settle", lambda *args, **kwargs: [])
+    monkeypatch.setattr(live_accuracy, "score_due", lambda *args, **kwargs: None)
+    from core import qf_selfaudit
+    monkeypatch.setattr(qf_selfaudit, "persist_and_grade", lambda *args, **kwargs: {})
+
+    class NoopReconMemory:
+        def audit_and_calibrate(self, *args, **kwargs):
+            return None
+
+    monkeypatch.setattr(
+        "core.agents.live_recon.ReconMemoryStore", NoopReconMemory)
+    result = pipeline.ledger(store, market, {"live": analysis}, 2_000)
+
+    assert "live" in result.verdicts
+    assert not any(problem.startswith("ledger:") for problem in result.problems)
+    store.close()
+
+
 def test_a_held_pass_writes_no_signal_row_only_a_change_a_refire_or_an_hour_does():
     """Turso meters every replica page pulled back (3 GB a month free): four desks writing a signals row every
     minute were most of that budget (9 Nov)."""

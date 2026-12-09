@@ -25,16 +25,16 @@ class AnchorContext:
     direction: str
     confidence: float
     anchor: float | None
-    invalidation: float | None
-    price: float
-    ts_ms: int
-    funding_sign: int | None
-    oi_change_24h_pct: float | None
-    long_short_ratio: float | None
-    squeeze_score: int | None
-    classification: str | None
-    macro_within_24h: bool
-    sigma_pct: float | None
+    invalidation: float | None = None
+    price: float = 0.0
+    ts_ms: int = 0
+    funding_sign: int | None = None
+    oi_change_24h_pct: float | None = None
+    long_short_ratio: float | None = None
+    squeeze_score: int | None = None
+    classification: str | None = None
+    macro_within_24h: bool = False
+    sigma_pct: float | None = None
     drivers: list[str] = field(default_factory=list)
     flips_if: str = ""
 
