@@ -195,6 +195,32 @@ def _lower_row(cur, values) -> dict:
 
 log = logging.getLogger(__name__)
 
+_LOCAL_ENV_PATH = pathlib.Path("/workspaces/Quant-dashboard/.env")
+
+
+def _load_local_env(path: str | os.PathLike = _LOCAL_ENV_PATH) -> None:
+    """Load missing environment variables from the workspace .env without overriding process state."""
+    env_path = pathlib.Path(path)
+    if not env_path.is_file():
+        return
+    try:
+        lines = env_path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#"):
+            continue
+        key, sep, value = line.partition("=")
+        key = key.strip()
+        if not sep or not key:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        if key not in os.environ:
+            os.environ[key] = value
+
 try:                                # Turso's client; absent on a machine that only ever uses a local file
     import libsql
 except ImportError:                 # pragma: no cover - depends on the environment
@@ -343,6 +369,7 @@ class Store:
         nothing."""
         self.readonly = bool(readonly)
         self.direct = False
+        _load_local_env()
         if path == ":memory:":
             self.path = ":memory:"
         else:

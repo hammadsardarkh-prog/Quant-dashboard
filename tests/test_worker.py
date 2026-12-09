@@ -23,6 +23,25 @@ class FakeDispatcher:
         return list(events), []
 
 
+def test_local_env_loads_missing_keys_without_overwriting(monkeypatch, tmp_path):
+    env_path = tmp_path / ".env"
+    env_path.write_text(
+        'TURSO_DATABASE_URL="libsql://local.example"\n'
+        'TURSO_AUTH_TOKEN="loaded-token"\n'
+        'GEMINI_API_KEY="from-env-file"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.delenv("TURSO_DATABASE_URL", raising=False)
+    monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
+    monkeypatch.setenv("GEMINI_API_KEY", "process-value")
+
+    store_mod._load_local_env(env_path)
+
+    assert os.environ["TURSO_DATABASE_URL"] == "libsql://local.example"
+    assert os.environ["TURSO_AUTH_TOKEN"] == "loaded-token"
+    assert os.environ["GEMINI_API_KEY"] == "process-value"
+
+
 def test_the_book_report_is_rewritten_every_five_minutes_not_every_pass(monkeypatch):
     """The scoop/sweep report was replaced on every pass: one more page or two of Turso sync a minute (9 Nov)."""
     from core import book_metrics
@@ -153,6 +172,7 @@ def test_turso_secrets_are_found_even_inside_a_section():
 
 
 def test_the_store_says_why_it_is_not_on_turso(tmp_path, monkeypatch):
+    monkeypatch.setattr(store_mod, "_load_local_env", lambda *args, **kwargs: None)
     monkeypatch.delenv("TURSO_DATABASE_URL", raising=False)
     monkeypatch.delenv("TURSO_AUTH_TOKEN", raising=False)
     assert Store(tmp_path / "a.sqlite").turso_note == "not set: TURSO_DATABASE_URL, TURSO_AUTH_TOKEN"
