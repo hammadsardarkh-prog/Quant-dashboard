@@ -258,6 +258,16 @@ def test_monday_weekly_velocity_blocks_allocate_and_feed_active_daily_block():
     store.close()
 
 
+def test_weekly_velocity_blocks_and_step_breakdown_share_locked_daily_closes():
+    weekly = qf_horizons.build_horizon("1w", _market(), 1_700_100_000_000)
+
+    blocks = weekly["daily_velocity_blocks"]
+    steps = weekly["step_breakdown"]
+    assert len(blocks) == len(steps) == 7
+    assert all(blocks[index]["exact_level"] == steps[index]["close"]
+               for index in range(7))
+
+
 def test_daily_and_weekly_commit_one_exact_destination_without_target_split():
     m = _market()
     now = 1_700_100_000_000

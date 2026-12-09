@@ -817,7 +817,6 @@ def _weekly_velocity_blocks(sim: dict, now_ms: int) -> list[dict]:
     weights = [variance / total_variance for variance in variances]
     origin = float(sim.get("origin") or 0.0)
     prior_close = origin
-    cumulative_weight = 0.0
     weekly_close = float((sim.get("projected_close") or {}).get("price") or origin)
     monthly_structure = float(sim.get("monthly_structure_drift") or 0.0)
     structure_signal = math.tanh(2.0 * (
@@ -834,9 +833,9 @@ def _weekly_velocity_blocks(sim: dict, now_ms: int) -> list[dict]:
     day_open, _ = window_bounds("1d", now_ms)
     active_index = max(0, min(6, (day_open - week_open) // DAY_MS))
     day_names = ("Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday")
-    for index, (day_name, weight, variance) in enumerate(zip(day_names, weights, variances)):
-        cumulative_weight += weight
-        target = origin + (exact_level - origin) * cumulative_weight
+    for index, (day_name, candle, weight, variance) in enumerate(
+            zip(day_names, candles, weights, variances)):
+        target = float(candle["close"])
         sigma = origin * math.sqrt(variance)
         blocks.append({
             "day": day_name,
@@ -844,7 +843,7 @@ def _weekly_velocity_blocks(sim: dict, now_ms: int) -> list[dict]:
             "window_open_ms": week_open + index * DAY_MS,
             "window_close_ms": week_open + (index + 1) * DAY_MS,
             "variance_weight": weight,
-            "exact_level": round(exact_level if index == 6 else target, 2),
+            "exact_level": candle["close"],
             "block_range": [round(max(0.0, min(prior_close, target) - sigma), 2),
                             round(max(prior_close, target) + sigma, 2)],
             "status": ("COMPLETE" if index < active_index else
