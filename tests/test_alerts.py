@@ -200,6 +200,12 @@ def test_no_channel_configured_says_so_and_sends_nothing():
     assert any("will go out once a channel exists" in p for p in problems)
 
 
+def test_dispatcher_uses_papu_discord_webhook_as_shared_alert_fallback():
+    d = Dispatcher({"PAPU_DISCORD_WEBHOOK_URL": "https://papu.test/webhook"})
+    assert d.discord_webhook == "https://papu.test/webhook"
+    assert d.channels[1].configured
+
+
 def test_the_unconfigured_channels_are_named_with_what_they_need():
     by = {c.name: c for c in Dispatcher({}).channels}
     assert set(by) == {"Telegram", "Discord", "Email", "SMS"}

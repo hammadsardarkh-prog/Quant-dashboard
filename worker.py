@@ -36,7 +36,10 @@ from core.store import Store
 
 PASS_EVERY_S = 60
 BOOK_REPORT_GAP_MS = 5 * 60_000        # the scoop/sweep report is rewritten every five minutes, not every pass (Turso sync budget, 9 Nov)
-SECRET_KEYS = ("DISCORD_WEBHOOK_URL", "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID")
+SECRET_KEYS = (
+    "DISCORD_WEBHOOK_URL", "PAPU_DISCORD_WEBHOOK_URL",
+    "TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID",
+)
 log = logging.getLogger("worker")
 _stop = False
 

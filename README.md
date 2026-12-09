@@ -177,16 +177,21 @@ have put two charting stacks and two visual languages on one page, and this engi
 
 ## Closed-horizon logbook
 
-The `4h`, `1d`, `1w` and `1M` forecasts are graded once their window closes, using 1h, 4h and daily
-candles respectively. The audit checks direction, the projected high and low (0.5% tolerance), close
-and exact-target error (0.5%), target sequence, invalidation and realized volatility tier. Each stored
-result keeps the window identity, original exact target and projections, realized high/low/close, verdict
-(`MET`, `MISSED` or `INVALIDATED`) and root cause alongside the detailed scorecard.
+The `1h`, `4h`, `1d`, `1w` and `1M` forecasts are graded once their window closes, using 15m, 1h, 4h
+and daily candles respectively. Scenario changes require a confirmed candle close; wick touches are
+recorded as warnings without changing the active scenario. The audit checks direction, the projected
+high and low (0.5% tolerance), close and exact-target error (0.5%), target sequence, invalidation and
+realized volatility tier. Each stored result keeps the window identity, original exact target and
+projections, realized high/low/close, verdict (`MET`, `MISSED` or `INVALIDATED`) and root cause
+alongside the detailed scorecard.
 
 Closed-window learning is per horizon and only affects later projections: sigma is bounded to 0.85–1.15,
 drift bias to −0.15–+0.15 and velocity elasticity to 0.85–1.15 (neutral default 1.0). Legacy stored
 values are clamped when read or updated. Grading updates status and outcome separately; it does not
 rewrite the locked forecast payload. Any replacement anchor is recorded as a separate version.
+The daily decision card is saved and graded against the completed hourly candles; its bounded confluence
+weights are informed by prior graded calls. Counter-trend Scenario B levels are displayed with a cap
+from locked weekly/monthly structure or a dealer wall and do not alter the higher-timeframe plan.
 
 ## SMC and liquidity protocols
 
@@ -505,7 +510,8 @@ tab shows hit rates with sample sizes; under 10 samples is labelled indicative.
 
 ## Storage
 
-SQLite at `TI_DATA_DIR` (default `./data`, gitignored): anchored verdicts and their audit log, direction
+SQLite at `TI_DATA_DIR` (default `./data`, gitignored): anchored verdicts and their audit log, daily
+decision calls and grades, direction
 calls and report scores, per-category war-room anchors (`recon_anchors`), side notes
 (`recon_side_notes`), scored windows (`recon_scores`), anchored traps (`traps`), pinned positions
 (`trades`) and what happened to them (`trade_events`), squeeze signals and futures samples. `STORE_VERSION` in `app.py` is passed to the cached `_store()` call, not defaulted:

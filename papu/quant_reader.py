@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 from datetime import datetime, timezone
 
-HORIZONS = ("1M", "1w", "1d", "4h")
+HORIZONS = ("1M", "1w", "1d", "4h", "1h")
 PKT_OFFSET_MS = 5 * 60 * 60 * 1000
 HOUR_MS = 3_600_000
 

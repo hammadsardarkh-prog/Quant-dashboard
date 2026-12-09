@@ -20,7 +20,7 @@ from core.quant_forecast import DAY_MS, day_start
 READS = frozenset({"qf_plans", "qf_week", "market_alerts_keyed", "market_alerts_recent", "book_report", "get_anchor",
                    "anchor_log", "calls", "reports", "report_body", "traps", "trades", "trade_events", "live_anchors",
                    "get_live_anchor", "side_notes", "recon_scores", "qf_horizon_plans"})
-HORIZONS = ("4h", "1d", "1w", "1M")                     # the 4-horizon Quant Forecast (Hammad, 30 Nov)
+HORIZONS = ("1h", "4h", "1d", "1w", "1M")
 HORIZON_BRIEF = ("origin", "range_68", "range_95", "invalidation", "volatility_tier", "squeeze_state", "market_structure",
                  "directional_regime", "net_drift", "higher_tf_alignment", "cross_horizon_correlation", "three_line_directive",
                  "trade_zones", "path_sequence", "structural_zones", "liquidation_zones")
@@ -419,7 +419,7 @@ def _horizon_row(r: dict, brief: bool) -> dict:
 
 
 def horizon_plans(store, horizon: str | None = None, limit: int = 20, now_ms: int | None = None) -> dict:
-    """The 4-horizon Quant Forecast's anchored plans (4h, 1d, 1w, 1M), newest window first, in brief: the
+    """The Quant Forecast's anchored plans (1h, 4h, 1d, 1w, 1M), newest window first, in brief: the
     window, status, origin, projected high / low / close with their clocks, the 68% and 95% ranges, the
     invalidation, volatility tier, market structure, the three-line directive and the trade zones; the
     outcome once the window is scored. `record` counts the scored plans per horizon."""
