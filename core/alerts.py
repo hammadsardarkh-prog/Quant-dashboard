@@ -119,7 +119,8 @@ class Dispatcher:
         s = secrets or {}
         self.telegram_token = str(s.get("TELEGRAM_BOT_TOKEN") or "")
         self.telegram_chat = str(s.get("TELEGRAM_CHAT_ID") or "")
-        self.discord_webhook = str(s.get("DISCORD_WEBHOOK_URL") or "")
+        self.discord_webhook = str(
+            s.get("DISCORD_WEBHOOK_URL") or s.get("PAPU_DISCORD_WEBHOOK_URL") or "")
         self._client = client
 
     @property
@@ -127,7 +128,8 @@ class Dispatcher:
         return (
             Channel("Telegram", bool(self.telegram_token and self.telegram_chat),
                     "needs TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID"),
-            Channel("Discord", bool(self.discord_webhook), "needs DISCORD_WEBHOOK_URL"),
+            Channel("Discord", bool(self.discord_webhook),
+                    "needs DISCORD_WEBHOOK_URL or PAPU_DISCORD_WEBHOOK_URL"),
             Channel("Email", False, "needs an SMTP account and a verified sender"),
             Channel("SMS", False, "needs a paid gateway account"),
         )

@@ -1505,27 +1505,34 @@ if screen == "qf":
                 st.session_state["qf_recalibration_notice"] = (
                     f"Recalibrated {_qf_reset_names} at their existing 05:00 PKT anchors."
                     if _qf_reset_names else
-                    "The active Monday and daily anchors have already been recalibrated once.")
+                    "No anchor was recalibrated: both Scenario A and Scenario B must be invalidated "
+                    "within the same active window before an existing anchor can be replaced.")
                 st.session_state.get("qf_horizon_bundle_cache", {}).clear()
                 st.rerun()
 
     _qf_horizon_label = st.segmented_control(
         "Quant Forecast horizon",
-        ["4-Hour", "1-Day (24h)", "1-Week", "1-Month"],
+        ["1-Hour", "4-Hour", "1-Day (24h)", "1-Week", "1-Month"],
         default="1-Day (24h)",
         key="qf_horizon",
         label_visibility="collapsed",
     ) or "1-Day (24h)"
-    _qf_horizon = {"4-Hour": "4h", "1-Day (24h)": "1d", "1-Week": "1w", "1-Month": "1M"}[_qf_horizon_label]
+    _qf_horizon = {
+        "1-Hour": "1h", "4-Hour": "4h", "1-Day (24h)": "1d",
+        "1-Week": "1w", "1-Month": "1M",
+    }[_qf_horizon_label]
 
     _qf_existing_horizons = {}
     _qf_horizon_rows = {}
-    for _existing_horizon in ("1M", "1w", "1d", "4h"):
+    for _existing_horizon in ("1M", "1w", "1d", "4h", "1h"):
         _existing_open = qf_horizons.candle_open_ms(_existing_horizon, now_ms)
         _existing_row = store.qf_horizon_plan(_existing_horizon, _existing_open)
         if _existing_row is not None:
             _qf_horizon_rows[_existing_horizon] = _existing_row
-            _qf_existing_horizons[_existing_horizon] = _existing_row.get("payload") or {}
+            _qf_existing_horizons[_existing_horizon] = {
+                **(_existing_row.get("payload") or {}),
+                "plan_status": _existing_row.get("status") or "SCENARIO A ACTIVE",
+            }
     _qf_bundle_key = (
         round(float(m.spot.last or 0.0)),
         int(now_ms // 60_000),
@@ -1533,7 +1540,7 @@ if screen == "qf":
         tuple((horizon, row.get("version"), row.get("status"))
               for horizon, row in sorted(_qf_horizon_rows.items())),
         tuple(qf_horizons.candle_open_ms(horizon, now_ms)
-              for horizon in ("4h", "1d", "1w", "1M")),
+              for horizon in ("1h", "4h", "1d", "1w", "1M")),
     )
     _qf_bundle_cache = st.session_state.setdefault("qf_horizon_bundle_cache", {})
     _qf_bundle = _qf_bundle_cache.get(_qf_bundle_key)
@@ -1544,6 +1551,12 @@ if screen == "qf":
         _qf_bundle_cache[_qf_bundle_key] = _qf_bundle
         if len(_qf_bundle_cache) > 8:
             _qf_bundle_cache.pop(next(iter(_qf_bundle_cache)))
+
+    _qf_daily_open, _ = qf_horizons.window_bounds("1d", now_ms)
+    _qf_daily_decision = store.qf_daily_decision(_qf_daily_open)
+    if _qf_daily_decision is not None:
+        panels.render(panels.qf_daily_decision_html(
+            _qf_daily_decision.get("payload") or {}))
 
     if _qf_horizon != "1d":
         _qf_sim = _qf_bundle.get(
@@ -1556,12 +1569,17 @@ if screen == "qf":
             if (_qf_stored_payload.get("auto_recovery")
                     or "DOUBLE INVALIDATION" in str(_qf_sim["plan_status"]).upper()):
                 panels.render(panels.qf_auto_recovery_notice_html())
+        qf_horizons.apply_active_scenario(
+            _qf_sim, str(_qf_sim.get("plan_status") or "SCENARIO A ACTIVE"),
+            _qf_bundle)
         if "DOUBLE INVALIDATION" in str(_qf_sim.get("plan_status") or "").upper():
             st.error("DRAWING BOARD / STAND-DOWN · Both locked scenarios failed. "
                      "No new directional call until the next scheduled PKT anchor.")
         _qf_main, _qf_side = st.columns([1.65, 1.35], gap="large")
         with _qf_main:
-            _qf_frame_tf = {"4h": "1h", "1w": "1d", "1M": "1w"}[_qf_horizon]
+            _qf_frame_tf = {
+                "1h": "15m", "4h": "1h", "1w": "1d", "1M": "1w",
+            }[_qf_horizon]
             _qf_frame = m.spot.frames.get(_qf_frame_tf)
             with st.container(key=f"ti_chart_qf_{_qf_horizon}"):
                 if _qf_frame is not None:
@@ -1606,6 +1624,9 @@ if screen == "qf":
             if (_qf_stored_payload.get("auto_recovery")
                     or "DOUBLE INVALIDATION" in str(_qf_1d_sim["plan_status"]).upper()):
                 panels.render(panels.qf_auto_recovery_notice_html())
+        qf_horizons.apply_active_scenario(
+            _qf_1d_sim, str(_qf_1d_sim.get("plan_status") or "SCENARIO A ACTIVE"),
+            _qf_bundle)
         if "DOUBLE INVALIDATION" in str(_qf_1d_sim.get("plan_status") or "").upper():
             st.error("DRAWING BOARD / STAND-DOWN · Both locked scenarios failed. "
                      "No new directional call until the next scheduled PKT anchor.")

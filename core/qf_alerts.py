@@ -578,7 +578,7 @@ def _legacy_scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | N
                 + path_and_zones(sim))
 
     events: list[Event] = []
-    for horizon in ("4h", "1d", "1w", "1M"):
+    for horizon in ("1h", "4h", "1d", "1w", "1M"):
         sim = qf_horizons.build_horizon(horizon, m, now_ms,
                                         daily_plan=daily_plan if horizon == "1d" else None)
         if not sim.get("available"):
@@ -670,6 +670,10 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
         return f"${float(value):,.0f}" if value is not None else "—"
 
     def direction(payload: dict) -> str:
+        if str(payload.get("plan_status") or "").upper().startswith("SCENARIO B"):
+            active = payload.get("active_scenario_view") or {}
+            value = str(active.get("direction") or "neutral").lower()
+            return f"Trending {value}" if value in ("bullish", "bearish") else "Choppy / range-bound"
         structure = str(payload.get("market_structure") or "")
         if structure.startswith("CHOPPY"):
             return "Choppy / range-bound"
@@ -681,12 +685,28 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
         return f"{horizon} committed outlook · PKT\n" + "\n".join(directive)
 
     events: list[Event] = []
-    for horizon in ("4h", "1d", "1w", "1M"):
+    for horizon in ("1h", "4h", "1d", "1w", "1M"):
         row, invalidated = qf_selfaudit.monitor_horizon_plan(
             store, m, horizon, now_ms, daily_plan if horizon == "1d" else None)
         if row is None:
             continue
-        sim = row.get("payload") or {}
+        sim = qf_horizons.json_safe_copy(row.get("payload") or {})
+        parent_order = {
+            "1h": ("1w", "1M"), "4h": ("1w", "1M"),
+            "1d": ("1w", "1M"), "1w": ("1M",), "1M": (),
+        }
+        higher_context = {}
+        for parent in parent_order[horizon]:
+            parent_open, _ = qf_horizons.window_bounds(parent, now_ms)
+            parent_row = (store.qf_horizon_plan(parent, parent_open)
+                          if store is not None else None)
+            if parent_row is not None:
+                higher_context[parent] = {
+                    **(parent_row.get("payload") or {}),
+                    "plan_status": parent_row.get("status") or "SCENARIO A ACTIVE",
+                }
+        qf_horizons.apply_active_scenario(
+            sim, str(row.get("status") or "SCENARIO A ACTIVE"), higher_context)
         open_ms = int(row["window_open_ms"])
         close_ms = int(row["window_close_ms"])
         tier = sim.get("volatility_tier") or "Moderate"
@@ -696,7 +716,9 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
                         f"{direction(sim)} · Updated plan: {outlook(horizon, sim)}")
             events.append(Event(f"qf_horizon_{horizon}_invalidated", key, headline, m.spot.last))
 
-        if horizon == "4h" and in_window(open_ms):
+        if horizon == "1h":
+            pass
+        elif horizon == "4h" and in_window(open_ms):
             events.append(Event("qf_horizon_4h", f"qf-horizon:4h:{open_ms}:open",
                                 outlook("4h", sim), sim.get("origin")))
         elif horizon == "1d" and in_window(open_ms):
@@ -712,7 +734,9 @@ def scheduled_horizon_events(store, m, now_ms: int, daily_plan: dict | None = No
         review_row = row
         review_open = open_ms
         close_alert_at = close_ms - 5 * 60_000
-        if horizon == "4h":
+        if horizon == "1h":
+            close_alert_at = -1
+        elif horizon == "4h":
             close_alert_at = open_ms
             if store is not None:
                 previous = store.qf_horizon_plan("4h", open_ms - 4 * HOUR_MS)
@@ -744,11 +768,14 @@ def _velocity_context(store, m, now_ms: int, plan: dict) -> dict | None:
     from core import qf_horizons
 
     existing = {}
-    for horizon in ("1M", "1w", "1d", "4h"):
+    for horizon in ("1M", "1w", "1d", "4h", "1h"):
         window_open, _ = qf_horizons.window_bounds(horizon, now_ms)
         row = store.qf_horizon_plan(horizon, window_open)
         if row is not None:
-            existing[horizon] = row.get("payload") or {}
+            existing[horizon] = {
+                **(row.get("payload") or {}),
+                "plan_status": row.get("status") or "SCENARIO A ACTIVE",
+            }
     return qf_horizons.build_horizon_bundle(
         m, now_ms, daily_plan=plan, existing_horizons=existing, store=store).get("1d")
 

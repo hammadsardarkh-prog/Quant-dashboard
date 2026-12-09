@@ -147,6 +147,22 @@ CREATE TABLE IF NOT EXISTS qf_calibration_state (
     velocity_elasticity REAL NOT NULL DEFAULT 1.0,
     updated_ms INTEGER NOT NULL,
     rectification_summary TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS qf_daily_decisions (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    window_open_ms INTEGER NOT NULL UNIQUE,
+    window_close_ms INTEGER NOT NULL,
+    created_ms INTEGER NOT NULL,
+    predicted_direction TEXT NOT NULL,
+    time_window TEXT NOT NULL,
+    target_price REAL,
+    invalidation_price REAL,
+    confluences TEXT NOT NULL,
+    payload TEXT NOT NULL,
+    status TEXT NOT NULL DEFAULT 'OPEN',
+    scored_ms INTEGER,
+    outcome TEXT);
+CREATE INDEX IF NOT EXISTS idx_qf_daily_decisions_due
+    ON qf_daily_decisions (status, window_close_ms);
 CREATE TABLE IF NOT EXISTS book_reports (
     ts_ms INTEGER PRIMARY KEY, payload TEXT NOT NULL);
 CREATE INDEX IF NOT EXISTS idx_calls_open ON calls (scored_ms, ts_ms);
@@ -1232,6 +1248,21 @@ class Store:
                                outcome: dict | None = None, score: bool = False,
                                target_hit_ms: int | None = None) -> bool:
         with self._lock:
+            encoded_outcome = None
+            if outcome is not None:
+                existing_rows = _rows(self._conn.execute(
+                    "SELECT outcome FROM qf_horizon_plans WHERE id=?", (int(plan_id),)))
+                existing_outcome = (
+                    json.loads(existing_rows[0]["outcome"])
+                    if existing_rows and existing_rows[0].get("outcome") else {})
+                if not isinstance(existing_outcome, dict):
+                    existing_outcome = {}
+                merged_outcome = {**existing_outcome, **outcome}
+                for key in ("scenario_b_activated_ms", "scenario_a_breach_ms"):
+                    if (existing_outcome.get(key) is not None
+                            and outcome.get(key) is None):
+                        merged_outcome[key] = existing_outcome[key]
+                encoded_outcome = _qf_json(merged_outcome)
             rows = _rows(self._conn.execute(
                 "UPDATE qf_horizon_plans SET status=CASE "
                 "WHEN (target_hit_ms IS NOT NULL OR status='TARGET HIT') AND ?='ON-TRACK' "
@@ -1240,7 +1271,7 @@ class Store:
                 "outcome=COALESCE(?, outcome), scored_ms=CASE WHEN ? THEN ? ELSE scored_ms END "
                 "WHERE id=? RETURNING id",
                 (str(status), str(status), int(target_hit_ms) if target_hit_ms is not None else None,
-                 _qf_json(outcome) if outcome is not None else None,
+                 encoded_outcome,
                  int(score), int(now_ms), int(plan_id))))
             self._conn.commit()
         return bool(rows)
@@ -1311,6 +1342,69 @@ class Store:
                  float(drift_bias_adjustment), float(velocity_elasticity),
                  int(updated_ms), str(rectification_summary)))
             self._conn.commit()
+
+    def put_qf_daily_decision(self, window_open_ms: int, window_close_ms: int,
+                              created_ms: int, payload: dict) -> bool:
+        active = payload.get("active_levels") or {}
+        invalidation = active.get("invalidation") or {}
+        invalidation_price = next(
+            (float(value) for value in invalidation.values() if value is not None), None)
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "INSERT OR IGNORE INTO qf_daily_decisions "
+                "(window_open_ms, window_close_ms, created_ms, predicted_direction, "
+                "time_window, target_price, invalidation_price, confluences, payload) "
+                "VALUES (?,?,?,?,?,?,?,?,?) RETURNING id",
+                (int(window_open_ms), int(window_close_ms), int(created_ms),
+                 str(payload.get("predicted_direction") or "range-bound"),
+                 str(payload.get("time_window") or ""),
+                 float(active["target_price"]) if active.get("target_price") is not None else None,
+                 invalidation_price, _qf_json(payload.get("confluences") or []),
+                 _qf_json(payload))))
+            self._conn.commit()
+        return bool(rows)
+
+    def qf_daily_decision(self, window_open_ms: int) -> dict | None:
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "SELECT * FROM qf_daily_decisions WHERE window_open_ms=?",
+                (int(window_open_ms),)))
+        return self._decode_qf_daily_decision(rows[0]) if rows else None
+
+    def qf_daily_decisions(self, limit: int = 100, scored_only: bool = False) -> list[dict]:
+        query = "SELECT * FROM qf_daily_decisions"
+        if scored_only:
+            query += " WHERE scored_ms IS NOT NULL"
+        query += " ORDER BY window_open_ms DESC LIMIT ?"
+        with self._lock:
+            rows = _rows(self._conn.execute(query, (int(limit),)))
+        return [self._decode_qf_daily_decision(row) for row in rows]
+
+    def qf_daily_decisions_due(self, now_ms: int) -> list[dict]:
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "SELECT * FROM qf_daily_decisions WHERE status='OPEN' "
+                "AND window_close_ms<=? AND scored_ms IS NULL "
+                "ORDER BY window_close_ms", (int(now_ms),)))
+        return [self._decode_qf_daily_decision(row) for row in rows]
+
+    @staticmethod
+    def _decode_qf_daily_decision(row: dict) -> dict:
+        decoded = dict(row)
+        for key in ("payload", "outcome", "confluences"):
+            raw = decoded.get(key)
+            decoded[key] = json.loads(raw) if raw else (None if key == "outcome" else {})
+        return decoded
+
+    def score_qf_daily_decision(self, decision_id: int, outcome: dict,
+                                scored_ms: int) -> bool:
+        with self._lock:
+            rows = _rows(self._conn.execute(
+                "UPDATE qf_daily_decisions SET status='GRADED', scored_ms=?, outcome=? "
+                "WHERE id=? AND scored_ms IS NULL RETURNING id",
+                (int(scored_ms), _qf_json(outcome), int(decision_id))))
+            self._conn.commit()
+        return bool(rows)
 
     def qf_horizon_forecasts(self, horizon: str | None = None, limit: int = 100) -> list[dict]:
         with self._lock:

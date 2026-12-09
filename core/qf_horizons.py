@@ -47,6 +47,8 @@ class HorizonSpec:
 
 
 HORIZONS: dict[str, HorizonSpec] = {
+    "1h": HorizonSpec("1-Hour", "15m", 15 * 60_000, 4, 0.35, "live", "15m", "1h", 100,
+                      15 * 60_000, 4),
     "4h": HorizonSpec("4-Hour", "15m", 15 * 60_000, 4, 0.35, "live", "15m", "4h", 100,
                       HOUR_MS, 4),
     "1d": HorizonSpec("1-Day (24h)", "1h", HOUR_MS, 6, 0.35, "intraday", "1h", "4h", 100,
@@ -121,6 +123,8 @@ def candle_open_ms(horizon: str, now_ms: int) -> int:
         return int(datetime(d.year, d.month, 1, tzinfo=timezone.utc).timestamp() * 1000)
     if horizon == "1d":
         return now_ms - now_ms % DAY_MS
+    if horizon == "1h":
+        return now_ms - now_ms % HOUR_MS
     if horizon == "4h":
         return now_ms - now_ms % (4 * HOUR_MS)
     return now_ms - now_ms % spec.bar_ms
@@ -138,6 +142,8 @@ def window_bounds(horizon: str, now_ms: int) -> tuple[int, int]:
         end = start + WEEK_MS
     elif horizon == "1d":
         end = start + DAY_MS
+    elif horizon == "1h":
+        end = start + HOUR_MS
     else:
         end = start + 4 * HOUR_MS
     return start, end
@@ -156,14 +162,17 @@ def _frame(m, horizon: str) -> pd.DataFrame | None:
     return df.copy()
 
 
-def _window_open_price(df: pd.DataFrame, window_open_ms: int) -> float:
+def _window_open_price(df: pd.DataFrame, window_open_ms: int,
+                       bar_ms: int | None = None) -> float:
     timestamps = pd.to_numeric(df["timestamp"], errors="coerce")
     exact = df.loc[timestamps == int(window_open_ms)]
     if not exact.empty:
         return float(exact.iloc[-1]["open"])
-    historical = df.loc[timestamps <= int(window_open_ms)]
-    row = historical.iloc[-1] if not historical.empty else df.iloc[0]
-    return float(row["open"])
+    if bar_ms is None:
+        historical = df.loc[timestamps <= int(window_open_ms)]
+        return float(historical.iloc[-1]["close"]) if not historical.empty else float("nan")
+    historical = df.loc[timestamps + int(bar_ms) <= int(window_open_ms)]
+    return float(historical.iloc[-1]["close"]) if not historical.empty else float("nan")
 
 
 def _annualized_rv(closes: np.ndarray, bar_ms: int) -> float | None:
@@ -328,9 +337,19 @@ def _velocity_metrics(df: pd.DataFrame, spec: HorizonSpec, rv_ann: float | None,
     }
 
 
+def _context_direction(payload: dict) -> str:
+    active_view = payload.get("active_scenario_view") or {}
+    if str(payload.get("plan_status") or "").upper().startswith("SCENARIO B"):
+        scenario_b = payload.get("scenario_b_plan") or {}
+        return str(active_view.get("direction") or scenario_b.get("direction")
+                   or payload.get("directional_regime") or "neutral").lower()
+    return str(payload.get("directional_regime") or "neutral").lower()
+
+
 def _higher_bias_direction(context: dict[str, dict] | None,
                             horizon: str | None = None) -> str | None:
     nearest_first = {
+        "1h": ("4h", "1d", "1w", "1M"),
         "4h": ("1d", "1w", "1M"),
         "1d": ("1w", "1M"),
         "1w": ("1M",),
@@ -339,7 +358,7 @@ def _higher_bias_direction(context: dict[str, dict] | None,
     for horizon in nearest_first:
         payload = (context or {}).get(horizon) or {}
         if payload.get("available"):
-            direction = str(payload.get("directional_regime") or "neutral").lower()
+            direction = _context_direction(payload)
             if direction in ("bullish", "bearish"):
                 return direction
     return None
@@ -353,8 +372,12 @@ def _continuous_alignment_score(velocity_side: str, iv_skew: float | None,
     velocity_sign = 1.0 if str(velocity_side).upper() == "UP" else -1.0
     weighted_bias = 0.0
     available_weight = 0.0
-    weights = (("1d", 0.5), ("1w", 0.3), ("1M", 0.2)) if horizon == "4h" else (
-        ("1w", 0.6), ("1M", 0.4))
+    weights = (
+        (("4h", 0.5), ("1d", 0.25), ("1w", 0.15), ("1M", 0.10))
+        if horizon == "1h" else
+        (("1d", 0.5), ("1w", 0.3), ("1M", 0.2))
+        if horizon == "4h" else (("1w", 0.6), ("1M", 0.4))
+    )
     for name, weight in weights:
         payload = (context or {}).get(name) or {}
         if payload.get("available"):
@@ -509,51 +532,6 @@ def _regime(iv_ann: float | None, rv_ann: float | None, skew: float | None) -> s
     return "NORMAL"
 
 
-def _daily_simulation(plan: dict, daily_plan: dict | None,
-                      higher_tf_context: dict[str, dict] | None = None) -> dict:
-    origin = float(daily_plan["origin"]) if daily_plan else float(plan.get("origin") or 0)
-    ph = (daily_plan or {}).get("projected_high") or {}
-    pl = (daily_plan or {}).get("projected_low") or {}
-    hi = float(ph.get("price") or origin)
-    lo = float(pl.get("price") or origin)
-    range68 = (daily_plan or {}).get("range_68") or [origin, origin]
-    inv = (daily_plan or {}).get("invalidation") or {}
-    steps = (daily_plan or {}).get("hours") or []
-    return {
-        "available": True,
-        "horizon": "1d",
-        "horizon_label": "1-Day (24h)",
-        "delegated": True,
-        "daily_plan": json_safe_copy(daily_plan or {}),
-        "origin": origin,
-        "projected_high": {"price": hi, "t_ms": int(ph.get("t_ms") or ((daily_plan or {}).get("end_ms") or 0))},
-        "projected_low": {"price": lo, "t_ms": int(pl.get("t_ms") or ((daily_plan or {}).get("end_ms") or 0))},
-        "range_68": [float(range68[0]), float(range68[1])],
-        "range_95": [float(range68[0] - (float(range68[1]) - float(range68[0]))),
-                     float(range68[1] + (float(range68[1]) - float(range68[0])))],
-        "invalidation": inv,
-        "trajectory": [float(h["median"]) for h in steps],
-        "band68_low": [float(h["band_low"]) for h in steps],
-        "band68_high": [float(h["band_high"]) for h in steps],
-        "band95_low": [float(h["band_low"] - (h["band_high"] - h["band_low"])) for h in steps],
-        "band95_high": [float(h["band_high"] + (h["band_high"] - h["band_low"])) for h in steps],
-        "timestamps": [int(h["t_ms"]) for h in steps],
-        "level_odds": [
-            {"label": lv["label"], "price": float(lv["price"]), "side": lv["side"],
-             "distance_pct": round((float(lv["price"]) / origin - 1.0) * 100.0, 3),
-             "p_touch": float(lv["p_touch"])}
-            for lv in (daily_plan or {}).get("levels") or []
-        ],
-        "liquidation_zones": json_safe_copy((daily_plan or {}).get("liquidation_zones") or []),
-        "factor_attribution": {
-            "net_score": float((daily_plan or {}).get("score") or 0.0),
-            "regime": str((daily_plan or {}).get("regime") or "neutral").upper(),
-            "weights": FACTOR_WEIGHTS,
-            "factors": {},
-        },
-    }
-
-
 def enrich_daily_plan(daily_plan: dict | None, sim: dict | None = None) -> dict:
     plan = json_safe_copy(daily_plan or {})
     if sim is not None:
@@ -621,7 +599,7 @@ def volatility_schedule(horizon: str, m, sim: dict, now_ms: int) -> dict:
     pivot_hour = pivot_t - pivot_t % HOUR_MS
     source = df
     prime_start = ((now_ms + HOUR_MS - 1) // HOUR_MS) * HOUR_MS
-    window_hours = 4 if horizon == "4h" else 24
+    window_hours = 1 if horizon == "1h" else 4 if horizon == "4h" else 24
     prime_candidates = [prime_start + i * HOUR_MS for i in range(window_hours)]
     prime_t = prime_candidates[0] if prime_candidates else now_ms
     hour_rms: dict[tuple[int, int], list[float]] = {}
@@ -756,7 +734,7 @@ def _precommit_scenarios(sim: dict) -> None:
         "invalidation": invalidation_a,
         "invalidation_a": invalidation_a,
     }
-    if str(sim.get("horizon") or "") not in ("4h", "1d", "1w"):
+    if str(sim.get("horizon") or "") not in ("1h", "4h", "1d", "1w"):
         scenario_a["first_target"] = dict(a_sequence.get("first_target") or {})
         scenario_a["second_target"] = dict(a_sequence.get("second_target") or {})
     scenario_b = {
@@ -969,7 +947,7 @@ def _three_line_directive(sim: dict) -> list[str]:
         f"1. Primary Call: {direction} ±{band}; one locked exact destination "
         f"{money(exact_price)} at {exact_time}; expected close {money(close)}. "
         f"HTF bias: {higher_bias} ({alignment})."
-        if horizon in ("4h", "1d", "1w") and exact_price is not None else
+        if horizon in ("1h", "4h", "1d", "1w") and exact_price is not None else
         f"1. Primary Call: {direction} ±{band}; first touch {money(primary_price)} around "
         f"{first_time}; second rotation {money(secondary_price)} by {second_time}; "
         f"expected close {money(close)}. HTF bias: {higher_bias} ({alignment}).")
@@ -985,6 +963,202 @@ def _three_line_directive(sim: dict) -> list[str]:
 def three_line_directive(sim: dict) -> list[str]:
     """Return the committed velocity-led primary call and its escalation levels."""
     return _three_line_directive(sim)
+
+
+def _locked_higher_tf_bridge(sim: dict, direction: str, target_price: float | None,
+                             higher_tf_context: dict[str, dict] | None) -> dict | None:
+    horizon = str(sim.get("horizon") or "")
+    bias_order = {
+        "1h": ("1w", "1M"),
+        "4h": ("1w", "1M"),
+        "1d": ("1w", "1M"),
+    }.get(horizon, ())
+    parent_name = next(
+        (name for name in bias_order
+         if (higher_tf_context or {}).get(name, {}).get("available")
+         and _context_direction((higher_tf_context or {})[name]) in ("bullish", "bearish")),
+        None,
+    )
+    if parent_name is None:
+        return None
+    parent = (higher_tf_context or {})[parent_name]
+    parent_direction = _context_direction(parent)
+    move_direction = str(direction).lower()
+    bridge = {
+        "classification": (
+            "ALIGNED WITH HTF" if move_direction == parent_direction
+            else "COUNTER-TREND MOVE INSIDE LOCKED HTF"),
+        "parent_horizon": parent_name,
+        "parent_direction": parent_direction.upper(),
+        "cap_zone": None,
+        "clamped_target_price": target_price,
+    }
+    if move_direction == parent_direction:
+        return bridge
+
+    current_price = float(
+        sim.get("current_price") or sim.get("live_origin") or sim.get("origin") or 0.0)
+    bullish_move = move_direction == "bullish"
+    candidates: list[dict] = []
+    for name in ("1w", "1M"):
+        structural = ((higher_tf_context or {}).get(name) or {}).get("structural_zones") or {}
+        zone_key = "resistance" if bullish_move else "support"
+        zone = structural.get(zone_key) or {}
+        zone_edge = zone.get("low" if bullish_move else "high")
+        zone_high = float(zone.get("high") or zone_edge or 0.0)
+        zone_low = float(zone.get("low") or zone_edge or 0.0)
+        if zone_edge is not None and (
+                float(zone_edge) > current_price if bullish_move
+                else float(zone_edge) < current_price):
+            candidates.append({
+                "price": float(zone_edge),
+                "low": zone_low,
+                "high": zone_high,
+                "source": f"{name.upper()} {zone_key}",
+                "horizon": name,
+            })
+        elif zone_edge is not None and zone_low <= current_price <= zone_high:
+            edge = zone_high if bullish_move else zone_low
+            candidates.append({
+                "price": edge, "low": zone_low, "high": zone_high,
+                "source": f"{name.upper()} {zone_key}", "horizon": name,
+            })
+        wall_key = "dealer_call_wall" if bullish_move else "dealer_put_wall"
+        gamma = ((higher_tf_context or {}).get(name) or {}).get("gamma") or {}
+        wall = ((higher_tf_context or {}).get(name) or {}).get(wall_key)
+        if wall is None:
+            wall = gamma.get("call_wall" if bullish_move else "put_wall")
+        if wall is not None and (
+                float(wall) > current_price if bullish_move else float(wall) < current_price):
+            candidates.append({
+                "price": float(wall), "low": float(wall), "high": float(wall),
+                "source": f"{name.upper()} dealer wall", "horizon": name,
+            })
+    if not candidates:
+        bridge["cap_unavailable_reason"] = (
+            "No locked weekly/monthly structure or dealer wall lies in the move direction.")
+        return bridge
+    cap = min(candidates, key=lambda item: item["price"]) if bullish_move else max(
+        candidates, key=lambda item: item["price"])
+    bridge["cap_zone"] = cap
+    if target_price is not None:
+        bridge["clamped_target_price"] = (
+            min(float(target_price), cap["price"]) if bullish_move
+            else max(float(target_price), cap["price"]))
+    return bridge
+
+
+def active_scenario_view(sim: dict, status: str,
+                         higher_tf_context: dict[str, dict] | None = None) -> dict:
+    """Return display-only active levels without changing either locked scenario."""
+    state = str(status or "").upper()
+    if not state.startswith("SCENARIO B"):
+        scenario_a = sim.get("scenario_a") or {}
+        return {
+            "status": state or "SCENARIO A ACTIVE",
+            "direction": str(scenario_a.get("direction")
+                             or sim.get("directional_regime") or "RANGE").upper(),
+            "origin": sim.get("origin"),
+            "target": {"price": sim.get("exact_target_price"),
+                       "t_ms": sim.get("exact_target_time_ms")},
+            "invalidation": json_safe_copy(
+                scenario_a.get("invalidation") or sim.get("invalidation_a")
+                or sim.get("invalidation") or {}),
+            "trade_zone": {},
+            "path": json_safe_copy(sim.get("path_sequence") or {}),
+            "expected_close": (sim.get("projected_close") or {}).get("price"),
+        }
+
+    scenario_b = sim.get("scenario_b_plan") or {}
+    raw_target = sim.get("scenario_b_target") or scenario_b.get("target") or {}
+    target = (json_safe_copy(raw_target) if isinstance(raw_target, dict)
+              else {"price": raw_target})
+    invalidation = json_safe_copy(
+        scenario_b.get("invalidation_b") or sim.get("invalidation_b") or {})
+    direction = str(scenario_b.get("direction") or "RANGE").upper()
+    target_price = target.get("price")
+    bridge = _locked_higher_tf_bridge(
+        sim, direction.lower(),
+        float(target_price) if target_price is not None else None,
+        higher_tf_context,
+    )
+    zones = scenario_b.get("trade_zone") or scenario_b.get("reversal_zone")
+    if not isinstance(zones, dict) and target_price is not None:
+        target_price = float(target_price)
+        ranges = sim.get("range_95") or sim.get("range_68") or []
+        width = abs(float(ranges[-1]) - float(ranges[0])) if len(ranges) >= 2 else 0.0
+        half_width = max(width * 0.08, abs(target_price) * 0.0005)
+        zones = {
+            "low": round(target_price - half_width, 2),
+            "high": round(target_price + half_width, 2),
+            "directive": f"{direction.title()} reversal zone",
+        }
+    zones = json_safe_copy(zones or {})
+    expected_close = scenario_b.get("expected_close", sim.get("scenario_b_close"))
+    origin = sim.get("origin")
+    return {
+        "status": state,
+        "direction": direction,
+        "origin": origin,
+        "target": target,
+        "invalidation": invalidation,
+        "trade_zone": zones,
+        "path": {
+            "origin": origin,
+            "trade_zone": zones,
+            "target": target,
+            "expected_close": expected_close,
+        },
+        "expected_close": expected_close,
+        "higher_tf_bridge": bridge,
+    }
+
+
+def apply_active_scenario(sim: dict, status: str,
+                          higher_tf_context: dict[str, dict] | None = None) -> dict:
+    """Attach the selected display view while preserving locked plan levels."""
+    sim["plan_status"] = status
+    view = active_scenario_view(sim, status, higher_tf_context)
+    sim["active_scenario_view"] = view
+    if str(status or "").upper().startswith("SCENARIO B"):
+        target = view.get("target") or {}
+        zone = view.get("trade_zone") or {}
+        invalidation = view.get("invalidation") or {}
+        side, invalidation_price = next(iter(invalidation.items()), ("—", None))
+        target_price = target.get("price")
+        origin = view.get("origin")
+        close = view.get("expected_close")
+        bridge = view.get("higher_tf_bridge") or {}
+        cap = bridge.get("cap_zone") or {}
+        bridge_text = ""
+        if bridge.get("classification"):
+            bridge_text = f" · {bridge['classification']}"
+            if cap.get("price") is not None:
+                bridge_text += (
+                    f" · locked {cap.get('source')} cap/exhaustion zone "
+                    f"${float(cap.get('low')):,.0f}–${float(cap.get('high')):,.0f}")
+            elif bridge.get("cap_unavailable_reason"):
+                bridge_text += " · no locked weekly/monthly cap is available"
+        zone_text = (
+            f"${float(zone['low']):,.0f}–${float(zone['high']):,.0f}"
+            if zone.get("low") is not None and zone.get("high") is not None else "—")
+        sim["three_line_directive"] = [
+            (f"1. SCENARIO B ACTIVE · {view['direction']} reversal; locked destination "
+             f"${float(target_price):,.0f}."
+             if target_price is not None else
+             "1. SCENARIO B ACTIVE · reversal destination unavailable."),
+            (f"2. Reversal path: ${float(origin):,.0f} → {zone_text} → "
+             f"${float(target_price):,.0f} → ${float(close):,.0f} expected close."
+             if origin is not None and target_price is not None and close is not None else
+             f"2. Reversal zone: {zone_text}."),
+            (f"3. Scenario B invalidation: {side} ${float(invalidation_price):,.0f}; "
+             f"anchor remains locked until its scheduled close{bridge_text}."
+             if invalidation_price is not None else
+             "3. Scenario B invalidation unavailable; anchor remains locked until its scheduled close."),
+        ]
+    else:
+        sim["three_line_directive"] = _three_line_directive(sim)
+    return sim
 
 
 def _anchor_projected_candle_times(horizon: str, candles: list[dict],
@@ -1107,7 +1281,9 @@ def _sync_session_windows(sim: dict) -> None:
 
 def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int,
                               newly_built: set[str] | None = None) -> None:
-    for sim in bundle.values():
+    for horizon, sim in bundle.items():
+        if newly_built is not None and horizon not in newly_built:
+            continue
         if sim.get("available"):
             _sync_horizon_outputs(sim)
             close = float((sim.get("projected_close") or {}).get(
@@ -1120,12 +1296,18 @@ def _reconcile_horizon_bundle(bundle: dict[str, dict], now_ms: int,
             sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
             if str(sim.get("horizon") or "") in (newly_built or set()):
                 _precommit_scenarios(sim)
+                if sim.get("horizon") == "1w":
+                    sim["weekly_invalidation"] = json_safe_copy(
+                        sim.get("invalidation") or {})
             _sync_reversal_zones(sim)
             sim["three_line_directive"] = _three_line_directive(sim)
 
 
 def _step_breakdown(horizon: str, candles: list[dict], schedule: dict) -> list[dict]:
-    if horizon == "4h":
+    if horizon == "1h":
+        labels = [f"{index * 15:02d}–{(index + 1) * 15:02d}"
+                  for index in range(len(candles))]
+    elif horizon == "4h":
         labels = [f"H{i + 1}" for i in range(len(candles))]
     elif horizon == "1d":
         labels = [f"{hour:02d}–{(hour + 4) % 24:02d}" for hour in range(0, 24, 4)]
@@ -1138,7 +1320,11 @@ def _step_breakdown(horizon: str, candles: list[dict], schedule: dict) -> list[d
     for index, candle in enumerate(candles):
         direction = "Bullish" if candle.get("close", 0) >= candle.get("open", 0) else "Bearish"
         step = labels[index] if index < len(labels) else f"Step {index + 1}"
-        if horizon == "4h":
+        if horizon == "1h":
+            end = int(candle.get("end_ms") or candle.get("timestamp_ms") or 0)
+            start = end - HORIZONS["1h"].projected_candle_ms
+            step = f"{_pkt_time(start)}–{_pkt_time(end)}"
+        elif horizon == "4h":
             step = f"{step} · {candle.get('time_pkt', '')}"
         elif horizon == "1d":
             start = datetime.fromtimestamp(int(candle.get("timestamp_ms") or 0) / 1000
@@ -1173,7 +1359,8 @@ def _step_breakdown(horizon: str, candles: list[dict], schedule: dict) -> list[d
 
 def _higher_tf_alignment(horizon: str, net_score: float,
                          context: dict[str, dict] | None) -> tuple[str, float]:
-    order = {"4h": ("1d", "1w", "1M"), "1d": ("1w", "1M"),
+    order = {"1h": ("4h", "1d", "1w", "1M"),
+             "4h": ("1d", "1w", "1M"), "1d": ("1w", "1M"),
              "1w": ("1M",), "1M": ()}[horizon]
     available = [(name, context[name]) for name in order
                  if context and context.get(name, {}).get("available")]
@@ -1184,7 +1371,7 @@ def _higher_tf_alignment(horizon: str, net_score: float,
     labels = []
     opposing = []
     for name, payload in available:
-        direction = str(payload.get("directional_regime") or "neutral").lower()
+        direction = _context_direction(payload)
         symbol = {"bullish": "Bullish", "bearish": "Bearish"}.get(direction, "Range")
         labels.append(f"{name.upper()} {symbol}")
         if direction in ("bullish", "bearish") and net_score:
@@ -1197,7 +1384,7 @@ def _higher_tf_alignment(horizon: str, net_score: float,
         text = f"Counter-trend {own} move inside {first_name.upper()} {first_direction}"
         return text, 0.85
     aligned = [payload for _, payload in available
-               if str(payload.get("directional_regime") or "neutral").lower() == own
+               if _context_direction(payload) == own
                and own in ("bullish", "bearish")]
     if aligned:
         return "Aligned with " + " & ".join(labels), 1.15
@@ -1212,7 +1399,22 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
     remaining_fraction = max(0.0, min(
         1.0, (closing - int(now_ms)) / window_duration))
     original = json_safe_copy(initial)
-    anchor = forward.get("origin", original.get("origin"))
+    locked_keys = (
+        "origin", "invalidation", "invalidation_a", "invalidation_b",
+        "exact_target_price", "locked_exact_target", "exact_target_time_ms",
+        "exact_target_time_pkt", "expected_close", "projected_high",
+        "projected_low", "projected_close", "range_68", "range_95",
+        "range997", "sigma1_dn", "sigma1_up", "sigma2_dn", "sigma2_up",
+        "sigma3_dn", "sigma3_up", "directional_regime", "primary_target_side",
+        "primary_target_price", "primary_target", "secondary_target",
+        "path_sequence", "scenario_a", "scenario_b_plan", "scenario_b_target",
+        "scenario_b_close", "trade_zones", "reversal_zones", "session_windows",
+        "higher_timeframe_bias", "higher_tf_alignment", "higher_tf_drift_scale",
+        "htf_clamp_weight",
+    )
+    locked_levels = {key: json_safe_copy(original[key])
+                     for key in locked_keys if key in original}
+    anchor = original.get("origin", forward.get("origin"))
     if anchor is None:
         raise ValueError(f"{horizon} recalibration has no window-open origin")
     forward_origin = float(anchor)
@@ -1224,17 +1426,16 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
         "projected_low": json_safe_copy(original.get("projected_low") or {}),
         "projected_close": json_safe_copy(original.get("projected_close") or {}),
     }
-    baseline["origin"] = round(forward_origin, 2)
-    baseline["window_open_ms"] = opening
-    original["origin"] = round(forward_origin, 2)
-    original["initial_audit_baseline"] = baseline
+    original.setdefault("initial_audit_baseline", baseline)
 
     original_candles = original.get("projected_candles") or []
-    if horizon == "4h":
-        elapsed_steps = int(max(0, min(4, (int(now_ms) - opening) // HOUR_MS)))
+    if horizon in ("1h", "4h"):
+        interval = HORIZONS[horizon].projected_candle_ms
+        elapsed_steps = int(max(
+            0, min(len(original_candles), (int(now_ms) - opening) // interval)))
         completed = json_safe_copy(original_candles[:elapsed_steps])
         for index, candle in enumerate(completed):
-            end_ms = opening + (index + 1) * HOUR_MS
+            end_ms = opening + (index + 1) * interval
             candle["timestamp_ms"] = end_ms
             candle["end_ms"] = end_ms
             candle["time_pkt"] = _pkt_time(end_ms)
@@ -1264,12 +1465,13 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
 
     tail = []
     for index in range(remaining_count):
-        source_index = completed_count + index if horizon in ("4h", "1d") else index
+        source_index = completed_count + index if horizon in ("1h", "4h", "1d") else index
         source = (forward_candles[min(source_index, len(forward_candles) - 1)]
                   if forward_candles else {})
-        if horizon == "4h":
-            end_ms = opening + (completed_count + index + 1) * HOUR_MS
-            start_ms = end_ms - HOUR_MS
+        if horizon in ("1h", "4h"):
+            interval = HORIZONS[horizon].projected_candle_ms
+            end_ms = opening + (completed_count + index + 1) * interval
+            start_ms = end_ms - interval
         elif horizon == "1d":
             slot = original_candles[
                 min(completed_count + index, len(original_candles) - 1)]
@@ -1278,13 +1480,13 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
         else:
             start_ms = int(now_ms + (closing - now_ms) * index / remaining_count)
             end_ms = int(now_ms + (closing - now_ms) * (index + 1) / remaining_count)
-        if horizon == "4h" and index == 0 and completed:
+        if horizon in ("1h", "4h") and index == 0 and completed:
             open_price = float(completed[-1].get("close") or spot)
         elif horizon == "1d" and index == 0:
             open_price = float(
                 (original_candles[completed_count].get("open") if completed_count
                  < len(original_candles) else source.get("open")) or spot)
-        elif horizon in ("4h", "1d") and index > 0:
+        elif horizon in ("1h", "4h", "1d") and index > 0:
             open_price = float(tail[-1]["close"])
         else:
             open_price = transform(source.get("open", forward_origin))
@@ -1405,16 +1607,19 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
                 "invalidation"):
         if key in forward:
             original[key] = json_safe_copy(forward[key])
-    if horizon in ("4h", "1d"):
+    if horizon in ("1h", "4h", "1d"):
         fixed_times = [int(candle.get("end_ms") or closing) for candle in candles]
         original["timestamps"] = fixed_times
         original["step_timestamps"] = fixed_times
     _sync_horizon_outputs(original)
-    if horizon == "4h":
+    if horizon in ("1h", "4h"):
         _precommit_scenarios(original)
         projected_close = float(
             (original.get("projected_close") or {}).get("price") or spot)
-    elif horizon == "1d":
+    else:
+        projected_close = float(
+            (original.get("projected_close") or {}).get("price") or spot)
+    if horizon == "1d":
         _sync_session_windows(original)
     original["range_68"] = list(original.get("range_68") or [projected_low, projected_high])
     original["range_95"] = list(original.get("range_95") or [projected_low, projected_high])
@@ -1432,6 +1637,10 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
         horizon, original.get("primary_target_side") or original.get("velocity_side"))
     original["primary_target"] = dict(original["path_sequence"]["first_target"])
     original["secondary_target"] = dict(original["path_sequence"]["second_target"])
+    for key, value in locked_levels.items():
+        original[key] = value
+    original["live_origin"] = round(spot, 2)
+    original["live_forward_origin"] = round(forward_origin, 2)
     original["three_line_directive"] = _three_line_directive(original)
     return original
 
@@ -1439,16 +1648,25 @@ def _live_forward_overlay(initial: dict, forward: dict, horizon: str,
 def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
                          existing_horizons: dict[str, dict] | None = None,
                          store=None) -> dict[str, dict]:
-    """Build the four QF horizons in high-to-low order so lower views inherit higher-timeframe bias."""
+    """Build the five QF horizons in high-to-low order so lower views inherit locked parent bias."""
     bundle: dict[str, dict] = {}
     newly_built: set[str] = set()
-    for horizon in ("1M", "1w", "1d", "4h"):
+    locked_horizons: set[str] = set()
+    parent_order = {
+        "1M": (), "1w": ("1M",), "1d": ("1w", "1M"),
+        "4h": ("1d", "1w", "1M"),
+        "1h": ("4h", "1d", "1w", "1M"),
+    }
+    for horizon in ("1M", "1w", "1d", "4h", "1h"):
         existing = (existing_horizons or {}).get(horizon)
-        if (existing and existing.get("available")
-                and not (horizon == "1d" and existing.get("delegated"))):
+        if existing and existing.get("available"):
             bundle[horizon] = json_safe_copy(existing)
+            status = str(existing.get("plan_status") or existing.get("status") or "")
+            if status:
+                apply_active_scenario(bundle[horizon], status)
+            locked_horizons.add(horizon)
             continue
-        context = {key: bundle[key] for key in ("1M", "1w", "1d") if key in bundle}
+        context = {key: bundle[key] for key in parent_order[horizon] if key in bundle}
         sim = build_horizon(horizon, m, now_ms, daily_plan=daily_plan,
                             higher_tf_context=context, store=store)
         bundle[horizon] = sim
@@ -1459,13 +1677,14 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
     correlation = " · ".join(
         f"{key.upper()} {arrows.get(directions[key], '↔')}" if key in directions
         else f"{key.upper()} unavailable"
-        for key in ("1M", "1w", "1d", "4h"))
-    for sim in bundle.values():
-        sim["cross_horizon_correlation"] = correlation
+        for key in ("1M", "1w", "1d", "4h", "1h"))
     for horizon, sim in bundle.items():
-        higher = {name: bundle[name] for name in
-                  {"4h": ("1d", "1w", "1M"), "1d": ("1w", "1M"),
-                   "1w": ("1M",), "1M": ()}[horizon] if name in bundle}
+        if horizon not in locked_horizons:
+            sim["cross_horizon_correlation"] = correlation
+    for horizon, sim in bundle.items():
+        if horizon in locked_horizons:
+            continue
+        higher = {name: bundle[name] for name in parent_order[horizon] if name in bundle}
         alignment, scale = _higher_tf_alignment(
             horizon, float(sim.get("net_drift") or 0.0), higher)
         sim["higher_tf_alignment"] = alignment
@@ -1508,53 +1727,272 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
             sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
         sim["three_line_directive"] = _three_line_directive(sim)
     _reconcile_horizon_bundle(bundle, now_ms, newly_built)
-    for horizon in ("1M", "1w", "1d", "4h"):
+    for horizon in ("1M", "1w", "1d", "4h", "1h"):
         initial = (existing_horizons or {}).get(horizon)
         if not initial or not initial.get("available"):
             continue
-        _, window_end = window_bounds(horizon, now_ms)
-        if int(now_ms) >= window_end:
-            continue
-        context = {
-            key: bundle[key]
-            for key in {"1M": (), "1w": ("1M",), "1d": ("1w", "1M"),
-                        "4h": ("1d", "1w", "1M")}[horizon]
-            if key in bundle
-        }
-        forward = build_horizon(
-            horizon, m, now_ms, daily_plan=daily_plan,
-            higher_tf_context=context, store=store)
-        if forward.get("available"):
-            spot = float(getattr(getattr(m, "spot", None), "last", None)
-                         or forward.get("origin") or 0.0)
-            bundle[horizon] = _live_forward_overlay(
-                initial, forward, horizon, now_ms, spot)
-    for sim in bundle.values():
-        if sim.get("available"):
-            _sync_horizon_outputs(sim)
-            if sim.get("horizon") == "4h":
-                close = float((sim.get("projected_close") or {}).get(
-                    "price", sim.get("origin") or 0.0))
-                sim["path_sequence"] = _path_sequence(
-                    sim.get("projected_high") or {}, sim.get("projected_low") or {},
-                    close, "4h", sim.get("primary_target_side") or sim.get("velocity_side"))
-                sim["primary_target"] = dict(sim["path_sequence"]["first_target"])
-                sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
-                _precommit_scenarios(sim)
-                sim["three_line_directive"] = _three_line_directive(sim)
-            elif sim.get("horizon") == "1d":
-                close = float((sim.get("projected_close") or {}).get(
-                    "price", sim.get("origin") or 0.0))
-                sim["path_sequence"] = _path_sequence(
-                    sim.get("projected_high") or {}, sim.get("projected_low") or {},
-                    close, "1d", sim.get("primary_target_side") or sim.get("velocity_side"))
-                sim["primary_target"] = dict(sim["path_sequence"]["first_target"])
-                sim["secondary_target"] = dict(sim["path_sequence"]["second_target"])
-                _precommit_scenarios(sim)
-                sim["three_line_directive"] = _three_line_directive(sim)
-                _sync_session_windows(sim)
-            _sync_reversal_zones(sim)
+        sim = bundle[horizon]
+        spot = getattr(getattr(m, "spot", None), "last", None)
+        if spot is not None:
+            sim["live_origin"] = round(float(spot), 2)
+            sim["current_price"] = round(float(spot), 2)
+            sim["live_projection_now_ms"] = int(now_ms)
     return bundle
+
+
+def _decision_confluence_weights(store) -> dict[str, float]:
+    if store is None or not hasattr(store, "qf_daily_decisions"):
+        return {}
+    wins: dict[str, int] = {}
+    samples: dict[str, int] = {}
+    for row in store.qf_daily_decisions(limit=365, scored_only=True):
+        outcome = row.get("outcome") or {}
+        success = bool(outcome.get("call_hit"))
+        for item in row.get("confluences") or []:
+            key = str(item.get("key") or "")
+            if not key:
+                continue
+            samples[key] = samples.get(key, 0) + 1
+            wins[key] = wins.get(key, 0) + int(success)
+    return {
+        key: round(0.5 + (wins.get(key, 0) + 3) / (count + 6), 4)
+        for key, count in samples.items()
+    }
+
+
+def build_daily_decision(bundle: dict[str, dict], market, store,
+                         now_ms: int) -> dict:
+    """Create the plain-language daily call from the locked top-down horizon plans."""
+    daily_open, daily_close = window_bounds("1d", now_ms)
+    spot = float(getattr(getattr(market, "spot", None), "last", None) or 0.0)
+    vote_weights = {"1M": 3.0, "1w": 2.5, "1d": 2.0, "4h": 1.5, "1h": 0.75}
+    weighted_bias = 0.0
+    available_weight = 0.0
+    for horizon, weight in vote_weights.items():
+        payload = bundle.get(horizon) or {}
+        if not payload.get("available"):
+            continue
+        direction = _context_direction(payload)
+        sign = 1.0 if direction == "bullish" else -1.0 if direction == "bearish" else 0.0
+        weighted_bias += weight * sign
+        available_weight += weight
+    base_score = weighted_bias / available_weight if available_weight else 0.0
+
+    confluence_weights = _decision_confluence_weights(store)
+    confluences: list[dict] = []
+    gamma = _gamma(market, "intraday")
+    call_wall = (gamma or {}).get("call_wall")
+    put_wall = (gamma or {}).get("put_wall")
+    if (call_wall is not None and float(call_wall) > 0) or (
+            put_wall is not None and float(put_wall) > 0):
+        walls = []
+        if put_wall is not None and float(put_wall) > 0:
+            walls.append(f"floor ${float(put_wall):,.0f}")
+        if call_wall is not None and float(call_wall) > 0:
+            walls.append(f"ceiling ${float(call_wall):,.0f}")
+        confluences.append({
+            "key": "dealer_walls",
+            "label": "Options price barriers",
+            "detail": " and ".join(walls),
+            "supporting_direction": "range-bound",
+        })
+
+    liquidation_snapshot = getattr(market, "liq_levels", None)
+    clusters = []
+    if getattr(liquidation_snapshot, "available", False):
+        for name, items in (("below", getattr(liquidation_snapshot, "longs", [])),
+                            ("above", getattr(liquidation_snapshot, "shorts", []))):
+            nearest = min(
+                (item for item in items if float(getattr(item, "price", 0.0)) > 0),
+                key=lambda item: abs(float(item.price) - spot),
+                default=None,
+            )
+            if nearest is not None:
+                clusters.append(f"${float(nearest.price):,.0f} {name}")
+    else:
+        for horizon in ("1h", "4h", "1d"):
+            zones = (bundle.get(horizon) or {}).get("liquidation_zones") or []
+            if zones:
+                closest = min(
+                    (zone for zone in zones if zone.get("low") is not None
+                     and zone.get("high") is not None),
+                    key=lambda zone: abs(
+                        (float(zone["low"]) + float(zone["high"])) / 2.0 - spot),
+                    default=None,
+                )
+                if closest is not None:
+                    clusters.append(
+                        f"${float(closest['low']):,.0f}–${float(closest['high']):,.0f}")
+                    break
+    if clusters:
+        confluences.append({
+            "key": "liquidation_clusters",
+            "label": "Likely forced-order zones",
+            "detail": " and ".join(clusters),
+            "supporting_direction": "range-bound",
+        })
+
+    active_traps = (store.traps(status="active", limit=10)
+                    if store is not None and hasattr(store, "traps") else [])
+    book = store.book_report() if store is not None and hasattr(store, "book_report") else None
+    depth = (book or {}).get("depth") or {}
+    book_bias = None
+    try:
+        imbalance = float(depth.get("imbalance_025")) if depth.get("imbalance_025") is not None else None
+    except (TypeError, ValueError):
+        imbalance = None
+    if imbalance is not None:
+        book_time = int((book or {}).get("as_of_ms") or 0)
+        if -1.0 <= imbalance <= 1.0 and 0 <= int(now_ms) - book_time <= 10 * 60_000:
+            book_bias = ("bullish" if imbalance >= 0.10 else
+                         "bearish" if imbalance <= -0.10 else "range-bound")
+    trap_sides = [str(item.get("side") or "").lower() for item in active_traps]
+    trap_bias = ("bearish" if any("bull" in side for side in trap_sides)
+                 else "bullish" if any("bear" in side for side in trap_sides)
+                 else None)
+    pressure_bias = book_bias or trap_bias or "range-bound"
+    if active_traps or book_bias is not None:
+        details = []
+        if active_traps:
+            trap = active_traps[0]
+            details.append(
+                f"{str(trap.get('side') or 'active trap').replace('_', ' ')} near "
+                f"${float(trap.get('level') or 0):,.0f} ({str(trap.get('timeframe') or '').upper()})"
+            )
+        if book_bias is not None:
+            details.append(f"recent order flow leans {book_bias}")
+        confluences.append({
+            "key": "trap_orderbook_bias",
+            "label": "Stop-run warning and nearby buying/selling pressure",
+            "detail": "; ".join(details),
+            "supporting_direction": pressure_bias,
+        })
+
+    confluences = confluences[:3]
+    for item in confluences:
+        item["learned_weight"] = confluence_weights.get(item["key"], 1.0)
+    directional_confluences = [
+        item for item in confluences
+        if item.get("supporting_direction") in ("bullish", "bearish")
+    ]
+    directional_weight = sum(float(item["learned_weight"]) for item in directional_confluences)
+    confluence_score = 0.0
+    if directional_weight:
+        confluence_score = sum(
+            float(item["learned_weight"])
+            * (1.0 if item["supporting_direction"] == "bullish" else -1.0)
+            for item in directional_confluences
+        ) / directional_weight
+    score = 0.85 * base_score + 0.15 * confluence_score
+    predicted = (
+        "bullish" if score >= 0.15 else
+        "bearish" if score <= -0.15 else
+        "range-bound"
+    )
+    reliability = (
+        sum(float(item["learned_weight"]) for item in confluences) / len(confluences)
+        if confluences else 1.0
+    )
+    confidence = min(0.95, (0.50 + 0.45 * abs(score)) * reliability)
+
+    parents = {name: bundle[name] for name in ("1w", "1M") if name in bundle}
+    active_horizon = next(
+        (name for name in ("1h", "4h", "1d")
+         if (bundle.get(name) or {}).get("available")),
+        None,
+    )
+    active_payload = bundle.get(active_horizon) or {} if active_horizon else {}
+    active_copy = json_safe_copy(active_payload)
+    apply_active_scenario(
+        active_copy,
+        str(active_payload.get("plan_status") or "SCENARIO A ACTIVE"),
+        parents,
+    )
+    active = active_copy.get("active_scenario_view") or {}
+    active_direction = str(active.get("direction") or predicted).lower()
+    active_target = (active.get("target") or {}).get("price")
+    bridge = active.get("higher_tf_bridge") or {}
+    cap = bridge.get("cap_zone") or {}
+    roadmap_target = bridge.get("clamped_target_price", active_target)
+    invalidation = active.get("invalidation") or {}
+    invalidation_side, invalidation_value = next(iter(invalidation.items()), (None, None))
+    expiry = int(active_payload.get("window_close_ms") or daily_close)
+    safe_direction = "above" if invalidation_side == "below" else (
+        "below" if invalidation_side == "above" else None)
+    money = lambda value: f"${float(value):,.0f}" if value is not None else None
+    expiry_text = _pkt_time(expiry)
+    active_name = active_horizon or "1d"
+    if roadmap_target is not None:
+        roadmap = (
+            f"A {active_direction} move is active from now until {expiry_text} toward "
+            f"{money(roadmap_target)}."
+        )
+    else:
+        roadmap = f"The next locked {active_name.upper()} price destination is unavailable."
+    if active_direction != predicted:
+        roadmap += f" The broader day remains {predicted}."
+    if cap.get("price") is not None:
+        roadmap += (
+            f" The move may stall in the locked {cap.get('horizon', '').upper()} "
+            f"zone at {money(cap['low'])}–{money(cap['high'])}; rejection there favors "
+            f"the broader {bridge.get('parent_direction', predicted).lower()} direction."
+        )
+    if invalidation_value is not None:
+        roadmap += (
+            f" The near-term move fails on a confirmed close "
+            f"{invalidation_side} {money(invalidation_value)}."
+        )
+    if predicted == "range-bound":
+        overall_text = "Range-Bound"
+    else:
+        overall_text = predicted.title()
+    active_levels = {
+        "horizon": active_name,
+        "direction": active_direction,
+        "origin": active_payload.get("origin"),
+        "target_price": float(active_target) if active_target is not None else None,
+        "roadmap_target_price": (
+            float(roadmap_target) if roadmap_target is not None else None),
+        "target_time_ms": (active.get("target") or {}).get("t_ms"),
+        "invalidation": json_safe_copy(invalidation),
+        "safe_direction": safe_direction,
+        "safe_price": float(invalidation_value) if invalidation_value is not None else None,
+        "higher_timeframe_cap": json_safe_copy(cap) if cap else None,
+        "higher_timeframe_bridge": json_safe_copy(bridge) if bridge else None,
+        "trade_zone": json_safe_copy(active.get("trade_zone") or {}),
+    }
+    return {
+        "window_open_ms": daily_open,
+        "window_close_ms": daily_close,
+        "created_ms": int(now_ms),
+        "predicted_direction": predicted,
+        "overall_bias": overall_text,
+        "directional_confidence": round(confidence, 3),
+        "time_window": f"{_pkt_time(daily_open)}–{_pkt_time(daily_close)}",
+        "target_price": active_levels["target_price"],
+        "invalidation_price": active_levels["safe_price"],
+        "origin": active_levels["origin"],
+        "range_68": json_safe_copy((bundle.get("1d") or {}).get("range_68") or []),
+        "expected_range": (
+            float((bundle.get("1d") or {}).get("range_68", [0.0, 0.0])[1])
+            - float((bundle.get("1d") or {}).get("range_68", [0.0, 0.0])[0])
+            if len((bundle.get("1d") or {}).get("range_68") or []) >= 2 else None
+        ),
+        "active_levels": active_levels,
+        "horizon_bias": {
+            horizon: _context_direction(payload)
+            for horizon, payload in bundle.items() if payload.get("available")
+        },
+        "confluences": confluences,
+        "roadmap": roadmap,
+        "safe_danger_levels": {
+            "safe_direction": safe_direction,
+            "safe_price": active_levels["safe_price"],
+            "danger_direction": invalidation_side,
+            "danger_price": active_levels["safe_price"],
+            "higher_timeframe_cap": active_levels["higher_timeframe_cap"],
+        },
+    }
 
 
 def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
@@ -1562,6 +2000,12 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
     """Build one horizon with the same Monte Carlo engine and top-down context."""
     if horizon not in HORIZONS:
         raise KeyError(f"unknown horizon {horizon}")
+    if horizon == "1h" and not (higher_tf_context or {}).get("4h", {}).get("available"):
+        context = dict(higher_tf_context or {})
+        context["4h"] = build_horizon(
+            "4h", m, now_ms, daily_plan=daily_plan,
+            higher_tf_context=context, store=store)
+        higher_tf_context = context
     if horizon == "4h":
         context = dict(higher_tf_context or {})
         for parent, ancestors in (
@@ -1593,7 +2037,13 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
                 f"needs at least 3 {spec.base_candle} candles"}
     spot = float(getattr(getattr(m, "spot", None), "last", None) or df["close"].iloc[-1])
     window_open_ms, window_close_ms = window_bounds(horizon, now_ms)
-    origin = _window_open_price(df, window_open_ms)
+    origin = _window_open_price(df, window_open_ms, spec.bar_ms)
+    if not math.isfinite(origin) or origin <= 0.0:
+        return {
+            "available": False,
+            "horizon": horizon,
+            "reason": f"no candle close or open is available at the locked {horizon} anchor",
+        }
     closes = df["close"].astype(float).to_numpy()
     sigmas, garch_meta = _garch_sigmas(df, spec)
     if not sigmas:
@@ -1704,6 +2154,7 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         drift = (net_score * drift_scale * velocity_expansion_factor * 0.5
                  * terminal_sigma * carry / carry.sum())
     context_order = {
+        "1h": ("4h", "1d", "1w", "1M"),
         "4h": ("1d", "1w", "1M"), "1d": ("1w", "1M"),
         "1w": ("1M",), "1M": (),
     }[horizon]
@@ -1940,7 +2391,9 @@ def build_horizon(horizon: str, m, now_ms: int, daily_plan: dict | None = None,
         "horizon": horizon,
         "horizon_label": spec.label,
         "base_candle": spec.base_candle,
-        "projected_candle": "1h" if horizon == "4h" else "4h" if horizon == "1d" else "1d" if horizon == "1w" else "1w",
+        "projected_candle": (
+            "15m" if horizon == "1h" else "1h" if horizon == "4h" else
+            "4h" if horizon == "1d" else "1d" if horizon == "1w" else "1w"),
         "created_ms": int(now_ms),
         "initial_audit_baseline": {
             "origin": round(origin, 2),
