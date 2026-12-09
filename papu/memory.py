@@ -179,7 +179,7 @@ class PapuMemory:
 
     def __init__(self, path: str | os.PathLike | None = None,
                  secrets: Mapping | None = None):
-        settings = resolve_turso_settings(secrets)
+        settings = resolve_turso_settings(secrets) if path is None else None
         self._lock = threading.RLock()
         if settings:
             if libsql is None:

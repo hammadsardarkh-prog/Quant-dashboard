@@ -2965,6 +2965,17 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     from core.qf_alerts import at_label
     money = lambda x: fmt_num(x, 0, "$") if x is not None else "—"  # noqa: E731
     scenario_state = str(sim.get("plan_status") or "SCENARIO A ACTIVE")
+    if sim.get("horizon") == "1M" and scenario_state.upper() == "SUPERSEDED":
+        now = int(now_ms if now_ms is not None else datetime.now(timezone.utc).timestamp() * 1000)
+        outcome = sim.get("outcome") or {}
+        invalidated = bool(
+            outcome.get("double_invalidated")
+            or outcome.get("invalidation_a_breached")
+            or outcome.get("invalidation_b_breached")
+            or sim.get("invalidation_breached")
+        )
+        if now < int(sim.get("window_close_ms") or 0) and not invalidated:
+            scenario_state = "SCENARIO A ACTIVE"
     scenario_b_active = scenario_state.upper().startswith("SCENARIO B")
     active_view = sim.get("active_scenario_view") or {}
     summary_sim = sim
@@ -3195,7 +3206,7 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     if sim.get("horizon") == "1w" and sim.get("daily_velocity_blocks"):
         body += _weekly_velocity_blocks_table(
             sim.get("daily_velocity_blocks") or [], now_ms=now_ms)
-    status = sim.get("plan_status")
+    status = scenario_state
     if status:
         body += f"<p class='muted'>Window status: <strong>{html.escape(str(status))}</strong></p>"
     step_breakdown = display_view.get("step_breakdown") or sim.get("step_breakdown") or []

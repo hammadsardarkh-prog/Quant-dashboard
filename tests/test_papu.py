@@ -64,6 +64,17 @@ def test_papu_credentials_take_precedence_then_shared_secret_fallback(monkeypatc
     }}) == ("libsql://shared", "shared-token")
 
 
+def test_explicit_memory_path_uses_local_sqlite_even_with_turso_credentials(tmp_path, monkeypatch):
+    monkeypatch.setenv("PAPU_TURSO_DATABASE_URL", "libsql://papu.invalid")
+    monkeypatch.setenv("PAPU_TURSO_AUTH_TOKEN", "configured-token")
+
+    memory = PapuMemory(path=tmp_path / "isolated.sqlite", secrets={})
+
+    assert memory.backend == "sqlite"
+    assert memory.path.endswith("isolated.sqlite")
+    memory.close()
+
+
 def test_papu_gemini_key_precedes_legacy_key(monkeypatch):
     import sys
 
@@ -145,11 +156,12 @@ def test_discord_brief_sends_intro_once_and_persists_the_flag(monkeypatch):
     assert not client.messages[0].startswith(INTRO_LINE)
     brief = client.messages[0]
     assert brief.startswith("Market Update:\n")
+    assert "\n\nQuant Forecast Alignment:\n" in brief
+    assert "\n\nRaw Confluences:\n" in brief
     assert "\n\nUpside: " in brief
-    assert "\nDownside: " in brief
+    assert "\n\nDownside: " in brief
     assert "$100.00" in brief
-    assert len(brief.split("\n\nUpside:")[0].splitlines()[1:]) == 4
-    assert 55 <= len(" ".join(brief.split("\n\nUpside:")[0].splitlines()[1:]).split()) <= 85
+    assert "Legacy" not in brief
     assert "Phase 1" not in client.messages[0]
     assert "Structural read:" not in client.messages[0]
     assert "Weekly_1W" not in client.messages[0]
@@ -241,9 +253,12 @@ def test_confluence_and_script_keep_quant_levels_exactly(monkeypatch):
     now_ms = 1_700_000_000_000
     m = NS(
         spot=NS(last=100.0),
-        options=NS(available=True, gamma_by_desk={"weekly": {
-            "available": True, "call_wall": 110.0, "put_wall": 90.0, "regime": "positive",
-        }}, gamma=None, max_pain=100.0),
+        options=NS(available=True, gamma_by_desk={
+            "weekly": {"available": True, "call_wall": 110.0, "put_wall": 90.0,
+                       "zero_gamma_level": 101.0, "regime": "positive"},
+            "intraday": {"available": True, "call_wall": 110.0, "put_wall": 90.0,
+                         "zero_gamma_level": 101.0, "regime": "positive"},
+        }, gamma=None, max_pain=100.0),
         liq_levels=NS(available=True, longs=[NS(price=95.0, notional_usd=1000,
                                                distance_pct=-5, wallets=2)],
                       shorts=[NS(price=105.0, notional_usd=1000, distance_pct=5, wallets=2)]),
@@ -275,10 +290,20 @@ def test_confluence_and_script_keep_quant_levels_exactly(monkeypatch):
                               "t_ms": now_ms + 2_000, "time_pkt": "13:00 PKT"},
         },
     }
+    raw_book = {
+        "available": True,
+        "as_of_ms": now_ms,
+        "depth": {"mid": 100.0, "spread_bps": 2.0, "bid_025": 15.0,
+                  "ask_025": 8.0, "imbalance_025": 0.30},
+        "sweeps": [{"t_ms": now_ms, "side": "asks", "direction": "up",
+                    "move_bps": 6.0, "cleared_btc": 7.0}],
+    }
     puzzle = synthesize(m, {"1d": forecast, "1w": forecast,
-                            "1M": {"directional_regime": "bullish"}}, "SWING", now_ms)
-    weekly_puzzle = synthesize(m, {"1d": forecast, "1w": forecast}, "WEEKLY", now_ms)
-    assert len(puzzle["pieces"]) == 6
+                            "1M": {"directional_regime": "bullish"}}, "SWING", now_ms, raw_book)
+    weekly_puzzle = synthesize(m, {"1d": forecast, "1w": forecast}, "WEEKLY", now_ms, raw_book)
+    assert len(puzzle["pieces"]) == 7
+    assert puzzle["raw_market_confluences"]["order_book"]["imbalance_025"] == 0.30
+    assert puzzle["raw_market_confluences"]["options_gamma"]["gamma_flip"] == 101.0
     scripts = build_scripts(
         now_ms, {"1w": forecast, "1d": forecast, "4h": forecast},
         {"WEEKLY_1W": weekly_puzzle, "SWING_1_2D": puzzle, "INTRADAY": puzzle})
@@ -311,6 +336,18 @@ def test_confluence_and_script_keep_quant_levels_exactly(monkeypatch):
 def test_active_market_narrative_is_strict_live_spot_partner_format():
     from papu.analyst_brain import active_market_narrative
 
+    alignment = {
+     "1h": {"available": True, "scenario": "Scenario B", "direction": "BEARISH",
+         "target": 96.0, "invalidation": {"above": 105.0}},
+     "4h": {"available": True, "scenario": "Scenario A", "direction": "BEARISH",
+         "target": 95.0, "invalidation": {"above": 112.0}},
+     "1d": {"available": True, "scenario": "Scenario A", "direction": "BEARISH",
+         "target": 94.0, "invalidation": {"above": 112.0}},
+     "1w": {"available": True, "scenario": "Scenario A", "direction": "BEARISH",
+         "target": 88.0, "invalidation": {"above": 120.0}},
+     "1M": {"available": True, "scenario": "Scenario B", "direction": "BULLISH",
+         "target": 120.0, "invalidation": {"below": 90.0}},
+    }
     narrative = active_market_narrative([
         {
             "horizon_mode": "SWING_1_2D", "primary_bias": "BEARISH",
@@ -323,6 +360,20 @@ def test_active_market_narrative_is_strict_live_spot_partner_format():
                 "projected_close": {"price": 94.0},
                 "momentum_12h_pct": -0.5,
                 "realized_range_24h_pct": 18.0,
+                "quant_forecast_alignment": alignment,
+                "raw_market_confluences": {
+                    "order_book": {"imbalance_025": -0.4, "bid_025": 3.0,
+                                   "ask_025": 9.0, "sweeps": [{"direction": "down",
+                                   "move_bps": 8.0, "cleared_btc": 6.0}]},
+                    "options_gamma": {"call_wall": 110.0, "put_wall": 90.0,
+                                      "gamma_flip": 100.0},
+                    "liquidation_clusters": {
+                        "long_clusters": [{"price": 88.0}],
+                        "short_clusters": [{"price": 108.0}],
+                    },
+                    "oi_funding": {"oi_change_24h_pct": 2.0, "funding_rate": 0.0004,
+                                   "long_short_ratio": 1.4},
+                },
                 "puzzle": {
                     "bias": "BEARISH",
                     "pieces": [
@@ -351,23 +402,21 @@ def test_active_market_narrative_is_strict_live_spot_partner_format():
             },
         },
     ], spot_price=98.0)
-    lines = narrative.splitlines()
-    body = lines[1:5]
-    assert lines[0] == "Market Update:"
-    assert len(body) == 4
-    assert lines[5] == ""
-    assert lines[6].startswith("Upside: ")
-    assert lines[7].startswith("Downside: ")
-    assert 55 <= len(" ".join(body).split()) <= 85
-    assert "trading at $98.00" in body[0]
-    assert "tracking within" in body[1]
-    assert "next 12–24 hours" in body[2]
-    assert "tomorrow's recovery window" in body[2]
-    assert "110.00" in lines[6] and "112.00" in lines[6]
-    assert "90.00" in lines[7] and "88.00" in lines[7]
+    sections = narrative.split("\n\n")
+    assert [section.splitlines()[0].split(":", 1)[0] + ":" for section in sections] == [
+        "Market Update:", "Quant Forecast Alignment:", "Raw Confluences:", "Upside:", "Downside:",
+    ]
+    assert "BTC $98.00; bearish 24–48h bias, Scenario A active on 1D" in sections[0]
+    assert "1H Scenario B BEARISH target $96.00" in sections[1]
+    assert "1M Scenario B BULLISH target $120.00" in sections[1]
+    assert "25bp imbalance -0.40" in sections[2]
+    assert "latest down sweep 8.0 bps, 6.0 BTC cleared" in sections[2]
+    assert "Gamma walls/flip: call $110.00, put $90.00, flip $100.00" in sections[2]
+    assert "OI/Funding: OI 24h +2.00%; funding +0.0400%; long/short 1.40" in sections[2]
+    assert "$110.00" in sections[3] and "$112.00" in sections[3]
+    assert "$94.00" in sections[4] and "$88.00" in sections[4]
     for raw_token in ("Phase", "projected_high", "selling_fading", "raw_metric", "self-correction"):
         assert raw_token.lower() not in narrative.lower()
-    assert lines[6].count("$110.00") == 1
 
 
 def test_fallback_brief_and_mark_watchdog_dispatch_keep_contract():
@@ -375,12 +424,9 @@ def test_fallback_brief_and_mark_watchdog_dispatch_keep_contract():
     from papu.discord_voice import dispatch_papu_brief
 
     fallback = active_market_narrative([])
-    lines = fallback.splitlines()
-    assert lines[0] == "Market Update:"
-    assert lines[5] == ""
-    assert lines[6].startswith("Upside: ")
-    assert lines[7].startswith("Downside: ")
-    assert 55 <= len(" ".join(lines[1:5]).split()) <= 85
+    assert [section.splitlines()[0].split(":", 1)[0] + ":"
+            for section in fallback.split("\n\n")] == [
+                "Market Update:", "Quant Forecast Alignment:", "Raw Confluences:", "Upside:", "Downside:"]
 
     class Response:
         status_code = 204
@@ -423,12 +469,21 @@ def test_quant_reader_uses_only_readonly_plan_and_audit_interfaces(monkeypatch):
             self.reads.append((horizon, window_open_ms))
             raise AssertionError("Papu must not replay a stored horizon plan")
 
+        def book_report(self):
+            return {"available": True, "depth": {"imbalance_025": -0.2}, "sweeps": []}
+
     t_ms = 1_700_000_000_000
     sim = {
-        "available": True, "scenario_a": {"direction": "BULLISH",
+        "available": True, "plan_status": "SCENARIO B ACTIVE",
+        "window_open_ms": t_ms - 1_000, "window_close_ms": t_ms + 86_400_000,
+        "scenario_a": {"direction": "BULLISH", "exact_target_price": 101.0,
+            "invalidation_a": {"below": 95.0},
             "first_target": {"price": 101.0, "t_ms": t_ms},
             "second_target": {"price": 99.0}},
-        "scenario_b_plan": {"direction": "BEARISH", "target": {"price": 98.0, "t_ms": t_ms}},
+        "scenario_b_plan": {"direction": "BEARISH", "target": {"price": 98.0, "t_ms": t_ms},
+            "expected_close": 98.0, "invalidation_b": {"above": 103.0}},
+        "scenario_b_target": {"price": 98.0, "t_ms": t_ms},
+        "scenario_b_close": 98.0,
         "path_sequence": {}, "projected_high": {"price": 101.0, "t_ms": t_ms},
         "projected_low": {"price": 99.0}, "projected_close": {"price": 100.5},
         "velocity_ratio": 1.4, "active_sigma_band": "1σ", "step_breakdown": [],
@@ -458,6 +513,10 @@ def test_quant_reader_uses_only_readonly_plan_and_audit_interfaces(monkeypatch):
     assert result["forecasts"]["4h"]["targets"]["pkt"]["scenario_a_first"] == "2023-11-15 03:13 PKT"
     assert result["forecasts"]["1M"]["factor_attribution"] == {"net_score": 0.2}
     assert result["forecasts"]["4h"]["live_spot"] == 100.0
+    assert result["forecasts"]["4h"]["active_scenario"] == "Scenario B"
+    assert result["forecasts"]["4h"]["exact_target_price"] == 98.0
+    assert result["forecasts"]["4h"]["invalidation"] == {"above": 103.0}
+    assert result["raw_order_book"]["depth"]["imbalance_025"] == -0.2
 
 
 def test_live_market_context_anchors_spot_momentum_and_recent_volatility():

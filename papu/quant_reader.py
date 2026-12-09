@@ -244,46 +244,78 @@ def read_quant_context(m, now_ms: int, qf_store=None) -> dict:
         from core import qf_horizons, qf_selfaudit
 
         bundle = qf_horizons.build_horizon_bundle(m, now_ms, store=qf_store)
+        try:
+            raw_order_book = qf_store.book_report()
+        except Exception:
+            raw_order_book = None
         audits, previous = {}, {}
         for horizon in HORIZONS:
             audits[horizon] = qf_selfaudit.horizon_audit(qf_store, horizon, m.spot.frames)
             previous[horizon] = qf_selfaudit.previous_window_verdict(qf_store, horizon, now_ms)
         live_context = _live_market_context(m, now_ms)
         forecasts = {}
-        for horizon, sim in bundle.items():
+        for horizon in HORIZONS:
+            source = bundle.get(horizon) or {"available": False, "horizon": horizon}
+            sim = qf_horizons.json_safe_copy(source)
+            status = str(source.get("plan_status") or "SCENARIO A ACTIVE")
+            if source.get("available"):
+                qf_horizons.apply_active_scenario(sim, status, bundle)
+            active_view = sim.get("active_scenario_view") or {}
+            active_target = active_view.get("target") or {}
+            active_invalidation = active_view.get("invalidation") or {}
+            active_high = active_view.get("projected_high") or source.get("projected_high") or {}
+            active_low = active_view.get("projected_low") or source.get("projected_low") or {}
+            active_close = active_view.get("projected_close") or source.get("projected_close") or {}
+            shape_source = {
+                **sim,
+                "projected_high": active_high,
+                "projected_low": active_low,
+                "projected_close": active_close,
+                "projected_candles": active_view.get("projected_candles") or sim.get("projected_candles"),
+                "step_breakdown": active_view.get("step_breakdown") or sim.get("step_breakdown"),
+                "trajectory": active_view.get("trajectory") or sim.get("trajectory"),
+                "timestamps": active_view.get("timestamps") or sim.get("timestamps"),
+            }
             live_spot = live_context["spot_price"]
             forecasts[horizon] = {
                 "horizon": horizon,
-                "available": bool(sim.get("available")),
+                "available": bool(source.get("available")),
+                "plan_status": status,
+                "active_scenario": "Scenario B" if status.upper().startswith("SCENARIO B") else "Scenario A",
+                "active_scenario_view": active_view,
                 "scenario_a": sim.get("scenario_a") or {},
                 "scenario_b_plan": sim.get("scenario_b_plan") or {},
                 "targets": _targets(sim),
+                "exact_target_price": active_target.get("price"),
+                "exact_target_time_ms": active_target.get("t_ms"),
                 "velocity_ratio": sim.get("velocity_ratio"),
                 "active_sigma_band": sim.get("active_sigma_band"),
-                "step_breakdown": sim.get("step_breakdown") or [],
+                "step_breakdown": shape_source.get("step_breakdown") or [],
                 "garch": sim.get("garch"),
                 "rv_ann": sim.get("rv_ann"),
                 "iv_ann": sim.get("iv_ann"),
                 "iv_skew": sim.get("iv_skew"),
                 "factor_attribution": sim.get("factor_attribution"),
-                "projected_high": sim.get("projected_high"),
-                "projected_low": sim.get("projected_low"),
-                "projected_close": sim.get("projected_close"),
+                "projected_high": active_high,
+                "projected_low": active_low,
+                "projected_close": active_close,
                 "origin": sim.get("origin"),
                 "live_spot": live_context["spot_price"],
-                "quantitative_shape": _quantitative_shape(sim, live_spot),
+                "quantitative_shape": _quantitative_shape(shape_source, live_spot),
                 "momentum_12h_pct": live_context["momentum_12h_pct"],
                 "realized_range_24h_pct": live_context["realized_range_24h_pct"],
-                "directional_regime": sim.get("directional_regime"),
+                "directional_regime": str(active_view.get("direction")
+                                            or sim.get("directional_regime") or "neutral").lower(),
                 "primary_target_side": sim.get("primary_target_side"),
-                "invalidation": sim.get("invalidation_a") or sim.get("invalidation") or {},
+                "invalidation": active_invalidation,
                 "volatility_tier": sim.get("volatility_tier"),
-                "path_sequence": sim.get("path_sequence") or {},
+                "path_sequence": active_view.get("path") or sim.get("path_sequence") or {},
                 "raw": sim,
             }
         return {"forecasts": forecasts, "bundle": bundle, "audits": audits,
                 "previous": previous, "drift": _drift_summary(audits),
                 "live_market": live_context,
+                "raw_order_book": raw_order_book,
                 "store_backend": getattr(qf_store, "backend", "unknown"),
                 "warnings": []}
     finally:

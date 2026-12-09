@@ -150,8 +150,9 @@ def _match_playbook(m, forecasts: dict, mode: str, now_ms: int,
     return None
 
 
-def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
-    """Score only dealer walls, liquidation magnets, real flow/leverage, and macro/session state."""
+def synthesize(m, forecasts: dict, mode: str, now_ms: int,
+               raw_order_book: dict | None = None) -> dict:
+    """Score direct book, options, liquidation, flow/leverage, and macro/session data."""
     horizon = ("4h" if mode == "INTRADAY" else
                "1w" if mode in ("WEEKLY", "WEEKLY_1W") else "1d")
     forecast = forecasts.get(horizon) or {}
@@ -170,11 +171,13 @@ def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
                   "weekly" if mode in ("WEEKLY", "WEEKLY_1W") else "intraday")
     gamma = (gamma_map.get(gamma_desk) or _value(options, "gamma") or {})
     call_wall, put_wall = _num(_value(gamma, "call_wall")), _num(_value(gamma, "put_wall"))
+    gamma_flip = _num(_value(gamma, "zero_gamma_level", _value(gamma, "zero_gamma")))
     max_pain = _num(_value(options, "max_pain"))
     net_gamma = _num(_value(gamma, "net_gex_usd"))
     gamma_available = bool(_value(options, "available", False) and
                            (call_wall is not None or put_wall is not None or max_pain is not None))
-    walls = {"call_wall": call_wall, "put_wall": put_wall, "max_pain": max_pain,
+    walls = {"call_wall": call_wall, "put_wall": put_wall, "gamma_flip": gamma_flip,
+             "max_pain": max_pain,
              "net_gamma_usd": net_gamma,
              "put_call_oi_ratio": _num(_value(options, "put_call_oi_ratio")),
              "put_call_volume_ratio": _num(_value(options, "put_call_volume_ratio")),
@@ -188,6 +191,40 @@ def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
         "available": gamma_available, "alignment": "aligned" if wall_in_path else "conflicting" if gamma_available else "neutral",
         "score": 0.9 if wall_in_path else 0.0 if gamma_available else 0.45,
         "evidence": walls,
+    }
+
+    book = raw_order_book or {}
+    depth = book.get("depth") or {}
+    imbalance = _num(depth.get("imbalance_025"))
+    sweeps = book.get("sweeps") or []
+    latest_sweep = sweeps[-1] if sweeps else None
+    book_directions = []
+    if imbalance is not None and abs(imbalance) >= 0.15:
+        book_directions.append("BULLISH" if imbalance > 0 else "BEARISH")
+    if latest_sweep:
+        book_directions.append("BULLISH" if latest_sweep.get("direction") == "up" else "BEARISH")
+    book_alignment = (
+        "aligned" if bias in book_directions else
+        "conflicting" if book_directions and bias in ("BULLISH", "BEARISH") else
+        "neutral"
+    )
+    book_piece = {
+        "key": "order_book_depth_sweeps", "label": "Order-book depth & sweeps",
+        "available": bool(book.get("available") and depth),
+        "alignment": book_alignment,
+        "score": 0.76 if book_alignment == "aligned" else
+                 0.0 if book_alignment == "conflicting" else 0.35,
+        "evidence": {
+            "as_of_ms": book.get("as_of_ms"),
+            "mid": _num(depth.get("mid")),
+            "spread_bps": _num(depth.get("spread_bps")),
+            "bid_025": _num(depth.get("bid_025")),
+            "ask_025": _num(depth.get("ask_025")),
+            "imbalance_025": imbalance,
+            "sweeps": [{key: sweep.get(key) for key in
+                        ("t_ms", "side", "direction", "from", "to", "move_bps", "cleared_btc")}
+                       for sweep in sweeps[-5:]],
+        },
     }
 
     liq = getattr(m, "liq_levels", None)
@@ -299,10 +336,11 @@ def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
                  0.0 if macro_alignment == "conflicting" else 0.3,
         "evidence": macro,
     }
-    pieces = [options_piece, liquidation_piece, flow_piece, leverage_piece, stoch_piece, macro_piece]
+    pieces = [book_piece, options_piece, liquidation_piece, flow_piece,
+              leverage_piece, stoch_piece, macro_piece]
     aligned = sum(piece["alignment"] == "aligned" for piece in pieces)
     conflicting = sum(piece["alignment"] == "conflicting" for piece in pieces)
-    priority = ("dealer_walls_gamma", "liquidation_magnets", "long_short_oi_funding",
+    priority = ("order_book_depth_sweeps", "dealer_walls_gamma", "liquidation_magnets", "long_short_oi_funding",
                 "stoch_rsi_htf", "order_flow_leverage", "macro_session")
     piece_rank = {key: rank for rank, key in enumerate(priority)}
     selected_confluences = sorted(
@@ -316,6 +354,12 @@ def synthesize(m, forecasts: dict, mode: str, now_ms: int) -> dict:
         "mode": mode, "horizon": horizon, "bias": bias, "origin": origin,
         "projected_high": high, "projected_low": low, "pieces": pieces,
         "selected_confluences": selected_confluences,
+        "raw_market_confluences": {
+            "order_book": book_piece["evidence"],
+            "options_gamma": walls,
+            "liquidation_clusters": liquidation_piece["evidence"],
+            "oi_funding": leverage_piece["evidence"],
+        },
         "aligned_pieces": aligned, "conflicting_pieces": conflicting,
         "matched_playbook": matched,
     }

@@ -409,6 +409,15 @@ def test_the_phone_strip_and_the_rail_open_the_same_screen(app):
     assert at.button_group(key="screen_nav").value == "weekly", "the rail moves the strip with it"
 
 
+def test_quant_forecast_horizon_switch_keeps_the_top_level_screen(app):
+    at = visit(app, "qf")
+    for horizon in ("1-Hour", "4-Hour", "1-Day (24h)", "1-Week", "1-Month"):
+        at = at.button_group(key="qf_horizon").set_value(horizon).run()
+        assert not at.exception, [e.value for e in at.exception]
+        assert at.radio(key="screen").value == "qf"
+        assert at.button_group(key="qf_horizon").value == horizon
+
+
 def test_clearing_the_strip_keeps_the_open_screen():
     # tested as a rule rather than through AppTest, whose set_value(None) on pills is a no-op - the
     # first version of this test passed with the guard deleted

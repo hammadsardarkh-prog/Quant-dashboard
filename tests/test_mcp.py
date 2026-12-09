@@ -322,6 +322,7 @@ def test_the_server_opens_the_store_direct_so_it_never_reads_a_frozen_replica(mo
 def test_mcp_read_cache_reuses_results_and_compact_payload_drops_verbose_lists(monkeypatch):
     import mcp_server
 
+    assert mcp_server.READ_CACHE_TTL_SECONDS == 15.0
     calls = []
     store = object()
     clock = [100.0]

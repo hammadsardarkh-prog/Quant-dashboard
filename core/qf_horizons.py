@@ -1174,8 +1174,19 @@ def active_scenario_view(sim: dict, status: str,
         scenario_a = sim.get("scenario_a") or {}
         direction = str(scenario_a.get("direction")
                         or sim.get("directional_regime") or "RANGE").upper()
-        target_price = (scenario_a.get("exact_target_price")
-                        or sim.get("exact_target_price"))
+        scenario_a_close = scenario_a.get("projected_close") or {}
+        stored_close = sim.get("projected_close") or {}
+        target_price = scenario_a.get("exact_target_price")
+        if target_price is None:
+            target_price = sim.get("exact_target_price")
+        if target_price is None:
+            target_price = scenario_a_close.get("price")
+        if target_price is None:
+            target_price = stored_close.get("price")
+        target_time = (scenario_a.get("exact_target_time_ms")
+                       or sim.get("exact_target_time_ms")
+                       or scenario_a_close.get("t_ms")
+                       or stored_close.get("t_ms"))
         bridge = _locked_higher_tf_bridge(
             sim, direction.lower(),
             float(target_price) if target_price is not None else None,
@@ -1191,19 +1202,19 @@ def active_scenario_view(sim: dict, status: str,
             "direction": direction,
             "origin": sim.get("origin"),
             "target": {"price": target_price,
-                       "t_ms": sim.get("exact_target_time_ms")},
+                       "t_ms": target_time},
             "invalidation": json_safe_copy(
                 scenario_a.get("invalidation") or sim.get("invalidation_a")
                 or sim.get("invalidation") or {}),
             "trade_zone": {},
             "path": json_safe_copy(sim.get("path_sequence") or {}),
-            "expected_close": (sim.get("projected_close") or {}).get("price"),
+            "expected_close": scenario_a_close.get("price") or stored_close.get("price"),
             "projected_candles": candles,
             "step_breakdown": json_safe_copy(
                 scenario_a.get("step_breakdown") or sim.get("step_breakdown") or []),
             "projected_high": json_safe_copy(high),
             "projected_low": json_safe_copy(low),
-            "projected_close": json_safe_copy(close),
+            "projected_close": json_safe_copy(close or scenario_a_close or stored_close),
             "chart_target_overlay": {"price": target_price},
             "trajectory": [float(candle["close"]) for candle in candles]
             if candles else json_safe_copy(sim.get("trajectory") or []),

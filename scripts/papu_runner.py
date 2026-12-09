@@ -194,9 +194,12 @@ def run_cycle(now_ms: int | None = None, market=None, memory=None,
                 self_study.get("errors", []),
             )
         puzzles = {
-            "WEEKLY_1W": synthesize(snapshot, forecasts, "WEEKLY", current_ms),
-            "SWING_1_2D": synthesize(snapshot, forecasts, "SWING", current_ms),
-            "INTRADAY": synthesize(snapshot, forecasts, "INTRADAY", current_ms),
+            "WEEKLY_1W": synthesize(
+                snapshot, forecasts, "WEEKLY", current_ms, quant.get("raw_order_book")),
+            "SWING_1_2D": synthesize(
+                snapshot, forecasts, "SWING", current_ms, quant.get("raw_order_book")),
+            "INTRADAY": synthesize(
+                snapshot, forecasts, "INTRADAY", current_ms, quant.get("raw_order_book")),
         }
 
         fingerprint = {

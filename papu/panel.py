@@ -30,11 +30,11 @@ def _readonly_quant_store(data_dir: str):
     return Store(path=path, readonly=True)
 
 
-def _make_puzzles(m, forecasts, now_ms: int) -> dict:
+def _make_puzzles(m, forecasts, now_ms: int, raw_order_book: dict | None = None) -> dict:
     return {
-        "WEEKLY_1W": synthesize(m, forecasts, "WEEKLY", now_ms),
-        "SWING_1_2D": synthesize(m, forecasts, "SWING", now_ms),
-        "INTRADAY": synthesize(m, forecasts, "INTRADAY", now_ms),
+        "WEEKLY_1W": synthesize(m, forecasts, "WEEKLY", now_ms, raw_order_book),
+        "SWING_1_2D": synthesize(m, forecasts, "SWING", now_ms, raw_order_book),
+        "INTRADAY": synthesize(m, forecasts, "INTRADAY", now_ms, raw_order_book),
     }
 
 
@@ -93,7 +93,7 @@ def render_papu_screen(m, now_ms: int) -> None:
             qf_store.sync(min_gap_s=120)
             quant = read_quant_context(m, now_ms, qf_store=qf_store)
             forecasts = quant["forecasts"]
-            puzzles = _make_puzzles(m, forecasts, now_ms)
+            puzzles = _make_puzzles(m, forecasts, now_ms, quant.get("raw_order_book"))
             scripts = build_scripts(now_ms, forecasts, puzzles)
             st.text(active_market_narrative(scripts, spot_price=m.spot.last))
         except Exception as exc:

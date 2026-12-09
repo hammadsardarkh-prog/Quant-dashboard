@@ -1332,6 +1332,34 @@ def test_each_horizon_tab_renders_its_own_decision_card():
     assert "1st at 05:00 PKT" in panels.qf_horizon_decision_html(bundle["1M"])
 
 
+def test_monthly_active_view_uses_locked_close_as_exact_target_and_hides_superseded():
+    now_ms = 1_800_000_000_000
+    sim = {
+        "available": True,
+        "horizon": "1M",
+        "window_open_ms": now_ms - 1_000,
+        "window_close_ms": now_ms + 30 * HOUR,
+        "plan_status": "SUPERSEDED",
+        "directional_regime": "bearish",
+        "origin": 100.0,
+        "exact_target_price": None,
+        "scenario_a": {"projected_close": {"price": None}},
+        "projected_close": {"price": 84.5, "t_ms": now_ms + 1_000},
+        "projected_high": {"price": 110.0, "t_ms": now_ms + 2_000},
+        "projected_low": {"price": 80.0, "t_ms": now_ms + 3_000},
+        "invalidation": {"above": 120.0},
+        "range_68": [80.0, 110.0],
+        "range_95": [70.0, 130.0],
+        "step_breakdown": [{"close": 84.5, "high": 110.0, "low": 80.0}],
+    }
+
+    qf_horizons.apply_active_scenario(sim, sim["plan_status"])
+    assert sim["active_scenario_view"]["target"]["price"] == 84.5
+    card = panels.qf_horizon_overview_html(sim, now_ms=now_ms)
+    assert "Window status: <strong>SCENARIO A ACTIVE</strong>" in card
+    assert "Window status: <strong>SUPERSEDED</strong>" not in card
+
+
 def test_horizon_sync_audit_and_nearest_opposing_parent_bridge():
     from core import qf_selfaudit
 

@@ -11,6 +11,9 @@ import httpx
 LOGGER = logging.getLogger(__name__)
 INTRO_LINE = "Hello, this is Papu and your trading partner from now onward."
 MAX_DISCORD_CHARS = 1900
+BRIEF_SECTIONS = (
+    "Market Update:", "Quant Forecast Alignment:", "Raw Confluences:", "Upside:", "Downside:",
+)
 ALLOWED_TRIGGERS = {
     "new weekly/1–2 day script opened",
     "new 24-hour or intraday window opened",
@@ -70,9 +73,13 @@ def resolve_discord_webhook(secrets: Mapping | None = None) -> str | None:
 
 def format_papu_brief(
         scripts: list[dict], trigger: str, spot_price: float | None = None) -> str:
-    """Render the same concise current-market brief used by the Papu panel."""
+    """Render the panel's active-QF and raw-data brief in the fixed prop-desk section order."""
     from papu.analyst_brain import active_market_narrative
-    return active_market_narrative(scripts, spot_price=spot_price)
+    brief = active_market_narrative(scripts, spot_price=spot_price)
+    positions = [brief.find(section) for section in BRIEF_SECTIONS]
+    if any(position < 0 for position in positions) or positions != sorted(positions):
+        raise ValueError("Papu brief is missing its required ordered sections.")
+    return brief
 
 
 def dispatch_papu_brief(memory, scripts: list[dict], trigger: str,
