@@ -2978,9 +2978,10 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
                 summary_sim["scenario_b_target"] = {"price": fallback_target}
         summary_sim = qf_horizons.apply_active_scenario(summary_sim, scenario_state)
         active_view = summary_sim.get("active_scenario_view") or {}
-    hi, lo = sim.get("projected_high") or {}, sim.get("projected_low") or {}
-    inv = (active_view.get("invalidation") or {}) if scenario_b_active else (
-        sim.get("invalidation") or {})
+    display_view = active_view or {}
+    hi = display_view.get("projected_high") or sim.get("projected_high") or {}
+    lo = display_view.get("projected_low") or sim.get("projected_low") or {}
+    inv = display_view.get("invalidation") or sim.get("invalidation") or {}
     regime = str(sim.get("directional_regime") or "neutral").upper()
     if scenario_b_active:
         regime = str(active_view.get("direction") or "RANGE").upper()
@@ -3003,6 +3004,7 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     correlation = str(sim.get("cross_horizon_correlation") or sim.get("higher_tf_alignment")
                       or "Higher-horizon context unavailable")
     directive = summary_sim.get("three_line_directive") or []
+    display_close = display_view.get("projected_close") or sim.get("projected_close") or {}
 
     def math_value(key: str) -> str:
         value = sim.get(key)
@@ -3069,7 +3071,7 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
              + _kv("Velocity elasticity κ", math_value("velocity_elasticity"))
              + _kv("Alignment score", math_value("align_score"))
              + "</div>")
-    sequence = sim.get("path_sequence") or {}
+    sequence = {} if scenario_b_active else sim.get("path_sequence") or {}
     first, second = sequence.get("first_target") or {}, sequence.get("second_target") or {}
     single_destination = sim.get("horizon") in ("1h", "4h", "1d", "1w")
     if first and second and not single_destination:
@@ -3077,7 +3079,7 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
             at_label(int(first["t_ms"])) if first.get("t_ms") else "—")
         second_time = second.get("time_pkt") or (
             at_label(int(second["t_ms"])) if second.get("t_ms") else "—")
-        close_price = (sim.get("projected_close") or {}).get(
+        close_price = display_close.get(
             "price", sequence.get("final_close"))
         body += (f"<p class='ti-wire-line'><strong>Expected sequence:</strong> "
                  f"1st: Hit {money(first.get('price'))} at {html.escape(first_time)} "
@@ -3196,7 +3198,7 @@ def qf_horizon_overview_html(sim: dict, now_ms: int | None = None) -> str:
     status = sim.get("plan_status")
     if status:
         body += f"<p class='muted'>Window status: <strong>{html.escape(str(status))}</strong></p>"
-    step_breakdown = sim.get("step_breakdown") or []
+    step_breakdown = display_view.get("step_breakdown") or sim.get("step_breakdown") or []
     monthly_labels = []
     if sim.get("horizon") == "1M" and sim.get("window_open_ms") and sim.get("window_close_ms"):
         month_open = datetime.fromtimestamp(
@@ -3310,6 +3312,96 @@ def qf_daily_decision_html(decision: dict) -> str:
         )
         body += "</ul></div>"
     return card_html("Today's Market Decision", body, tone)
+
+
+def qf_horizon_decision_html(sim: dict, now_ms: int | None = None) -> str:
+    """Render the selected horizon's plain-English decision from its active scenario view."""
+    from core import qf_horizons
+
+    if not sim or not sim.get("available"):
+        return card_html(
+            "Horizon Decision",
+            "<p class='muted'>A decision is not available until this horizon has a locked forecast.</p>",
+        )
+    active = sim.get("active_scenario_view") or {}
+    if not active:
+        sim = qf_horizons.apply_active_scenario(
+            dict(sim), str(sim.get("plan_status") or "SCENARIO A ACTIVE"))
+        active = sim["active_scenario_view"]
+    card = sim.get("decision_card") or qf_horizons._horizon_decision_card(sim, active)
+    horizon = str(sim.get("horizon") or "")
+    title = str(card.get("title") or "Horizon Decision")
+    bias = str(card.get("overall_bias") or "Range-Bound")
+    scenario = str(card.get("active_scenario") or "Scenario A")
+    target = active.get("target") or {}
+    invalidation = active.get("invalidation") or {}
+    danger_side, danger_price = next(iter(invalidation.items()), (None, None))
+    safe_side = "above" if danger_side == "below" else "below" if danger_side == "above" else None
+    close_ms = int(sim.get("window_close_ms") or 0)
+    open_ms = int(sim.get("window_open_ms") or 0)
+
+    def money(value) -> str:
+        return fmt_num(value, 0, "$") if value is not None else "—"
+
+    def pkt(value: int) -> str:
+        return qf_horizons._pkt_time(value) if value else "— PKT"
+
+    if horizon == "1h":
+        timeframe = f"The active 1-hour window ends at {pkt(close_ms)}."
+    elif horizon == "4h":
+        timeframe = f"The active 4-hour window closes at {pkt(close_ms)}."
+    elif horizon == "1d":
+        timeframe = f"The active 24-hour window runs {pkt(open_ms)} → {pkt(close_ms)}."
+    elif horizon == "1w":
+        timeframe = "The locked weekly roadmap resets Monday at 05:00 PKT."
+    else:
+        timeframe = "The locked monthly roadmap resets on the 1st at 05:00 PKT."
+
+    body = (
+        f"<p class='ti-wire-head'><strong>Overall bias: {html.escape(bias)}</strong> "
+        f"{chip(html.escape(scenario), 'up' if scenario == 'Scenario B' else 'neutral')}</p>"
+        f"<p class='ti-wire-line'>{html.escape(timeframe)} "
+        f"Active destination: <strong>{money(target.get('price'))}</strong>.</p>"
+        "<div class='ti-grid3'>"
+        + _kv("Safe level",
+             f"Move holds {safe_side} {money(danger_price)}" if danger_price is not None
+             else "No separate safe level is locked.", "up")
+        + _kv("Danger / invalidation",
+             f"Fails {danger_side} {money(danger_price)}" if danger_price is not None
+             else "No separate failure level is locked.", "down")
+        + _kv("Active destination", money(target.get("price")))
+        + "</div>"
+    )
+    if horizon == "4h":
+        bridge = active.get("higher_tf_bridge") or {}
+        cap = bridge.get("cap_zone") or {}
+        if cap.get("price") is not None:
+            cap_text = (
+                f"Nearest locked parent: {str(cap.get('horizon') or '').upper()} · "
+                f"{money(cap.get('low'))}–{money(cap.get('high'))} "
+                f"(cap {money(cap.get('price'))})")
+        else:
+            cap_text = str(bridge.get("cap_unavailable_reason")
+                           or "No opposing locked parent cap is active for this direction.")
+        body += (f"<p class='ti-wire-line'><strong>HTF-capped exhaustion zone:</strong> "
+                 f"{html.escape(cap_text)}</p>")
+    if horizon in ("1w", "1M"):
+        zones = card.get("structural_zones") or {}
+        support = zones.get("support") or {}
+        resistance = zones.get("resistance") or {}
+        body += (
+            "<div class='ti-wire-line'><strong>Locked roadmap levels</strong>"
+            f"<p>Hold support {money(support.get('low'))}–{money(support.get('high'))}; "
+            f"break resistance {money(resistance.get('low'))}–{money(resistance.get('high'))}.</p>"
+            f"<p>Confluence support: {html.escape(str(sim.get('higher_tf_alignment') or 'Locked parent context'))}</p>"
+            "</div>"
+        )
+    elif horizon == "1d":
+        body += (
+            f"<p class='muted'>{html.escape(scenario)} is the active 1D plan; "
+            f"the 1D bias is {html.escape(bias)}.</p>")
+    return card_html(title, body, "up" if bias.lower() == "bullish" else
+                     "down" if bias.lower() == "bearish" else "neutral")
 
 
 def qf_wire_html(plan: dict, status: str = "on track", trap: str | None = None, live: dict | None = None) -> str:
@@ -3466,6 +3558,12 @@ def qf_monday_html(week: dict | None, horizon_plan: dict | None = None,
             + _kv("Dealer walls (put / call)", f"{money(put_wall)} / {money(call_wall)}")
             + _kv("Weekly view flips", money(week.get("invalidation")) if week.get("invalidation") else "—", "down")
             + "</div>")
+    if put_wall is not None and call_wall is not None and float(put_wall) == float(call_wall):
+        body += (f"<p class='ti-wire-line'>Options dealers' primary gamma pin sits at "
+                 f"{money(put_wall)}</p>")
+    elif put_wall is not None and call_wall is not None:
+        body += (f"<p class='ti-wire-line'>Options dealers' primary gamma walls sit at "
+                 f"{money(put_wall)} below and {money(call_wall)} above.</p>")
     blocks = ((horizon_plan or {}).get("daily_velocity_blocks")
               or week.get("daily_velocity_blocks") or [])
     if blocks:

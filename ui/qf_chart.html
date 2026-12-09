@@ -169,7 +169,7 @@ if (P.projectedOnly) P.lines.forEach(l => {
   real.createPriceLine({ price: l.price, color: l.color, lineWidth: l.style === 'solid' ? 2 : 1,
     lineStyle: l.style === 'solid' ? LW.LineStyle.Solid : LW.LineStyle.Dotted,
     axisLabelVisible: true, title: l.title || '' });
-  if (['invalidation', 'high', 'low', 'range', 'projectedClose', 'primaryLiqMagnet'].includes(l.kind) && lastT > P.origin) {
+  if (['invalidation', 'high', 'low', 'range', 'projectedClose', 'exactTarget', 'primaryLiqMagnet'].includes(l.kind) && lastT > P.origin) {
     const keep = chart.addSeries(LW.LineSeries, { color: 'rgba(0,0,0,0)', lineWidth: 1, priceLineVisible: false, lastValueVisible: false, crosshairMarkerVisible: false });
     keep.setData([{ time: P.origin, value: l.price }, { time: lastT, value: l.price }]);
   }

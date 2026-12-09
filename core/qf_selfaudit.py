@@ -175,6 +175,94 @@ def _audit_origin(payload: dict) -> float | None:
     return origin if math.isfinite(origin) and origin > 0 else None
 
 
+def verify_horizon_sync(bundle: dict[str, dict]) -> dict[str, dict]:
+    """Assert that every available horizon's active levels agree across UI projections."""
+    report: dict[str, dict] = {}
+    errors = []
+    for horizon in ("1h", "4h", "1d", "1w", "1M"):
+        sim = bundle.get(horizon) or {}
+        if not sim.get("available"):
+            errors.append(f"{horizon}: horizon is unavailable")
+            continue
+        view = sim.get("active_scenario_view") or {}
+        decision = sim.get("decision_card") or {}
+        steps = view.get("step_breakdown") or sim.get("step_breakdown") or []
+        overlay = view.get("chart_target_overlay") or {}
+        target = (view.get("target") or {}).get("price")
+        direction = str(view.get("direction") or "").upper()
+        if direction != str(decision.get("overall_bias") or "").upper().replace(
+                "RANGE-BOUND", "RANGE"):
+            errors.append(f"{horizon}: active direction and decision-card bias differ")
+        if target is None or overlay.get("price") is None or not math.isclose(
+                float(target), float(overlay.get("price")), rel_tol=0.0, abs_tol=0.01):
+            errors.append(f"{horizon}: active target and chart target overlay differ")
+        if steps:
+            last = steps[-1]
+            scenario_b = str(view.get("status") or "").upper().startswith("SCENARIO B")
+            if scenario_b:
+                terminal = last.get("high" if direction == "BULLISH" else "low")
+            else:
+                terminal = last.get("close")
+            if target is None or terminal is None or not math.isclose(
+                    float(target), float(terminal), rel_tol=0.0, abs_tol=0.01):
+                errors.append(f"{horizon}: active target and step-table terminal trajectory differ")
+        else:
+            errors.append(f"{horizon}: step breakdown is empty")
+        report[horizon] = {
+            "direction": direction,
+            "decision_bias": decision.get("overall_bias"),
+            "scenario": "B" if str(view.get("status") or "").upper().startswith("SCENARIO B") else "A",
+            "target": target,
+            "step_terminal": (
+                steps[-1].get("high" if direction == "BULLISH" else "low")
+                if steps and str(view.get("status") or "").upper().startswith("SCENARIO B")
+                else steps[-1].get("close") if steps else None
+            ),
+            "chart_target": overlay.get("price"),
+            "synchronized": True,
+        }
+
+    lower_scenario_b = any(
+        str((bundle.get(horizon) or {}).get("plan_status") or "").upper().startswith("SCENARIO B")
+        for horizon in ("1h", "4h", "1d")
+    )
+    if lower_scenario_b:
+        for horizon in ("1w", "1M"):
+            parent = bundle.get(horizon) or {}
+            if not parent.get("available") or str(
+                    (parent.get("active_scenario_view") or {}).get("status") or ""
+            ).upper().startswith("SCENARIO B"):
+                continue
+            baseline = parent.get("initial_audit_baseline") or {}
+            baseline_candles = baseline.get("projected_candles") or []
+            scenario_a = parent.get("scenario_a") or {}
+            audit_candles = scenario_a.get("projected_candles") or []
+            active_candles = (parent.get("active_scenario_view") or {}).get(
+                "projected_candles") or []
+
+            def prices(candles):
+                return [tuple(round(float(candle[key]), 2)
+                              for key in ("open", "high", "low", "close"))
+                        for candle in candles]
+
+            if baseline_candles and audit_candles:
+                base_prices = prices(baseline_candles)
+                audit_prices = prices(audit_candles)
+                if base_prices != audit_prices or (
+                        active_candles and prices(active_candles) != base_prices):
+                    errors.append(f"{horizon}: locked parent Scenario A candles changed")
+            baseline_target = baseline.get("exact_target_price")
+            active_target = ((parent.get("active_scenario_view") or {}).get("target") or {}).get(
+                "price")
+            if baseline_target is not None and active_target is not None and not math.isclose(
+                    float(baseline_target), float(active_target), rel_tol=0.0, abs_tol=0.01):
+                errors.append(f"{horizon}: locked parent Scenario A target changed")
+
+    if errors:
+        raise AssertionError("Cross-horizon synchronization failed: " + "; ".join(errors))
+    return report
+
+
 def _scenario_b_reversal_target(payload: dict) -> float | None:
     origin = _audit_origin(payload)
     if origin is None:

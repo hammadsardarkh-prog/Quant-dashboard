@@ -439,6 +439,8 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
     """Serialise a multi-horizon simulation for the existing QF chart shell."""
     p = palette(dark, signal)
     horizon = str(sim.get("horizon") or "")
+    active_view = sim.get("active_scenario_view") or {}
+    projected_source = active_view or sim
     bar_ms = {
         "4h": 3_600_000,
         "1d": 4 * 3_600_000,
@@ -466,15 +468,15 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
     if not projection_start_ms:
         projection_start_ms = int(sim.get("created_ms") or 0)
     projection_start = projection_start_ms // 1000
-    trajectory = sim.get("trajectory") or []
-    timestamps = sim.get("timestamps") or []
-    band68_lo = sim.get("band68_low") or []
-    band68_hi = sim.get("band68_high") or []
-    band95_lo = sim.get("band95_low") or []
-    band95_hi = sim.get("band95_high") or []
-    band997_lo = sim.get("band997_low") or []
-    band997_hi = sim.get("band997_high") or []
-    origin_price = float(sim["origin"])
+    trajectory = active_view.get("trajectory") or sim.get("trajectory") or []
+    timestamps = active_view.get("timestamps") or sim.get("timestamps") or []
+    band68_lo = projected_source.get("band68_low") or sim.get("band68_low") or []
+    band68_hi = projected_source.get("band68_high") or sim.get("band68_high") or []
+    band95_lo = projected_source.get("band95_low") or sim.get("band95_low") or []
+    band95_hi = projected_source.get("band95_high") or sim.get("band95_high") or []
+    band997_lo = projected_source.get("band997_low") or sim.get("band997_low") or []
+    band997_hi = projected_source.get("band997_high") or sim.get("band997_high") or []
+    origin_price = float(active_view.get("projection_origin") or sim["origin"])
     path = [{"time": projection_start, "value": origin_price}]
     band68_h = [{"time": projection_start, "value": origin_price}]
     band68_l = [{"time": projection_start, "value": origin_price}]
@@ -500,21 +502,32 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
             band997_h.append({"time": t, "value": float(band997_hi[i])})
         if i < len(band997_lo):
             band997_l.append({"time": t, "value": float(band997_lo[i])})
+    if active_view.get("status", "").upper().startswith("SCENARIO B"):
+        active_candles = active_view.get("projected_candles") or []
+        band68_h = [
+            {"time": int(candle["timestamp_ms"]) // 1000, "value": float(candle["high"])}
+            for candle in active_candles if candle.get("timestamp_ms") is not None
+        ]
+        band68_l = [
+            {"time": int(candle["timestamp_ms"]) // 1000, "value": float(candle["low"])}
+            for candle in active_candles if candle.get("timestamp_ms") is not None
+        ]
+        band95_h, band95_l, band997_h, band997_l = [], [], [], []
 
     lines = []
-    high = sim.get("projected_high") or {}
-    low = sim.get("projected_low") or {}
+    high = projected_source.get("projected_high") or {}
+    low = projected_source.get("projected_low") or {}
     if high.get("price"):
         lines.append({"price": float(high["price"]), "kind": "high", "color": p["up"],
                       "style": "dotted", "title": "Projected High"})
     if low.get("price"):
         lines.append({"price": float(low["price"]), "kind": "low", "color": p["up"],
                       "style": "dotted", "title": "Projected Low"})
-    close = sim.get("projected_close") or {}
+    close = projected_source.get("projected_close") or {}
     if close.get("price") is not None:
         lines.append({"price": float(close["price"]), "kind": "projectedClose",
                       "color": p["accent"], "style": "solid", "title": "Projected Close"})
-    inv = sim.get("invalidation") or {}
+    inv = active_view.get("invalidation") or sim.get("invalidation") or {}
     if isinstance(inv, dict):
         inv_values = inv.values()
     else:
@@ -522,9 +535,19 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
     lines += [{"price": float(v), "kind": "invalidation", "color": p["down"],
                "style": "solid", "title": "Invalidation"}
               for v in inv_values if v is not None]
-    if sim.get("sigma3_up") is not None:
+    target_overlay = active_view.get("chart_target_overlay") or {}
+    if target_overlay.get("price") is not None:
+        lines.append({
+            "price": float(target_overlay["price"]),
+            "kind": "exactTarget",
+            "color": p["accent"],
+            "style": "solid",
+            "title": "Exact Target",
+        })
+    scenario_b_active = active_view.get("status", "").upper().startswith("SCENARIO B")
+    if not scenario_b_active and sim.get("sigma3_up") is not None:
         lines.append({"price": float(sim["sigma3_up"]), "kind": "cascade", "color": p["down"], "style": "dotted"})
-    if sim.get("sigma3_dn") is not None:
+    if not scenario_b_active and sim.get("sigma3_dn") is not None:
         lines.append({"price": float(sim["sigma3_dn"]), "kind": "cascade", "color": p["down"], "style": "dotted"})
 
     last_real = candles[-1]["time"] if candles else projection_start
@@ -540,7 +563,7 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
          "timePkt": str(c.get("time_pkt") or ""),
          "prime": bool(c.get("is_prime_window")),
          "pivot": bool(c.get("is_pivot_window"))}
-        for c in (sim.get("projected_candles") or [])
+        for c in (projected_source.get("projected_candles") or [])
         if int(c.get("timestamp_ms") or 0) > projection_start_ms
     ]
     previous_verdict = sim.get("previous_window_verdict") or {}
@@ -557,7 +580,9 @@ def qf_horizon_chart_payload(sim: dict, frame, dark: bool = True, signal: bool =
     zone_key = "range" if structure.startswith("CHOPPY") else \
         "support" if structure.endswith("BULLISH)") else "resistance"
     structural_zones = sim.get("structural_zones") or {}
-    zone = ((sim.get("range_68") or []) if zone_key == "range" else
+    zone = (active_view.get("trade_zone") if active_view.get("status", "").upper().startswith(
+        "SCENARIO B") else None)
+    zone = zone or ((sim.get("range_68") or []) if zone_key == "range" else
             structural_zones.get(zone_key) or
             trade_zones.get("long_zone" if zone_key == "support" else "short_zone") or {})
     if zone_key == "range" and len(zone) >= 2:

@@ -733,6 +733,17 @@ def _precommit_scenarios(sim: dict) -> None:
         "expected_close": round(float(close), 2),
         "invalidation": invalidation_a,
         "invalidation_a": invalidation_a,
+        "projected_high": json_safe_copy(high),
+        "projected_low": json_safe_copy(low),
+        "projected_close": json_safe_copy(sim.get("projected_close") or {}),
+        "projected_candles": json_safe_copy(sim.get("projected_candles") or []),
+        "step_breakdown": json_safe_copy(sim.get("step_breakdown") or []),
+        "band68_high": json_safe_copy(sim.get("band68_high") or []),
+        "band68_low": json_safe_copy(sim.get("band68_low") or []),
+        "band95_high": json_safe_copy(sim.get("band95_high") or []),
+        "band95_low": json_safe_copy(sim.get("band95_low") or []),
+        "band997_high": json_safe_copy(sim.get("band997_high") or []),
+        "band997_low": json_safe_copy(sim.get("band997_low") or []),
     }
     if str(sim.get("horizon") or "") not in ("1h", "4h", "1d", "1w"):
         scenario_a["first_target"] = dict(a_sequence.get("first_target") or {})
@@ -751,6 +762,12 @@ def _precommit_scenarios(sim: dict) -> None:
     sim["scenario_b_close"] = b_close
     sim["invalidation_a"] = invalidation_a
     sim["invalidation_b"] = b_invalidation
+    baseline = sim.setdefault("initial_audit_baseline", {})
+    baseline.setdefault("projected_high", json_safe_copy(high))
+    baseline.setdefault("projected_low", json_safe_copy(low))
+    baseline.setdefault("projected_close", json_safe_copy(sim.get("projected_close") or {}))
+    baseline.setdefault("projected_candles", json_safe_copy(sim.get("projected_candles") or []))
+    baseline.setdefault("step_breakdown", json_safe_copy(sim.get("step_breakdown") or []))
 
 
 def _trade_zones(projected_high: dict, projected_low: dict, invalidation: dict,
@@ -969,38 +986,30 @@ def _locked_higher_tf_bridge(sim: dict, direction: str, target_price: float | No
                              higher_tf_context: dict[str, dict] | None) -> dict | None:
     horizon = str(sim.get("horizon") or "")
     bias_order = {
-        "1h": ("1w", "1M"),
-        "4h": ("1w", "1M"),
+        "1h": ("4h", "1d", "1w", "1M"),
+        "4h": ("1d", "1w", "1M"),
         "1d": ("1w", "1M"),
     }.get(horizon, ())
-    parent_name = next(
-        (name for name in bias_order
-         if (higher_tf_context or {}).get(name, {}).get("available")
-         and _context_direction((higher_tf_context or {})[name]) in ("bullish", "bearish")),
-        None,
-    )
-    if parent_name is None:
-        return None
-    parent = (higher_tf_context or {})[parent_name]
-    parent_direction = _context_direction(parent)
     move_direction = str(direction).lower()
-    bridge = {
-        "classification": (
-            "ALIGNED WITH HTF" if move_direction == parent_direction
-            else "COUNTER-TREND MOVE INSIDE LOCKED HTF"),
-        "parent_horizon": parent_name,
-        "parent_direction": parent_direction.upper(),
-        "cap_zone": None,
-        "clamped_target_price": target_price,
-    }
-    if move_direction == parent_direction:
-        return bridge
-
     current_price = float(
         sim.get("current_price") or sim.get("live_origin") or sim.get("origin") or 0.0)
     bullish_move = move_direction == "bullish"
-    candidates: list[dict] = []
-    for name in ("1w", "1M"):
+    opposing_parents = []
+    aligned_parent = None
+    for name in bias_order:
+        parent = (higher_tf_context or {}).get(name) or {}
+        if not parent.get("available"):
+            continue
+        parent_direction = _context_direction(parent)
+        if parent_direction not in ("bullish", "bearish"):
+            continue
+        if parent_direction == move_direction:
+            aligned_parent = aligned_parent or (name, parent, parent_direction)
+            continue
+        opposing_parents.append((name, parent, parent_direction))
+
+    def cap_candidates(name: str, parent: dict) -> list[dict]:
+        candidates: list[dict] = []
         structural = ((higher_tf_context or {}).get(name) or {}).get("structural_zones") or {}
         zone_key = "resistance" if bullish_move else "support"
         zone = structural.get(zone_key) or {}
@@ -1024,8 +1033,8 @@ def _locked_higher_tf_bridge(sim: dict, direction: str, target_price: float | No
                 "source": f"{name.upper()} {zone_key}", "horizon": name,
             })
         wall_key = "dealer_call_wall" if bullish_move else "dealer_put_wall"
-        gamma = ((higher_tf_context or {}).get(name) or {}).get("gamma") or {}
-        wall = ((higher_tf_context or {}).get(name) or {}).get(wall_key)
+        gamma = parent.get("gamma") or {}
+        wall = parent.get(wall_key)
         if wall is None:
             wall = gamma.get("call_wall" if bullish_move else "put_wall")
         if wall is not None and (
@@ -1034,18 +1043,130 @@ def _locked_higher_tf_bridge(sim: dict, direction: str, target_price: float | No
                 "price": float(wall), "low": float(wall), "high": float(wall),
                 "source": f"{name.upper()} dealer wall", "horizon": name,
             })
-    if not candidates:
-        bridge["cap_unavailable_reason"] = (
-            "No locked weekly/monthly structure or dealer wall lies in the move direction.")
+        return candidates
+
+    for name, parent, parent_direction in opposing_parents:
+        candidates = cap_candidates(name, parent)
+        if not candidates:
+            continue
+        cap = min(candidates, key=lambda item: item["price"]) if bullish_move else max(
+            candidates, key=lambda item: item["price"])
+        bridge = {
+            "classification": "COUNTER-TREND MOVE INSIDE LOCKED HTF",
+            "parent_horizon": name,
+            "parent_direction": parent_direction.upper(),
+            "cap_zone": cap,
+            "clamped_target_price": target_price,
+        }
+        if target_price is not None:
+            bridge["clamped_target_price"] = (
+                min(float(target_price), cap["price"]) if bullish_move
+                else max(float(target_price), cap["price"]))
         return bridge
-    cap = min(candidates, key=lambda item: item["price"]) if bullish_move else max(
-        candidates, key=lambda item: item["price"])
-    bridge["cap_zone"] = cap
-    if target_price is not None:
-        bridge["clamped_target_price"] = (
-            min(float(target_price), cap["price"]) if bullish_move
-            else max(float(target_price), cap["price"]))
-    return bridge
+
+    if aligned_parent:
+        name, _, parent_direction = aligned_parent
+        return {
+            "classification": "ALIGNED WITH HTF",
+            "parent_horizon": name,
+            "parent_direction": parent_direction.upper(),
+            "cap_zone": None,
+            "clamped_target_price": target_price,
+        }
+    if not opposing_parents:
+        return None
+    name, _, parent_direction = opposing_parents[0]
+    return {
+        "classification": "COUNTER-TREND MOVE INSIDE LOCKED HTF",
+        "parent_horizon": name,
+        "parent_direction": parent_direction.upper(),
+        "cap_zone": None,
+        "clamped_target_price": target_price,
+        "cap_unavailable_reason": (
+            "No locked parent resistance/support zone or dealer wall lies ahead of current price."),
+    }
+
+
+def _scenario_b_projection(sim: dict, direction: str, target: dict,
+                           expected_close: float | None) -> tuple[list[dict], list[dict]]:
+    """Build the display-only reversal path; the Scenario A forecast remains the audit baseline."""
+    candles = sim.get("projected_candles") or []
+    if not candles:
+        return [], []
+    target_price = target.get("price")
+    if target_price is None:
+        return [], []
+    bullish = str(direction).lower() == "bullish"
+    start = float(sim.get("current_price") or sim.get("live_origin")
+                  or sim.get("origin") or candles[0].get("open") or target_price)
+    target_price = float(target_price)
+    final_close = float(expected_close if expected_close is not None else target_price)
+    count = len(candles)
+    reversal_candles = []
+    previous_close = start
+    for index, original in enumerate(candles):
+        fraction = (index + 1) / count
+        close = start + (final_close - start) * fraction
+        amplitude = max(abs(target_price - start) * 0.012, abs(start) * 0.00015)
+        open_price = previous_close
+        high = max(open_price, close) + amplitude
+        low = min(open_price, close) - amplitude
+        if index == count - 1:
+            if bullish and target_price >= max(open_price, close):
+                high = target_price
+            elif not bullish and target_price <= min(open_price, close):
+                low = target_price
+        candle = json_safe_copy(original)
+        candle.update({
+            "open": round(open_price, 2),
+            "high": round(high, 2),
+            "low": round(low, 2),
+            "close": round(close, 2),
+            "bullish": bullish,
+            "formation": "Bullish Reversal / Expansion" if bullish
+            else "Bearish Reversal / Expansion",
+            "projected_close_label": "Scenario B expected close",
+        })
+        reversal_candles.append(candle)
+        previous_close = close
+    rows = _step_breakdown(
+        str(sim.get("horizon") or "4h"), reversal_candles,
+        sim.get("volatility_schedule") or {})
+    if rows:
+        rows[-1]["candle_type"] = (
+            "Bullish Reversal / Expansion" if bullish
+            else "Bearish Reversal / Expansion")
+    return reversal_candles, rows
+
+
+def _horizon_decision_card(sim: dict, active_view: dict) -> dict:
+    horizon = str(sim.get("horizon") or "")
+    direction = str(active_view.get("direction") or "RANGE").upper()
+    status = str(active_view.get("status") or "SCENARIO A ACTIVE")
+    target = (active_view.get("target") or {}).get("price")
+    invalidation = active_view.get("invalidation") or {}
+    side, danger = next(iter(invalidation.items()), (None, None))
+    safe_side = "above" if side == "below" else "below" if side == "above" else None
+    labels = {"1h": "1H", "4h": "4H", "1d": "1D", "1w": "1W", "1M": "1M"}
+    return {
+        "horizon": horizon,
+        "title": f"{labels.get(horizon, horizon.upper())} Decision",
+        "overall_bias": "Range-Bound" if direction == "RANGE" else direction.title(),
+        "active_scenario": "Scenario B" if status.upper().startswith("SCENARIO B")
+        else "Scenario A",
+        "window_open_ms": sim.get("window_open_ms"),
+        "window_close_ms": sim.get("window_close_ms"),
+        "target_price": target,
+        "safe_direction": safe_side,
+        "safe_price": danger,
+        "danger_direction": side,
+        "danger_price": danger,
+        "invalidation": json_safe_copy(invalidation),
+        "trade_zone": json_safe_copy(active_view.get("trade_zone") or {}),
+        "higher_tf_bridge": json_safe_copy(active_view.get("higher_tf_bridge") or {}),
+        "structural_zones": json_safe_copy(sim.get("structural_zones") or {}),
+        "confluences": json_safe_copy(sim.get("confluences") or []),
+    }
 
 
 def active_scenario_view(sim: dict, status: str,
@@ -1054,12 +1175,25 @@ def active_scenario_view(sim: dict, status: str,
     state = str(status or "").upper()
     if not state.startswith("SCENARIO B"):
         scenario_a = sim.get("scenario_a") or {}
+        direction = str(scenario_a.get("direction")
+                        or sim.get("directional_regime") or "RANGE").upper()
+        target_price = (scenario_a.get("exact_target_price")
+                        or sim.get("exact_target_price"))
+        bridge = _locked_higher_tf_bridge(
+            sim, direction.lower(),
+            float(target_price) if target_price is not None else None,
+            higher_tf_context,
+        )
+        candles = json_safe_copy(
+            scenario_a.get("projected_candles") or sim.get("projected_candles") or [])
+        high = scenario_a.get("projected_high") or sim.get("projected_high") or {}
+        low = scenario_a.get("projected_low") or sim.get("projected_low") or {}
+        close = scenario_a.get("projected_close") or sim.get("projected_close") or {}
         return {
             "status": state or "SCENARIO A ACTIVE",
-            "direction": str(scenario_a.get("direction")
-                             or sim.get("directional_regime") or "RANGE").upper(),
+            "direction": direction,
             "origin": sim.get("origin"),
-            "target": {"price": sim.get("exact_target_price"),
+            "target": {"price": target_price,
                        "t_ms": sim.get("exact_target_time_ms")},
             "invalidation": json_safe_copy(
                 scenario_a.get("invalidation") or sim.get("invalidation_a")
@@ -1067,6 +1201,32 @@ def active_scenario_view(sim: dict, status: str,
             "trade_zone": {},
             "path": json_safe_copy(sim.get("path_sequence") or {}),
             "expected_close": (sim.get("projected_close") or {}).get("price"),
+            "projected_candles": candles,
+            "step_breakdown": json_safe_copy(
+                scenario_a.get("step_breakdown") or sim.get("step_breakdown") or []),
+            "projected_high": json_safe_copy(high),
+            "projected_low": json_safe_copy(low),
+            "projected_close": json_safe_copy(close),
+            "chart_target_overlay": {"price": target_price},
+            "trajectory": [float(candle["close"]) for candle in candles]
+            if candles else json_safe_copy(sim.get("trajectory") or []),
+            "timestamps": [
+                int(candle.get("end_ms") or candle.get("timestamp_ms") or 0)
+                for candle in candles
+            ] if candles else json_safe_copy(sim.get("timestamps") or []),
+            "band68_high": json_safe_copy(
+                scenario_a.get("band68_high") or sim.get("band68_high") or []),
+            "band68_low": json_safe_copy(
+                scenario_a.get("band68_low") or sim.get("band68_low") or []),
+            "band95_high": json_safe_copy(
+                scenario_a.get("band95_high") or sim.get("band95_high") or []),
+            "band95_low": json_safe_copy(
+                scenario_a.get("band95_low") or sim.get("band95_low") or []),
+            "band997_high": json_safe_copy(
+                scenario_a.get("band997_high") or sim.get("band997_high") or []),
+            "band997_low": json_safe_copy(
+                scenario_a.get("band997_low") or sim.get("band997_low") or []),
+            "higher_tf_bridge": bridge,
         }
 
     scenario_b = sim.get("scenario_b_plan") or {}
@@ -1096,10 +1256,33 @@ def active_scenario_view(sim: dict, status: str,
     zones = json_safe_copy(zones or {})
     expected_close = scenario_b.get("expected_close", sim.get("scenario_b_close"))
     origin = sim.get("origin")
+    candles, steps = _scenario_b_projection(
+        sim, direction, target, float(expected_close) if expected_close is not None else None)
+    if candles:
+        high_candle = max(candles, key=lambda candle: float(candle["high"]))
+        low_candle = min(candles, key=lambda candle: float(candle["low"]))
+        projected_high = {
+            "price": round(float(high_candle["high"]), 2),
+            "t_ms": int(high_candle.get("end_ms") or high_candle.get("timestamp_ms") or 0),
+        }
+        projected_low = {
+            "price": round(float(low_candle["low"]), 2),
+            "t_ms": int(low_candle.get("end_ms") or low_candle.get("timestamp_ms") or 0),
+        }
+        close_ms = int(candles[-1].get("end_ms") or candles[-1].get("timestamp_ms") or 0)
+        projected_close = {"price": round(float(expected_close), 2), "t_ms": close_ms}
+    else:
+        projected_high = json_safe_copy(sim.get("projected_high") or {})
+        projected_low = json_safe_copy(sim.get("projected_low") or {})
+        projected_close = {"price": expected_close, "t_ms": target.get("t_ms")}
+    projection_origin = (
+        float(candles[0]["open"]) if candles else
+        float(sim.get("current_price") or sim.get("live_origin") or origin or 0.0))
     return {
         "status": state,
         "direction": direction,
         "origin": origin,
+        "projection_origin": projection_origin,
         "target": target,
         "invalidation": invalidation,
         "trade_zone": zones,
@@ -1111,6 +1294,17 @@ def active_scenario_view(sim: dict, status: str,
         },
         "expected_close": expected_close,
         "higher_tf_bridge": bridge,
+        "projected_candles": candles,
+        "step_breakdown": steps,
+        "projected_high": projected_high,
+        "projected_low": projected_low,
+        "projected_close": projected_close,
+        "chart_target_overlay": json_safe_copy(target),
+        "trajectory": [float(candle["close"]) for candle in candles],
+        "timestamps": [
+            int(candle.get("end_ms") or candle.get("timestamp_ms") or 0)
+            for candle in candles
+        ],
     }
 
 
@@ -1118,8 +1312,18 @@ def apply_active_scenario(sim: dict, status: str,
                           higher_tf_context: dict[str, dict] | None = None) -> dict:
     """Attach the selected display view while preserving locked plan levels."""
     sim["plan_status"] = status
+    if str(status or "").upper().startswith("SCENARIO B"):
+        scenario_a = sim.setdefault("scenario_a", {})
+        baseline = sim.setdefault("initial_audit_baseline", {})
+        for key in ("projected_high", "projected_low", "projected_close",
+                    "projected_candles", "step_breakdown", "band68_high", "band68_low",
+                    "band95_high", "band95_low", "band997_high", "band997_low"):
+            fallback = {} if key in ("projected_high", "projected_low", "projected_close") else []
+            scenario_a.setdefault(key, json_safe_copy(sim.get(key) or fallback))
+            baseline.setdefault(key, json_safe_copy(sim.get(key) or fallback))
     view = active_scenario_view(sim, status, higher_tf_context)
     sim["active_scenario_view"] = view
+    sim["decision_card"] = _horizon_decision_card(sim, view)
     if str(status or "").upper().startswith("SCENARIO B"):
         target = view.get("target") or {}
         zone = view.get("trade_zone") or {}
@@ -1135,10 +1339,11 @@ def apply_active_scenario(sim: dict, status: str,
             bridge_text = f" · {bridge['classification']}"
             if cap.get("price") is not None:
                 bridge_text += (
-                    f" · locked {cap.get('source')} cap/exhaustion zone "
+                    f" · nearest locked {cap.get('horizon', '').upper()} "
+                    f"{cap.get('source')} cap/exhaustion zone "
                     f"${float(cap.get('low')):,.0f}–${float(cap.get('high')):,.0f}")
             elif bridge.get("cap_unavailable_reason"):
-                bridge_text += " · no locked weekly/monthly cap is available"
+                bridge_text += " · no locked parent cap is available"
         zone_text = (
             f"${float(zone['low']):,.0f}–${float(zone['high']):,.0f}"
             if zone.get("low") is not None and zone.get("high") is not None else "—")
@@ -1659,14 +1864,14 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
     }
     for horizon in ("1M", "1w", "1d", "4h", "1h"):
         existing = (existing_horizons or {}).get(horizon)
+        context = {key: bundle[key] for key in parent_order[horizon] if key in bundle}
         if existing and existing.get("available"):
             bundle[horizon] = json_safe_copy(existing)
             status = str(existing.get("plan_status") or existing.get("status") or "")
             if status:
-                apply_active_scenario(bundle[horizon], status)
+                apply_active_scenario(bundle[horizon], status, context)
             locked_horizons.add(horizon)
             continue
-        context = {key: bundle[key] for key in parent_order[horizon] if key in bundle}
         sim = build_horizon(horizon, m, now_ms, daily_plan=daily_plan,
                             higher_tf_context=context, store=store)
         bundle[horizon] = sim
@@ -1728,15 +1933,17 @@ def build_horizon_bundle(m, now_ms: int, daily_plan: dict | None = None,
         sim["three_line_directive"] = _three_line_directive(sim)
     _reconcile_horizon_bundle(bundle, now_ms, newly_built)
     for horizon in ("1M", "1w", "1d", "4h", "1h"):
-        initial = (existing_horizons or {}).get(horizon)
-        if not initial or not initial.get("available"):
+        sim = bundle.get(horizon) or {}
+        if not sim.get("available"):
             continue
-        sim = bundle[horizon]
         spot = getattr(getattr(m, "spot", None), "last", None)
         if spot is not None:
             sim["live_origin"] = round(float(spot), 2)
             sim["current_price"] = round(float(spot), 2)
             sim["live_projection_now_ms"] = int(now_ms)
+        apply_active_scenario(
+            sim, str(sim.get("plan_status") or sim.get("status") or "SCENARIO A ACTIVE"),
+            {name: bundle[name] for name in parent_order[horizon] if name in bundle})
     return bundle
 
 

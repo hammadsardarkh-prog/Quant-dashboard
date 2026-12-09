@@ -1202,6 +1202,165 @@ def test_scenario_b_summary_switches_to_locked_reversal_levels():
     assert "Projected high" not in overview
 
 
+@pytest.mark.parametrize(
+    ("horizon", "direction", "target", "expected_close", "spot"),
+    [("4h", "BULLISH", 120.0, 115.0, 105.0),
+     ("1d", "BEARISH", 80.0, 85.0, 95.0)],
+)
+def test_scenario_b_syncs_steps_chart_and_horizon_decision(
+        horizon, direction, target, expected_close, spot):
+    now = 1_700_100_000_000
+    opened, closed = qf_horizons.window_bounds(horizon, now)
+    count = 4 if horizon == "4h" else 6
+    interval = qf_horizons.HORIZONS[horizon].projected_candle_ms
+    candles = []
+    for index in range(count):
+        candle_open = 100.0 - index if direction == "BULLISH" else 100.0 + index
+        candle_close = candle_open - 1 if direction == "BULLISH" else candle_open + 1
+        timestamp = opened + (index + 1) * interval
+        candles.append({
+            "timestamp_ms": timestamp, "end_ms": timestamp,
+            "time_pkt": "05:00 PKT", "open": candle_open,
+            "high": candle_open + 2, "low": candle_close - 2,
+            "close": candle_close, "step_sigma": 0.01,
+            "baseline_sigma": 0.01, "bullish": False,
+            "formation": "Bearish Rejection / Sweep",
+        })
+    sim = {
+        "available": True, "horizon": horizon, "origin": 100.0,
+        "current_price": spot, "created_ms": opened,
+        "window_open_ms": opened, "window_close_ms": closed,
+        "projected_candles": candles,
+        "projected_high": {"price": 106.0, "t_ms": closed},
+        "projected_low": {"price": 94.0, "t_ms": closed},
+        "projected_close": {"price": 95.0, "t_ms": closed},
+        "exact_target_price": 95.0,
+        "exact_target_time_ms": closed,
+        "trajectory": [99.0, 98.0, 97.0, 95.0],
+        "timestamps": [candle["timestamp_ms"] for candle in candles],
+        "invalidation": {"above": 110.0} if direction == "BULLISH"
+        else {"below": 90.0},
+        "invalidation_a": {"above": 110.0} if direction == "BULLISH"
+        else {"below": 90.0},
+        "scenario_a": {"direction": "BEARISH" if direction == "BULLISH" else "BULLISH",
+                       "exact_target_price": 95.0, "invalidation": {"above": 110.0}},
+        "scenario_b_plan": {
+            "direction": direction, "target": {"price": target, "t_ms": closed},
+            "expected_close": expected_close,
+            "invalidation_b": {"below": 90.0} if direction == "BULLISH"
+            else {"above": 110.0},
+            "trade_zone": {"low": 99.0, "high": 101.0,
+                           "directive": f"{direction.title()} reversal zone"},
+        },
+        "scenario_b_target": {"price": target, "t_ms": closed},
+        "scenario_b_close": expected_close,
+        "plan_status": "SCENARIO B ACTIVE",
+        "volatility_schedule": {},
+        "range_68": [90.0, 110.0],
+    }
+    original_candles = qf_horizons.json_safe_copy(candles)
+
+    qf_horizons.apply_active_scenario(sim, sim["plan_status"])
+    view = sim["active_scenario_view"]
+    table = panels.qf_horizon_overview_html(sim)
+    chart = qf_horizon_chart_payload(
+        sim, _frame(40, HOUR), now_ms=opened, dark=True)
+    decision = panels.qf_horizon_decision_html(sim, now_ms=opened)
+
+    assert sim["initial_audit_baseline"]["projected_candles"] == original_candles
+    assert sim["scenario_a"]["projected_candles"] == original_candles
+    assert view["direction"] == direction
+    assert view["step_breakdown"][-1]["high" if direction == "BULLISH" else "low"] == target
+    assert expected_close == view["step_breakdown"][-1]["close"]
+    assert all(direction.title() in row["candle_type"] for row in view["step_breakdown"])
+    assert view["chart_target_overlay"]["price"] == target
+    assert chart["projectedCandles"][-1]["high" if direction == "BULLISH" else "low"] == target
+    assert any(line["kind"] == "exactTarget" and line["price"] == target
+               for line in chart["lines"])
+    assert any(line["kind"] == "invalidation"
+               and line["price"] == next(iter(view["invalidation"].values()))
+               for line in chart["lines"])
+    assert "SCENARIO B ACTIVE" in table
+    assert "Reversal / Expansion" in table
+    assert "Scenario B" in decision and direction.title() in decision
+    assert "Bearish Rejection / Sweep" not in table
+
+
+def test_each_horizon_tab_renders_its_own_decision_card():
+    bundle = qf_horizons.build_horizon_bundle(
+        _market(), 1_700_100_000_000, _daily_plan())
+
+    for horizon, label in (("1h", "1H Decision"), ("4h", "4H Decision"),
+                           ("1d", "1D Decision"), ("1w", "1W Decision"),
+                           ("1M", "1M Decision")):
+        sim = bundle[horizon]
+        card = panels.qf_horizon_decision_html(sim, now_ms=1_700_100_000_000)
+        assert label in card
+        assert sim["decision_card"]["overall_bias"].lower().replace(
+            "-bound", "") in card.lower()
+        assert sim["decision_card"]["active_scenario"] in card
+    assert "Monday at 05:00 PKT" in panels.qf_horizon_decision_html(bundle["1w"])
+    assert "1st at 05:00 PKT" in panels.qf_horizon_decision_html(bundle["1M"])
+
+
+def test_horizon_sync_audit_and_nearest_opposing_parent_bridge():
+    from core import qf_selfaudit
+
+    sim = {
+        "horizon": "4h", "origin": 100.0, "current_price": 100.0,
+        "scenario_b_plan": {"direction": "BULLISH", "target": {"price": 150.0},
+                            "expected_close": 140.0, "invalidation_b": {"below": 90.0}},
+        "scenario_b_target": {"price": 150.0}, "scenario_b_close": 140.0,
+    }
+    context = {
+        "1d": {
+            "available": True, "directional_regime": "bearish",
+            "structural_zones": {"resistance": {"low": 108.0, "high": 112.0}},
+        },
+        "1w": {
+            "available": True, "directional_regime": "bearish",
+            "structural_zones": {"resistance": {"low": 120.0, "high": 125.0}},
+        },
+        "1M": {
+            "available": True, "directional_regime": "bearish",
+            "structural_zones": {"resistance": {"low": 140.0, "high": 145.0}},
+        },
+    }
+    bridge = qf_horizons._locked_higher_tf_bridge(sim, "bullish", 150.0, context)
+
+    assert bridge["parent_horizon"] == "1d"
+    assert bridge["cap_zone"]["price"] == 108.0
+    assert bridge["clamped_target_price"] == 108.0
+
+    bundle = qf_horizons.build_horizon_bundle(
+        _market(), 1_700_100_000_000, _daily_plan())
+    four_hour = bundle["4h"]
+    direction = str(four_hour["scenario_b_plan"]["direction"]).lower()
+    origin = float(four_hour["origin"])
+    target = origin + 1_000.0 if direction == "bullish" else origin - 1_000.0
+    four_hour["scenario_b_plan"]["target"] = {"price": target}
+    four_hour["scenario_b_target"] = {"price": target}
+    four_hour["scenario_b_close"] = 0.8 * target + 0.2 * origin
+    four_hour["scenario_b_plan"]["expected_close"] = four_hour["scenario_b_close"]
+    four_hour["current_price"] = origin
+    four_hour["plan_status"] = "SCENARIO B ACTIVE"
+    qf_horizons.apply_active_scenario(
+        four_hour, four_hour["plan_status"], bundle)
+    report = qf_selfaudit.verify_horizon_sync(bundle)
+    assert tuple(report) == ("1h", "4h", "1d", "1w", "1M")
+    assert all(item["synchronized"] for item in report.values())
+    assert report["4h"]["scenario"] == "B"
+
+
+def test_sticky_monday_equal_walls_are_described_as_a_gamma_pin():
+    card = panels.qf_monday_html({
+        "week_ms": 1_700_100_000_000, "weekly_bias": "RANGE",
+        "weekly_gex_walls": [50_000.0, 50_000.0],
+    })
+    assert "Options dealers' primary gamma pin sits at $50,000" in card
+    assert "$50,000 below and $50,000 above" not in card
+
+
 def test_closed_window_grading_records_quantified_scenario_b_hit():
     from core.qf_selfaudit import grade_horizon_forecast
 

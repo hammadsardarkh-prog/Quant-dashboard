@@ -1552,11 +1552,15 @@ if screen == "qf":
         if len(_qf_bundle_cache) > 8:
             _qf_bundle_cache.pop(next(iter(_qf_bundle_cache)))
 
-    _qf_daily_open, _ = qf_horizons.window_bounds("1d", now_ms)
-    _qf_daily_decision = store.qf_daily_decision(_qf_daily_open)
-    if _qf_daily_decision is not None:
-        panels.render(panels.qf_daily_decision_html(
-            _qf_daily_decision.get("payload") or {}))
+    _qf_decision_sim = _qf_bundle.get(
+        _qf_horizon, {"available": False, "horizon": _qf_horizon})
+    if _qf_horizon in _qf_horizon_rows:
+        _qf_decision_sim["plan_status"] = _qf_horizon_rows[_qf_horizon]["status"]
+    qf_horizons.apply_active_scenario(
+        _qf_decision_sim,
+        str(_qf_decision_sim.get("plan_status") or "SCENARIO A ACTIVE"),
+        _qf_bundle)
+    panels.render(panels.qf_horizon_decision_html(_qf_decision_sim, now_ms=now_ms))
 
     if _qf_horizon != "1d":
         _qf_sim = _qf_bundle.get(
