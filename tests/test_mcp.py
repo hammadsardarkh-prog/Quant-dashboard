@@ -191,6 +191,8 @@ def test_the_horizon_plans_come_back_in_brief_with_their_record_and_one_in_full(
     one = mcp_tools.horizon_plan(ro, "4h", now_ms=NOW + 3 * H)
     assert one["available"] and one["status"] == "ON-TRACK" and one["window_open_utc"] == mcp_tools._iso(NOW), "the window that holds now"
     assert one["plan"]["projected_candles"] == [{"open": 80_000.0, "close": 80_200.0}] and one["plan"]["origin"] == 79_650.0, "in full"
+    full_list = mcp_tools.horizon_plans(ro, "4h", now_ms=NOW, compact=False)
+    assert full_list["plans"][0]["plan"]["projected_candles"] == [{"open": 80_000.0, "close": 80_200.0}]
     past = mcp_tools.horizon_plan(ro, "4h", now_ms=NOW - H)
     assert past["status"] == "CLOSED" and past["outcome"]["high_hit"] is True
     none = mcp_tools.horizon_plan(ro, "1M", now_ms=NOW)
@@ -315,3 +317,71 @@ def test_the_server_opens_the_store_direct_so_it_never_reads_a_frozen_replica(mo
     monkeypatch.setenv("QUANT_MCP_STORE", "/opt/quant/data/trap_intel.turso.db")
     mcp_server.open_store()
     assert seen == {"path": "/opt/quant/data/trap_intel.turso.db", "readonly": True, "direct": True}
+
+
+def test_mcp_read_cache_reuses_results_and_compact_payload_drops_verbose_lists(monkeypatch):
+    import mcp_server
+
+    calls = []
+    store = object()
+    clock = [100.0]
+    monkeypatch.setattr(mcp_server.time, "monotonic", lambda: clock[0])
+
+    def load(_store, horizon):
+        calls.append(horizon)
+        return {"plans": [{"projected_candles_24h": [1, 2], "step_breakdown": [3],
+                            "sweeps": [4], "origin": 5}]}
+
+    first = mcp_server._cached_read(store, load, "4h")
+    first["plans"][0]["origin"] = -1
+    second = mcp_server._cached_read(store, load, "4h")
+    assert calls == ["4h"]
+    assert second["plans"][0]["origin"] == 5
+    assert mcp_server._compact_payload(second) == {"plans": [{"origin": 5}]}
+
+    clock[0] += mcp_server.READ_CACHE_TTL_SECONDS + 0.1
+    mcp_server._cached_read(store, load, "4h")
+    assert calls == ["4h", "4h"]
+
+
+def test_server_compact_defaults_and_explicit_full_payload(seeded, monkeypatch):
+    import mcp_server
+
+    store, _ = seeded
+    bulky = {
+        "projected_candles_24h": [{"close": float(index)} for index in range(500)],
+        "step_breakdown": [{"close": float(index)} for index in range(500)],
+        "sweeps": [{"price": float(index)} for index in range(500)],
+        "origin": 42.0,
+    }
+    calls = {"today": 0, "horizons": 0}
+
+    def todays_plan(_store, _day_utc):
+        calls["today"] += 1
+        return {"tradingview_chart_payload": bulky}
+
+    def horizon_plans(_store, _horizon, _limit, now_ms=None, compact=True):
+        calls["horizons"] += 1
+        return {"plans": [{"plan": bulky}]}
+
+    monkeypatch.setattr(mcp_tools, "todays_plan", todays_plan)
+    monkeypatch.setattr(mcp_tools, "horizon_plans", horizon_plans)
+    srv = mcp_server.build(store)
+
+    async def call(name, arguments):
+        result = await srv.call_tool(name, arguments)
+        return json.loads(result.content[0].text)
+
+    today_compact = asyncio.run(call("todays_plan", {}))
+    today_full = asyncio.run(call("todays_plan", {"compact": False}))
+    horizon_compact = asyncio.run(call("horizon_plans", {}))
+    horizon_full = asyncio.run(call("horizon_plans", {"compact": False}))
+
+    assert "projected_candles_24h" not in today_compact["tradingview_chart_payload"]
+    assert len(today_full["tradingview_chart_payload"]["projected_candles_24h"]) == 500
+    assert "step_breakdown" not in horizon_compact["plans"][0]["plan"]
+    assert len(horizon_full["plans"][0]["plan"]["step_breakdown"]) == 500
+    full_size = len(json.dumps(today_full, separators=(",", ":")))
+    compact_size = len(json.dumps(today_compact, separators=(",", ":")))
+    assert compact_size < full_size * 0.15
+    assert calls == {"today": 1, "horizons": 1}

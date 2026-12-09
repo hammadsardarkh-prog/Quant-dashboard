@@ -883,6 +883,25 @@ def test_velocity_selects_primary_sigma_and_decisive_directive(monkeypatch):
         assert sim["projected_close"]["price"] < sim["projected_high"]["price"]
 
 
+def test_three_line_directive_uses_its_own_regime_not_htf_direction():
+    directive = qf_horizons.three_line_directive({
+        "horizon": "4h",
+        "directional_regime": "bearish",
+        "primary_target_side": "UP",
+        "higher_timeframe_bias": "bullish",
+        "higher_tf_alignment": "countertrend",
+        "exact_target_price": 95.0,
+        "exact_target_time_pkt": "2026-12-09 12:00 PKT",
+        "projected_close": {"price": 95.0},
+        "origin": 100.0,
+        "invalidation": {"above": 105.0},
+    })
+
+    assert "Primary Call: BEARISH" in directive[0]
+    assert "HTF alignment: countertrend" in directive[0]
+    assert "HTF bias: BULLISH" not in directive[0]
+
+
 def test_velocity_tail_scaling_and_directional_targets_are_smooth(monkeypatch):
     expansion_at_calm, _, _ = qf_horizons._velocity_tail_scaling(
         1.0, 0.8, 0.4, 1.0, 0.65)

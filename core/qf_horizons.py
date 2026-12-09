@@ -911,8 +911,7 @@ def _three_line_directive(sim: dict) -> list[str]:
                ("UP" if str(sim.get("directional_regime") or "").lower() == "bullish" else "DOWN"))
     bullish = side == "UP"
     regime = str(sim.get("directional_regime") or "neutral").lower()
-    direction = "RANGE" if regime not in ("bullish", "bearish") else (
-        "BULLISH" if bullish else "BEARISH")
+    direction = regime.upper() if regime in ("bullish", "bearish") else "RANGE"
     band = str(sim.get("active_sigma_band") or "1σ")
     target = sim.get("primary_target") or {}
     secondary = sim.get("secondary_target") or {}
@@ -950,7 +949,6 @@ def _three_line_directive(sim: dict) -> list[str]:
     velocity = float(sim.get("velocity_ratio") or 0.0)
     velocity_label = (
         f"Continuous tail expansion Eᵥ={float(sim.get('velocity_expansion_factor') or 1.0):.2f}x")
-    higher_bias = str(sim.get("higher_timeframe_bias") or "unavailable").upper()
     alignment = str(sim.get("higher_tf_alignment") or "unavailable")
     money = lambda value: f"${float(value):,.0f}" if value is not None else "—"
     close = (sim.get("projected_close") or {}).get("price")
@@ -962,11 +960,11 @@ def _three_line_directive(sim: dict) -> list[str]:
     primary_line = (
         f"1. Primary Call: {direction} ±{band}; one locked exact destination "
         f"{money(exact_price)} at {exact_time}; expected close {money(close)}. "
-        f"HTF bias: {higher_bias} ({alignment})."
+        f"HTF alignment: {alignment}."
         if horizon in ("1h", "4h", "1d", "1w") and exact_price is not None else
         f"1. Primary Call: {direction} ±{band}; first touch {money(primary_price)} around "
         f"{first_time}; second rotation {money(secondary_price)} by {second_time}; "
-        f"expected close {money(close)}. HTF bias: {higher_bias} ({alignment}).")
+        f"expected close {money(close)}. HTF alignment: {alignment}.")
     return [
         primary_line,
         f"2. Velocity & Sigma Escalation: {velocity:.2f}x normal — {velocity_label}; "

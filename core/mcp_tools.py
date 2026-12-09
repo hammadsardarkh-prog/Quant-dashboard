@@ -418,7 +418,8 @@ def _horizon_row(r: dict, brief: bool) -> dict:
     return out
 
 
-def horizon_plans(store, horizon: str | None = None, limit: int = 20, now_ms: int | None = None) -> dict:
+def horizon_plans(store, horizon: str | None = None, limit: int = 20, now_ms: int | None = None,
+                  compact: bool = True) -> dict:
     """The Quant Forecast's anchored plans (1h, 4h, 1d, 1w, 1M), newest window first, in brief: the
     window, status, origin, projected high / low / close with their clocks, the 68% and 95% ranges, the
     invalidation, volatility tier, market structure, the three-line directive and the trade zones; the
@@ -435,7 +436,8 @@ def horizon_plans(store, horizon: str | None = None, limit: int = 20, now_ms: in
             o = r.get("outcome") or {}
             for key, field in HORIZON_HITS.items():
                 rec[key] += 1 if o.get(field) is True else 0
-    return _clean({"as_of_utc": _iso(now), "horizons": list(HORIZONS), "plans": [_horizon_row(r, brief=True) for r in rows],
+    return _clean({"as_of_utc": _iso(now), "horizons": list(HORIZONS),
+                   "plans": [_horizon_row(r, brief=compact) for r in rows],
                    "record": record, "how_to_read": "one row per anchored window and version (a re-forecast is a higher version); "
                    "the record counts rows scored after their window closed, so quote it with its sample size"})
 

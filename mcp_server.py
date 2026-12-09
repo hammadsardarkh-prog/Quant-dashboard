@@ -23,12 +23,16 @@ the server on the VM reads the worker's embedded replica beside it without a sec
 from __future__ import annotations
 
 import argparse
+import copy
 import hmac
+import json
 import logging
 import os
 import pathlib
 import re
 import sys
+import threading
+import time
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -47,6 +51,41 @@ INSTRUCTIONS = ("Read-only access to a BTC Trap Intelligence dashboard: the day'
                 "rules. Quote only numbers a tool returned; never extrapolate a forecast of your own. Times are UTC "
                 "unless a field says PKT.")
 log = logging.getLogger("mcp_server")
+READ_CACHE_TTL_SECONDS = 15.0
+_READ_CACHE_MAX_ENTRIES = 256
+_read_cache: dict[tuple, tuple[float, object]] = {}
+_read_cache_lock = threading.Lock()
+
+
+def _cached_read(store: Store, function, *args, **kwargs):
+    """Cache a read-only tool result briefly to coalesce repeated Turso queries."""
+    call = json.dumps([args, kwargs], sort_keys=True, default=repr, separators=(",", ":"))
+    key = (id(store), id(function), call)
+    now = time.monotonic()
+    with _read_cache_lock:
+        cached = _read_cache.get(key)
+        if cached is not None and cached[0] > now:
+            return copy.deepcopy(cached[1])
+        for expired_key, (expires_at, _) in list(_read_cache.items()):
+            if expires_at <= now:
+                _read_cache.pop(expired_key, None)
+    value = function(store, *args, **kwargs)
+    with _read_cache_lock:
+        if len(_read_cache) >= _READ_CACHE_MAX_ENTRIES:
+            _read_cache.pop(next(iter(_read_cache)))
+        _read_cache[key] = (time.monotonic() + READ_CACHE_TTL_SECONDS, copy.deepcopy(value))
+    return value
+
+
+def _compact_payload(value):
+    """Drop verbose arrays from an MCP response while preserving its surrounding schema."""
+    omitted = {"projected_candles_24h", "step_breakdown"}
+    if isinstance(value, dict):
+        return {key: _compact_payload(item) for key, item in value.items()
+                if key not in omitted and not (key == "sweeps" and isinstance(item, list))}
+    if isinstance(value, list):
+        return [_compact_payload(item) for item in value]
+    return value
 
 
 def open_store(path: str | None = None) -> Store:
@@ -67,50 +106,52 @@ def build(store: Store) -> MCPServer:
     mcp = MCPServer("Quant Dashboard", instructions=INSTRUCTIONS)
 
     @mcp.tool()
-    def todays_plan(day_utc: str | None = None) -> dict:
+    def todays_plan(day_utc: str | None = None, compact: bool = True) -> dict:
         """The day's Quant Forecast plan as the dashboard's schema-v7 JSON: regime, the lean and its parts, the
         projected high and low with their hours, the whole-day invalidation, the 24 projected hourly candles,
         the timeline tree, the trade directive, the Monday plan, the self-audit and the raw-math drawer.
+        Compact mode omits verbose candle, step, and sweep lists; pass `compact=false` for full lists.
         `day_utc` ('YYYY-MM-DD') reads a past day; empty is today."""
-        return mcp_tools.todays_plan(store, day_utc)
+        result = _cached_read(store, mcp_tools.todays_plan, day_utc)
+        return _compact_payload(result) if compact else result
 
     @mcp.tool()
     def plan_status() -> dict:
         """Where today's plan stands right now: tier status (on track / caution / model held / invalidated /
         locked), the compact timeline, which window is live, the directive, each plan row of the day
         (version 0 the morning plan, 1 Scenario B) and every alert the bot sent today."""
-        return mcp_tools.plan_status(store)
+        return _cached_read(store, mcp_tools.plan_status)
 
     @mcp.tool()
     def forecast_record() -> dict:
         """How the forecast has done: the 60-day backtest counts, the morning plans' live record over the
         last 10 and 30 scored days, each scored day in brief (projected against actual high and low), the
         liquidation-gravity shadow counts, and the desks' accuracy ledger with its chance baseline."""
-        return mcp_tools.forecast_record(store)
+        return _cached_read(store, mcp_tools.forecast_record)
 
     @mcp.tool()
     def desk_anchors() -> dict:
         """The four desks (Live Recon, Intraday, Weekly, Monthly): the direction each is anchored to, what it
         would say live, since when, and the last re-anchors with the triggers that fired."""
-        return mcp_tools.desk_anchors(store)
+        return _cached_read(store, mcp_tools.desk_anchors)
 
     @mcp.tool()
     def recent_alerts(limit: int = 20) -> dict:
         """The last alerts the worker sent to the channel, newest first (Quant Forecast tiers, cascades, TRAP
         alerts, the Market Pulse, trade alerts). `limit` up to 100."""
-        return mcp_tools.recent_alerts(store, limit)
+        return _cached_read(store, mcp_tools.recent_alerts, limit)
 
     @mcp.tool()
     def monday_plan() -> dict:
         """This week's Sticky Monday Master Plan: weekly bias, the dealers' put and call walls, the baseline
         floor and ceiling and the weekly flip level, in plain words."""
-        return mcp_tools.monday_plan(store)
+        return _cached_read(store, mcp_tools.monday_plan)
 
     @mcp.tool()
     def trap_reports(limit: int = 20) -> dict:
         """The Trap Intelligence reports, newest first, without bodies: id, time, pipeline (1-agent or
         15-agent), classification, price, majority direction, plan line, 24h and 7d scores. `limit` up to 100."""
-        return mcp_tools.trap_reports(store, limit)
+        return _cached_read(store, mcp_tools.trap_reports, limit)
 
     @mcp.tool()
     def trap_report(report_id: str | None = None, mode: str | None = None) -> dict:
@@ -118,53 +159,55 @@ def build(store: Store) -> MCPServer:
         detected), the bullish and bearish desk summaries, the director's classification, scenarios,
         contradictions, blind spots and trade plan, the per-desk summaries, the raw metric table and the
         report's plan. `report_id` names one (see trap_reports); empty is the newest, of `mode` if given."""
-        return mcp_tools.trap_report(store, report_id, mode)
+        return _cached_read(store, mcp_tools.trap_report, report_id, mode)
 
     @mcp.tool()
     def desk_calls(desk: str | None = None, limit: int = 50) -> dict:
         """The desks' direction calls, newest first, with each call's score once its horizon passed, and
         counts per desk. `desk`: live, intraday, weekly, monthly or empty for all. `limit` up to 500."""
-        return mcp_tools.desk_calls(store, desk, limit)
+        return _cached_read(store, mcp_tools.desk_calls, desk, limit)
 
     @mcp.tool()
     def traps(status: str | None = None, limit: int = 50) -> dict:
         """The TRAP desk's declared traps, newest first: side, timeframe, level, invalidation, where it
         plays out, score, head call, evidence and how it settled. `status`: active, played_out,
         invalidated, expired or empty for all."""
-        return mcp_tools.traps(store, status, limit)
+        return _cached_read(store, mcp_tools.traps, status, limit)
 
     @mcp.tool()
     def trade_journal(status: str | None = None, limit: int = 20) -> dict:
         """The pinned trades with their plan at open, stop verdict, status, close and every event logged
         since. `status`: open, closed or empty for all."""
-        return mcp_tools.trade_journal(store, status, limit)
+        return _cached_read(store, mcp_tools.trade_journal, status, limit)
 
     @mcp.tool()
     def order_book() -> dict:
         """The latest order-book report the Market Pulse reads: depth around the mid, spread, resting size
         by band, imbalance, and the sweeps and scoops seen in the window, with the method."""
-        return mcp_tools.order_book(store)
+        return _cached_read(store, mcp_tools.order_book)
 
     @mcp.tool()
     def recon_windows(desk: str = "live", limit: int = 5) -> dict:
         """A desk's last anchored windows with the full reasoning: bias, margin, bull and bear points by
         domain and item, trap probabilities, the handshake, side notes and the window's score."""
-        return mcp_tools.recon_windows(store, desk, limit)
+        return _cached_read(store, mcp_tools.recon_windows, desk, limit)
 
     @mcp.tool()
-    def horizon_plans(horizon: str | None = None, limit: int = 20) -> dict:
+    def horizon_plans(horizon: str | None = None, limit: int = 20, compact: bool = True) -> dict:
         """The 4-horizon Quant Forecast's anchored plans (4h, 1d, 1w, 1M), newest window first, in brief: window,
         status (ON-TRACK, TARGET HIT, INVALIDATED, CLOSED), origin, projected high / low / close with their clocks, 68% and
         95% ranges, invalidation, volatility tier, market structure, the three-line directive, the trade zones,
-        and the outcome once scored; `record` counts hits per horizon. `horizon` filters; `limit` up to 200."""
-        return mcp_tools.horizon_plans(store, horizon, limit)
+        and the outcome once scored; `record` counts hits per horizon. `horizon` filters; `limit` up to 200.
+        Compact mode omits verbose candle, step, and sweep lists; pass `compact=false` for full plans."""
+        result = _cached_read(store, mcp_tools.horizon_plans, horizon, limit, compact=False)
+        return _compact_payload(result) if compact else result
 
     @mcp.tool()
     def horizon_plan(horizon: str = "4h") -> dict:
         """One horizon's plan in full for the window that holds now (else the newest written): the whole stored
         payload - projected candles, trajectory and bands, GARCH and IV inputs, gamma, level odds, factor
         attribution, step breakdown - with its outcome once scored. `horizon`: 4h, 1d, 1w or 1M."""
-        return mcp_tools.horizon_plan(store, horizon)
+        return _cached_read(store, mcp_tools.horizon_plan, horizon)
 
     @mcp.tool()
     def how_to_read() -> str:
